@@ -1,0 +1,26 @@
+[workspace]
+members = ["crates/hapfq-core", "crates/hapfq-server"]
+resolver = "2"
+
+[workspace.package]
+version = "1.5.2"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+qrcode = "0.14"
+rqrr = "0.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

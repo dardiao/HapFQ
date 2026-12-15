@@ -1,0 +1,48 @@
+#!/bin/sh
+set -e
+APP=/usr/local/hapfq
+# TUN helper（与页面一键安装同布局）
+mkdir -p /Library/PrivilegedHelperTools
+cp "$APP/hapfq" /Library/PrivilegedHelperTools/com.hapfq.helper
+cp "$APP/sing-box" /Library/PrivilegedHelperTools/hapfq-sing-box
+chmod 755 /Library/PrivilegedHelperTools/com.hapfq.helper /Library/PrivilegedHelperTools/hapfq-sing-box
+xattr -dr com.apple.quarantine /Library/PrivilegedHelperTools/hapfq-sing-box /Library/PrivilegedHelperTools/com.hapfq.helper 2>/dev/null || true
+cat > /Library/LaunchDaemons/com.hapfq.helper.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.hapfq.helper</string>
+<key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/com.hapfq.helper</string><string>tun-helper</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>/var/log/hapfq-helper.log</string>
+<key>StandardErrorPath</key><string>/var/log/hapfq-helper.log</string>
+</dict></plist>
+PLIST
+launchctl bootout system/com.hapfq.helper 2>/dev/null || true
+launchctl bootstrap system /Library/LaunchDaemons/com.hapfq.helper.plist || true
+# 守护 LaunchAgent（每用户登录自启，数据目录 ~/.hapfq）
+cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.hapfq</string>
+<key>ProgramArguments</key><array><string>$APP/hapfq</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>/tmp/hapfq-daemon.log</string>
+<key>StandardErrorPath</key><string>/tmp/hapfq-daemon.log</string>
+</dict></plist>
+PLIST
+# 为当前登录用户立即启动并打开页面
+CONSOLE_USER=$(stat -f %Su /dev/console)
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
+  UID_NUM=$(id -u "$CONSOLE_USER")
+  # 脚本部署时代的每用户 LaunchAgent 与本包的 /Library/LaunchAgents 同名 com.hapfq，
+  # 两份都在会在下次登录时抢同一标签、可能拉起旧二进制；本包接管自启，删旧的那份
+  USER_HOME=$(eval echo "~$CONSOLE_USER")
+  rm -f "$USER_HOME/Library/LaunchAgents/com.hapfq.plist"
+  launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
+  sleep 2
+  launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+fi
+exit 0

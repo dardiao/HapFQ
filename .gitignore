@@ -1,0 +1,45 @@
+# Rust build artifacts
+target/
+build.log
+
+# Local test cores and data (never commit binaries or user data)
+testbin/
+*.exe
+*.dll
+*.dylib
+*.db
+*.db-wal
+*.db-shm
+state.json
+state.json.bak
+core.json
+.hapfq/
+
+# Packages and extracted release trees
+*.zip
+*.tar.gz
+/hapfq-*/
+
+# Logs
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+*.pkg
+*.dgst
+stage/
+pkgroot/
+xrayx/
+sbx/
+
+*.pkg
+*.dgst
+stage/
+pkgroot/
+xrayx/
+sbx/

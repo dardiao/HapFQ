@@ -1,0 +1,95 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      # 单个架构失败不取消另一个：一次运行拿到双架构的完整信号
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            xray_asset: Xray-macos-arm64-v8a.zip
+            singbox_asset: sing-box-1.14.9-darwin-arm64.tar.gz
+            pkg_arch: arm64
+          - os: macos-15
+            target: x86_64-apple-darwin
+            xray_asset: Xray-macos-64.zip
+            singbox_asset: sing-box-1.14.9-darwin-amd64.tar.gz
+            pkg_arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Test
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage payload
+        shell: bash
+        run: |
+          mkdir -p stage/rules
+          cp rules/*.srs stage/rules/
+          cp target/${{ matrix.target }}/release/hapfq stage/
+          strip stage/hapfq || true
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Download cores (pinned)
+        shell: bash
+        run: |
+          # 解压用 Python zipfile（setup-python 固定解释器）
+          echo "== download xray =="
+          curl -fL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/${{ matrix.xray_asset }}"
+          curl -fL -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/${{ matrix.xray_asset }}.dgst"
+          echo "== verify xray sha256 =="
+          python -c "import hashlib,re,sys; exp=re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('xray.zip.dgst').read()).group(1).lower(); got=hashlib.sha256(open('xray.zip','rb').read()).hexdigest(); print('xray sha256', got); sys.exit(0 if got==exp else 'xray sha256 mismatch')"
+          echo "== download sing-box =="
+          curl -fL -o singbox.pkg "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/${{ matrix.singbox_asset }}"
+          mkdir -p xrayx sbx
+          echo "== extract xray =="
+          python -m zipfile -e xray.zip xrayx
+          cp xrayx/xray xrayx/geoip.dat xrayx/geosite.dat stage/
+          echo "== extract sing-box =="
+          tar -xzf singbox.pkg -C sbx
+          cp sbx/*/sing-box stage/
+          chmod +x stage/xray stage/sing-box
+          echo "== stage contents =="
+          ls -la stage stage/rules
+      - name: Package macOS .pkg
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # pkgbuild 的 postinstall 必须可执行
+          chmod +x packaging/macos/scripts/postinstall packaging/macos/uninstall.sh
+          mkdir -p pkgroot/usr/local/hapfq
+          cp -R stage/* pkgroot/usr/local/hapfq/
+          cp packaging/macos/uninstall.sh pkgroot/usr/local/hapfq/
+          chmod +x pkgroot/usr/local/hapfq/uninstall.sh
+          pkgbuild --root pkgroot --scripts packaging/macos/scripts \
+            --identifier com.hapfq --version "$VERSION" \
+            --install-location / "HapFQ-${VERSION}-macos-${{ matrix.pkg_arch }}.pkg"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hapfq-${{ matrix.pkg_arch }}
+          path: HapFQ-*.pkg
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: HapFQ-*.pkg

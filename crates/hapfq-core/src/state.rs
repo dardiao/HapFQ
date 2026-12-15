@@ -1,0 +1,760 @@
+//! 持久状态：整份 State 序列化为 JSON 存入 SQLite 单行
+//! （WAL + 事务）。
+//! Locator 用字符串：`server:1`（手动节点，1 起）/ `sub:1:2`（订阅 1 的第 2 个节点）。
+
+use crate::node::Node;
+use crate::setting::{Ports, Setting};
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Account {
+    pub username: String,
+    /// 旧版加盐 SHA-256（新账号为空，旧账号登录成功后自动升级并清空）
+    #[serde(default)]
+    pub salt: String,
+    #[serde(default)]
+    pub hash_hex: String,
+    /// Argon2id PHC 字符串（现行密码哈希）
+    #[serde(default)]
+    pub hash_phc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subscription {
+    pub address: String,
+    #[serde(default)]
+    pub remarks: String,
+    #[serde(default)]
+    pub servers: Vec<Node>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub info: String,
+    #[serde(default)]
+    pub auto_select: bool,
+    /// 上次成功更新时间（unix 秒），0 = 从未更新
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundGroup {
+    pub name: String,
+    /// 成员 Locator 列表
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// leastPing | pinned
+    #[serde(default = "default_strategy")]
+    pub strategy: String,
+    #[serde(default)]
+    pub pinned: Option<String>,
+}
+
+fn default_strategy() -> String {
+    "leastPing".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct State {
+    pub account: Option<Account>,
+    #[serde(default)]
+    pub servers: Vec<Node>,
+    /// 默认手动分组的显示名（可重命名）
+    #[serde(default = "default_manual_group_name")]
+    pub manual_group_name: String,
+    /// 额外手动分组名（有序；节点 Node.mgroup 指向其中之一，空 = 默认分组）
+    #[serde(default)]
+    pub manual_groups: Vec<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub connected: Option<String>,
+    #[serde(default)]
+    pub outbounds: Vec<OutboundGroup>,
+    #[serde(default)]
+    pub setting: Setting,
+    #[serde(default)]
+    pub ports: Ports,
+    /// 自研分流规则文本（rules.rs 的行式语言）
+    #[serde(default)]
+    pub rules_text: String,
+    /// 用户的自定义规则文本（预设/GFWList 切换时保留，切回「自定义」时恢复）
+    #[serde(default)]
+    pub custom_rules_text: String,
+    /// locator -> "123ms" / "timeout"（TCPing）
+    #[serde(default)]
+    pub latencies: HashMap<String, String>,
+    /// locator -> "123ms" / "timeout"（真测速：经节点 HTTP 请求延迟）
+    #[serde(default)]
+    pub http_latencies: HashMap<String, String>,
+    /// macOS 系统代理是否由本守护进程打开（stop_core 时据此自动关闭，避免核心停了全机断网）
+    #[serde(default)]
+    pub sys_proxy_on: bool,
+    /// 登录 token 的 SHA-256（hex）-> 用户名。持久化后重启/升级不用重新登录；
+    /// 只存哈希，state.json 泄露也拿不到可用 token
+    #[serde(default)]
+    pub token_hashes: HashMap<String, String>,
+    /// TUN 透明代理开关（持久化；开启时核心经特权 helper 以 root 运行 sing-box TUN）
+    #[serde(default)]
+    pub tun_enabled: bool,
+    /// 系统代理模式："global"（socks 全局）| "rule"（http 规则口）
+    #[serde(default)]
+    pub sys_proxy_mode: String,
+}
+
+fn default_manual_group_name() -> String {
+    "手动节点".to_string()
+}
+
+impl State {
+    pub fn new() -> Self {
+        Self {
+            outbounds: vec![OutboundGroup { name: "proxy".into(), members: vec![], strategy: default_strategy(), pinned: None }],
+            rules_text: crate::rules::DEFAULT_RULES.to_string(),
+            manual_group_name: default_manual_group_name(),
+            ..Default::default()
+        }
+    }
+
+    pub fn resolve(&self, locator: &str) -> Result<Node> {
+        let parts: Vec<&str> = locator.split(':').collect();
+        match parts.as_slice() {
+            ["server", id] => {
+                let i: usize = id.parse().map_err(|_| anyhow!("非法 locator {locator}"))?;
+                self.servers.get(i.wrapping_sub(1)).cloned().ok_or_else(|| anyhow!("节点不存在 {locator}"))
+            }
+            ["sub", sid, id] => {
+                let s: usize = sid.parse().map_err(|_| anyhow!("非法 locator {locator}"))?;
+                let i: usize = id.parse().map_err(|_| anyhow!("非法 locator {locator}"))?;
+                self.subscriptions
+                    .get(s.wrapping_sub(1))
+                    .and_then(|sub| sub.servers.get(i.wrapping_sub(1)))
+                    .cloned()
+                    .ok_or_else(|| anyhow!("节点不存在 {locator}"))
+            }
+            _ => Err(anyhow!("非法 locator {locator}（应为 server:N 或 sub:M:N）")),
+        }
+    }
+
+    /// 清理早期导入判定 bug 产生的假节点：订阅地址本身被误导入成
+    /// http 节点，特征为 protocol=http、name 恰为 "{address}:{port}"、
+    /// 且 address 等于某条订阅的 host。返回清理个数；connected 指向被删
+    /// 节点时清除，指向其后的独立节点时修正 locator 编号。
+    pub fn clean_bogus_subscription_nodes(&mut self) -> usize {
+        let hosts: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter_map(|s| url::Url::parse(&s.address).ok().and_then(|u| u.host_str().map(|h| h.to_string())))
+            .collect();
+        if hosts.is_empty() {
+            return 0;
+        }
+        let bogus = |n: &Node| {
+            n.protocol == crate::node::Protocol::Http
+                && n.name == format!("{}:{}", n.address, n.port)
+                && hosts.iter().any(|h| h == &n.address)
+        };
+        let removed_before = |idx: usize, servers: &[Node]| servers[..idx.min(servers.len())].iter().filter(|n| bogus(n)).count();
+        if let Some(loc) = self.connected.clone() {
+            let parts: Vec<&str> = loc.split(':').collect();
+            if let ["server", id] = parts.as_slice() {
+                if let Ok(i) = id.parse::<usize>() {
+                    if i >= 1 && i <= self.servers.len() {
+                        if bogus(&self.servers[i - 1]) {
+                            self.connected = None;
+                        } else {
+                            let shift = removed_before(i - 1, &self.servers);
+                            if shift > 0 {
+                                self.connected = Some(format!("server:{}", i - shift));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let before = self.servers.len();
+        self.servers.retain(|n| !bogus(n));
+        before - self.servers.len()
+    }
+
+    pub fn connected_node(&self) -> Option<Node> {
+        self.connected.as_deref().and_then(|l| self.resolve(l).ok())
+    }
+
+    /// 自动组候选：按已存延迟排名（真测速优先，其次 TCP），双超时剔除，
+    /// 未测速排最后；核心家族取排名前 10 中的多数家族（平局跟随最快节点），
+    /// 再从全排名取该家族前 10（sing-box 家族与 Xray 家族不混组，避免单个
+    /// 孤例最快节点把整组带偏到少数家族）。locator 形如 auto:sub:N / auto:manual。
+    /// 返回 (节点 locator, 节点)。
+    pub fn auto_candidates(&self, locator: &str) -> Vec<(String, Node)> {
+        let parts: Vec<&str> = locator.split(':').collect();
+        let (nodes, mk): (Vec<(String, Node)>, ()) = match parts.as_slice() {
+            ["auto", "manual"] => (
+                self.servers.iter().enumerate().filter(|(_, n)| n.mgroup.is_empty()).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect(),
+                (),
+            ),
+            ["auto", "grp", gid] => {
+                let Ok(gi) = gid.parse::<usize>() else { return Vec::new() };
+                let gname = if gi == 0 { String::new() } else { match self.manual_groups.get(gi - 1) { Some(g) => g.clone(), None => return Vec::new() } };
+                (
+                    self.servers.iter().enumerate().filter(|(_, n)| n.mgroup == gname).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect(),
+                    (),
+                )
+            }
+            ["auto", "sub", sid] => {
+                let Ok(si) = sid.parse::<usize>() else { return Vec::new() };
+                match self.subscriptions.get(si.wrapping_sub(1)) {
+                    Some(sub) => (
+                        sub.servers.iter().enumerate().map(|(i, n)| (format!("sub:{}:{}", si, i + 1), n.clone())).collect(),
+                        (),
+                    ),
+                    None => return Vec::new(),
+                }
+            }
+            _ => return Vec::new(),
+        };
+        let _ = mk;
+        let ms = |v: &str| -> Option<u32> { v.trim().trim_end_matches("ms").parse().ok() };
+        let mut ranked: Vec<(u32, usize, String, Node)> = Vec::new();
+        for (idx, (loc, n)) in nodes.into_iter().enumerate() {
+            if n.protocol == crate::node::Protocol::Juicity {
+                continue;
+            }
+            let http = self.http_latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
+            let tcp = self.latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
+            let score = match (ms(http), ms(tcp)) {
+                (Some(h), _) => h,
+                (None, Some(t)) => t + 1_000_000,
+                (None, None) => {
+                    if http == "timeout" && tcp == "timeout" {
+                        continue;
+                    }
+                    2_000_000 + idx as u32
+                }
+            };
+            ranked.push((score, idx, loc, n));
+        }
+        ranked.sort_by_key(|(score, idx, _, _)| (*score, *idx));
+        let Some((_, _, _, best)) = ranked.first() else { return Vec::new() };
+        // 家族多数决：排名前 10 中数 sing-box / Xray 两家族，多数胜出，平局跟随最快节点
+        let top = &ranked[..ranked.len().min(10)];
+        let singbox_count = top.iter().filter(|(_, _, _, n)| n.uses_singbox()).count();
+        let xray_count = top.len() - singbox_count;
+        let singbox_family = if singbox_count > xray_count {
+            true
+        } else if xray_count > singbox_count {
+            false
+        } else {
+            best.uses_singbox()
+        };
+        ranked
+            .into_iter()
+            .filter(|(_, _, _, n)| n.uses_singbox() == singbox_family)
+            .take(10)
+            .map(|(_, _, loc, n)| (loc, n))
+            .collect()
+    }
+
+    /// 自动组显示名（touch 的 connectedServer.name 用）
+    pub fn auto_label(&self, locator: &str) -> Option<String> {
+        let parts: Vec<&str> = locator.split(':').collect();
+        match parts.as_slice() {
+            ["auto", "manual"] => Some(format!("自动·{}（{} 个候选）", self.manual_group_name, self.auto_candidates(locator).len())),
+            ["auto", "grp", gid] => {
+                let gi: usize = gid.parse().ok()?;
+                let name = if gi == 0 { self.manual_group_name.clone() } else { self.manual_groups.get(gi - 1)?.clone() };
+                Some(format!("自动·{name}（{} 个候选）", self.auto_candidates(locator).len()))
+            }
+            ["auto", "sub", sid] => {
+                let si: usize = sid.parse().ok()?;
+                let sub = self.subscriptions.get(si.wrapping_sub(1))?;
+                let name = if sub.remarks.is_empty() {
+                    url::Url::parse(&sub.address).map(|u| u.host_str().unwrap_or("").to_string()).unwrap_or_default()
+                } else {
+                    sub.remarks.clone()
+                };
+                Some(format!("自动·{name}（{} 个候选）", self.auto_candidates(locator).len()))
+            }
+            _ => None,
+        }
+    }
+
+    /// 手动分组操作：create / rename(index 0=默认组) / delete(节点回默认组) / move(手动节点换组)
+    pub fn group_op(&mut self, action: &str, index: usize, name: &str, locator: &str, group: &str) -> Result<(), String> {
+        let valid_name = |n: &str| -> Result<String, String> {
+            let n = n.trim().to_string();
+            if n.is_empty() || n.chars().count() > 32 {
+                return Err("分组名不能为空且不超过 32 字".into());
+            }
+            Ok(n)
+        };
+        match action {
+            "create" => {
+                let n = valid_name(name)?;
+                if n == self.manual_group_name || self.manual_groups.contains(&n) {
+                    return Err("分组名已存在".into());
+                }
+                self.manual_groups.push(n);
+                Ok(())
+            }
+            "rename" => {
+                let n = valid_name(name)?;
+                if index == 0 {
+                    if self.manual_groups.contains(&n) {
+                        return Err("分组名已存在".into());
+                    }
+                    self.manual_group_name = n;
+                } else {
+                    let old = self.manual_groups.get(index - 1).cloned().ok_or("分组不存在")?;
+                    if n == self.manual_group_name || self.manual_groups.iter().any(|g| g == &n && g != &old) {
+                        return Err("分组名已存在".into());
+                    }
+                    self.manual_groups[index - 1] = n.clone();
+                    for srv in &mut self.servers {
+                        if srv.mgroup == old {
+                            srv.mgroup = n.clone();
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "delete" => {
+                if index == 0 {
+                    return Err("默认分组不能删除".into());
+                }
+                let old = self.manual_groups.get(index - 1).cloned().ok_or("分组不存在")?;
+                self.manual_groups.remove(index - 1);
+                for srv in &mut self.servers {
+                    if srv.mgroup == old {
+                        srv.mgroup.clear();
+                    }
+                }
+                Ok(())
+            }
+            "move" => {
+                let parts: Vec<&str> = locator.split(':').collect();
+                let ["server", sid] = parts.as_slice() else {
+                    return Err("只有手动节点可以换分组".into());
+                };
+                let si: usize = sid.parse().map_err(|_| "节点定位无效")?;
+                if !group.is_empty() && !self.manual_groups.contains(&group.to_string()) {
+                    return Err("目标分组不存在".into());
+                }
+                let node = self.servers.get_mut(si.wrapping_sub(1)).ok_or("节点不存在")?;
+                node.mgroup = group.to_string();
+                Ok(())
+            }
+            _ => Err("未知分组操作".into()),
+        }
+    }
+
+    /// 状态树的输出形状
+    pub fn touch(&self, running: bool) -> serde_json::Value {
+        let server_json = |nodes: &[Node], prefix: &dyn Fn(usize) -> String| -> Vec<serde_json::Value> {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let loc = prefix(i + 1);
+                    serde_json::json!({
+                        "name": n.name,
+                        "address": format!("{}:{}", n.address, n.port),
+                        "port": n.port,
+                        "network": n.network,
+                        "security": if !n.security.is_empty() { n.security.clone() } else if n.tls { "tls".to_string() } else { String::new() },
+                        "net": n.protocol.as_str(),
+                        "pingLatency": self.latencies.get(&loc).cloned().unwrap_or_default(),
+                        "httpLatency": self.http_latencies.get(&loc).cloned().unwrap_or_default(),
+                        "locator": loc,
+                        "group": n.mgroup,
+                    })
+                })
+                .collect()
+        };
+        let servers = server_json(&self.servers, &|i| format!("server:{i}"));
+        let subscriptions: Vec<serde_json::Value> = self
+            .subscriptions
+            .iter()
+            .enumerate()
+            .map(|(si, s)| {
+                let host = url::Url::parse(&s.address).map(|u| u.host_str().unwrap_or("").to_string()).unwrap_or_default();
+                serde_json::json!({
+                    "host": host, "address": s.address,
+                    "remarks": s.remarks, "status": s.status, "info": s.info, "autoSelect": s.auto_select, "updatedAt": s.updated_at,
+                    "servers": server_json(&s.servers, &|i| format!("sub:{}:{}", si + 1, i)),
+                })
+            })
+            .collect();
+        let connected: Vec<serde_json::Value> = self
+            .connected
+            .as_ref()
+            .map(|l| {
+                let mut v = serde_json::json!({"locator": l, "running": running});
+                if let Some(label) = self.auto_label(l) {
+                    v["name"] = serde_json::json!(label);
+                    v["autoCandidates"] = serde_json::json!(self.auto_candidates(l).len());
+                }
+                vec![v]
+            })
+            .unwrap_or_default();
+        serde_json::json!({"servers": servers, "subscriptions": subscriptions, "connectedServer": connected, "running": running, "manualGroupName": self.manual_group_name, "manualGroups": self.manual_groups})
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("HAPFQ_DATA") {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".hapfq")
+}
+
+
+pub fn state_path() -> PathBuf {
+    data_dir().join("state.json")
+}
+
+/// SQLite 数据库路径（状态存这里，state.json 只作迁移来源与备份）
+pub fn db_path() -> PathBuf {
+    data_dir().join("hapfq.db")
+}
+
+fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
+    std::fs::create_dir_all(dir)?;
+    let conn = rusqlite::Connection::open(dir.join("hapfq.db"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;
+         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+    )?;
+    Ok(conn)
+}
+
+fn db_read_state(dir: &std::path::Path) -> Option<State> {
+    let conn = open_db(dir).ok()?;
+    let json: String = conn
+        .query_row("SELECT json FROM state WHERE id = 1", [], |r| r.get(0))
+        .ok()?;
+    match serde_json::from_str(&json) {
+        Ok(st) => Some(st),
+        Err(e) => {
+            // 库里 JSON 损坏：把坏库改名留证，退回 .bak/state.json，不静默丢数据
+            eprintln!("hapfq: state json in hapfq.db is corrupt ({e}), backing up db and falling back");
+            drop(conn);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::rename(dir.join("hapfq.db"), dir.join(format!("hapfq.db.corrupt-{ts}")));
+            None
+        }
+    }
+}
+
+fn db_write_state(dir: &std::path::Path, state: &State) -> Result<()> {
+    let mut conn = open_db(dir)?;
+    let json = serde_json::to_string(state)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO state (id, json, updated_at) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
+        rusqlite::params![json, now],
+    )?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', '1')
+         ON CONFLICT(key) DO NOTHING",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn load_state() -> State {
+    load_state_from(&data_dir())
+}
+
+fn load_state_from(dir: &std::path::Path) -> State {
+    // 优先读 SQLite；库里没有时从旧 state.json 迁移（原文件改名 .bak 留作备份）
+    let mut st = match db_read_state(dir) {
+        Some(st) => st,
+        None => match std::fs::read_to_string(dir.join("state.json"))
+            .or_else(|_| std::fs::read_to_string(dir.join("state.json.bak")))
+        {
+            Ok(s) => {
+                let st: State = serde_json::from_str(&s).unwrap_or_else(|_| State::new());
+                if db_write_state(dir, &st).is_ok() && dir.join("state.json").exists() {
+                    let _ = std::fs::rename(dir.join("state.json"), dir.join("state.json.bak"));
+                }
+                st
+            }
+            Err(_) => State::new(),
+        },
+    };
+    // 规则状态归一：rules_text 为空时填默认规则；未知 pac_mode 按现有规则文本
+    // 归一（有文本视为自定义，否则回白名单预设），避免旧状态升级后模式失效
+    let mut rules_migrated = false;
+    if st.rules_text.trim().is_empty() {
+        st.rules_text = crate::rules::DEFAULT_RULES.to_string();
+        rules_migrated = true;
+    }
+    if !matches!(st.setting.pac_mode.as_str(), "whitelist" | "blacklist" | "gfwlist" | "global" | "rules") {
+        st.setting.pac_mode = if st.rules_text.trim() == crate::rules::DEFAULT_RULES.trim() {
+            "whitelist".to_string()
+        } else {
+            "rules".to_string()
+        };
+        rules_migrated = true;
+    }
+    // 旧版本存下的百分号编码节点名在加载时解码一次
+    let mut changed = false;
+    let mut fix = |name: &mut String| {
+        if name.contains('%') {
+            let d = crate::link::pct_decode(name);
+            if d != *name && !d.contains('\u{fffd}') {
+                *name = d;
+                changed = true;
+            }
+        }
+    };
+    for n in st.servers.iter_mut() {
+        fix(&mut n.name);
+    }
+    for sub in st.subscriptions.iter_mut() {
+        fix(&mut sub.remarks);
+        for n in sub.servers.iter_mut() {
+            fix(&mut n.name);
+        }
+    }
+    if changed || rules_migrated {
+        let _ = save_state_to(dir, &st);
+    }
+    st
+}
+
+pub fn save_state(state: &State) -> Result<()> {
+    save_state_to(&data_dir(), state)
+}
+
+fn save_state_to(dir: &std::path::Path, state: &State) -> Result<()> {
+    db_write_state(dir, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{Node, Protocol};
+
+    #[test]
+    fn sqlite_roundtrip_and_json_migration() {
+        let dir = std::env::temp_dir().join(format!("hapfq-db-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 旧 state.json 迁移：账号与节点保留，原文件改名 .bak
+        let mut st = State::new();
+        st.account = Some(Account { username: "u".into(), salt: "s".into(), hash_hex: "h".into(), hash_phc: String::new() });
+        st.servers.push(Node { name: "n1".into(), protocol: Protocol::Vless, address: "a.example.com".into(), port: 443, ..Default::default() });
+        std::fs::write(dir.join("state.json"), serde_json::to_string(&st).unwrap()).unwrap();
+        let loaded = load_state_from(&dir);
+        assert_eq!(loaded.account.as_ref().unwrap().username, "u");
+        assert_eq!(loaded.servers.len(), 1);
+        assert!(dir.join("hapfq.db").exists());
+        assert!(dir.join("state.json.bak").exists());
+        assert!(!dir.join("state.json").exists());
+        // SQLite 往返：改动后保存再读
+        let mut st2 = loaded;
+        st2.account.as_mut().unwrap().hash_phc = "$argon2id$test".into();
+        save_state_to(&dir, &st2).unwrap();
+        let loaded2 = load_state_from(&dir);
+        assert_eq!(loaded2.account.unwrap().hash_phc, "$argon2id$test");
+        // 库损坏回退：把 state 行改成坏 JSON，应改名坏库并从 .bak 恢复
+        {
+            let conn = open_db(&dir).unwrap();
+            conn.execute("UPDATE state SET json = 'not-json' WHERE id = 1", []).unwrap();
+        }
+        let loaded3 = load_state_from(&dir);
+        assert_eq!(loaded3.account.as_ref().unwrap().username, "u");
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_bogus_nodes_and_remap_connected() {
+        let mut st = State::new();
+        st.subscriptions.push(Subscription { address: "https://panel.example.com/api/v1/client/subscribe?token=x".into(), remarks: String::new(), servers: vec![],
+            status: String::new(), info: String::new(), auto_select: false, updated_at: 0 });
+        st.servers.push(Node { name: "panel.example.com:8080".into(), protocol: Protocol::Http, address: "panel.example.com".into(), port: 8080, ..Default::default() });
+        st.servers.push(Node { name: "myproxy".into(), protocol: Protocol::Http, address: "1.2.3.4".into(), port: 8080, ..Default::default() });
+        st.connected = Some("server:2".into());
+        assert_eq!(st.clean_bogus_subscription_nodes(), 1);
+        assert_eq!(st.servers.len(), 1);
+        assert_eq!(st.connected.as_deref(), Some("server:1"));
+        st.servers.insert(0, Node { name: "panel.example.com:8080".into(), protocol: Protocol::Http, address: "panel.example.com".into(), port: 8080, ..Default::default() });
+        st.connected = Some("server:1".into());
+        assert_eq!(st.clean_bogus_subscription_nodes(), 1);
+        assert!(st.connected.is_none());
+    }
+
+    #[test]
+    fn locator_resolve_and_touch() {
+        let mut st = State::new();
+        st.servers.push(Node { name: "A".into(), protocol: Protocol::Vless, address: "a.com".into(), port: 443, credential: "u".into(), method: String::new(), network: String::new(), tls: false, sni: String::new(), path: String::new(), host: String::new(), group: String::new(), ..Default::default() });
+        assert_eq!(st.resolve("server:1").unwrap().name, "A");
+        assert!(st.resolve("server:2").is_err());
+        let t = st.touch(false);
+        assert_eq!(t["servers"][0]["locator"], "server:1");
+    }
+
+    #[test]
+    fn manual_groups_crud_and_auto() {
+        let mut st = State::default();
+        let mk = |name: &str| Node { name: name.into(), protocol: Protocol::Vless, address: "1.2.3.4".into(), port: 443, credential: "u".into(), ..Default::default() };
+        st.servers = vec![mk("a"), mk("b"), mk("c")];
+        st.group_op("create", 0, "常用", "", "").unwrap();
+        assert!(st.group_op("create", 0, "常用", "", "").is_err());
+        st.group_op("move", 0, "", "server:2", "常用").unwrap();
+        assert_eq!(st.servers[1].mgroup, "常用");
+        assert!(st.group_op("move", 0, "", "sub:1:1", "常用").is_err());
+        // 自动组按组取候选：默认组 a,c；常用组只有 b
+        assert_eq!(st.auto_candidates("auto:grp:0").len(), 2);
+        assert_eq!(st.auto_candidates("auto:grp:1").len(), 1);
+        assert_eq!(st.auto_candidates("auto:manual").len(), 2);
+        assert!(st.auto_label("auto:grp:1").unwrap().contains("常用"));
+        // 改名同步节点
+        st.group_op("rename", 1, "主力", "", "").unwrap();
+        assert_eq!(st.servers[1].mgroup, "主力");
+        // 默认组改名
+        st.group_op("rename", 0, "我的节点", "", "").unwrap();
+        assert!(st.auto_label("auto:manual").unwrap().contains("我的节点"));
+        // 删组节点回默认
+        st.group_op("delete", 1, "", "", "").unwrap();
+        assert_eq!(st.servers[1].mgroup, "");
+        assert!(st.group_op("delete", 0, "", "", "").is_err());
+        // touch 带分组信息
+        let t = st.touch(false);
+        assert_eq!(t["manualGroupName"], "我的节点");
+        assert_eq!(t["servers"][0]["group"], "");
+    }
+
+    #[test]
+    fn auto_candidates_rank_and_filter() {
+        let mut st = State::new();
+        let mk = |name: &str, proto: crate::node::Protocol| crate::node::Node { name: name.into(), protocol: proto, address: "1.2.3.4".into(), port: 443, ..Default::default() };
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(), remarks: String::new(), status: String::new(), info: String::new(), auto_select: false, updated_at: 0,
+            servers: vec![
+                mk("slow", crate::node::Protocol::Vless),
+                mk("fast", crate::node::Protocol::Vless),
+                mk("dead", crate::node::Protocol::Vless),
+                mk("anytls-fast", crate::node::Protocol::Anytls),
+                mk("untested", crate::node::Protocol::Vless),
+            ],
+        });
+        st.http_latencies.insert("sub:1:1".into(), "300ms".into());
+        st.http_latencies.insert("sub:1:2".into(), "50ms".into());
+        st.http_latencies.insert("sub:1:3".into(), "timeout".into());
+        st.latencies.insert("sub:1:3".into(), "timeout".into());
+        st.http_latencies.insert("sub:1:4".into(), "10ms".into());
+        let cands = st.auto_candidates("auto:sub:1");
+        // 最快是 anytls(10ms) 孤例，但前 10 中 Xray 家族 3 : sing-box 1 多数决选 Xray
+        let names: Vec<&str> = cands.iter().map(|(_, n)| n.name.as_str()).collect();
+        assert_eq!(names, vec!["fast", "slow", "untested"]);
+        // 去掉 anytls 后结果不变：vless 家族按真测速排序，dead 剔除，untested 最后
+        st.http_latencies.insert("sub:1:4".into(), "timeout".into());
+        st.latencies.insert("sub:1:4".into(), "timeout".into());
+        let cands = st.auto_candidates("auto:sub:1");
+        let names: Vec<&str> = cands.iter().map(|(_, n)| n.name.as_str()).collect();
+        assert_eq!(names, vec!["fast", "slow", "untested"]);
+        assert!(st.auto_label("auto:sub:1").unwrap().contains("3 个候选"));
+        assert!(st.auto_candidates("auto:sub:9").is_empty());
+    }
+
+    #[test]
+    fn auto_candidates_family_majority_vote() {
+        // 最快是孤例 hysteria2，其后 9 个 vless -> 选 Xray 家族，候选为 vless 前 10（即 9 个）
+        let mut st = State::new();
+        let mut servers = vec![Node { name: "hy2-fast".into(), protocol: crate::node::Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, ..Default::default() }];
+        for i in 1..=9 {
+            servers.push(Node { name: format!("vless-{i}"), protocol: crate::node::Protocol::Vless, address: "1.2.3.4".into(), port: 443, ..Default::default() });
+        }
+        st.subscriptions.push(Subscription { address: "https://example.com/sub".into(), remarks: String::new(), status: String::new(), info: String::new(), auto_select: false, updated_at: 0, servers });
+        st.http_latencies.insert("sub:1:1".into(), "10ms".into());
+        for i in 1..=9 {
+            st.http_latencies.insert(format!("sub:1:{}", i + 1), format!("{}ms", 10 + i * 10));
+        }
+        let cands = st.auto_candidates("auto:sub:1");
+        let names: Vec<String> = cands.iter().map(|(_, n)| n.name.clone()).collect();
+        assert_eq!(names, (1..=9).map(|i| format!("vless-{i}")).collect::<Vec<_>>());
+        assert!(cands.iter().all(|(_, n)| !n.uses_singbox()));
+        // 平局（1 hy2 最快 + 1 vless）跟随最快节点 -> sing-box 家族只剩 hy2
+        let mut st = State::new();
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(), remarks: String::new(), status: String::new(), info: String::new(), auto_select: false, updated_at: 0,
+            servers: vec![
+                Node { name: "hy2-fast".into(), protocol: crate::node::Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, ..Default::default() },
+                Node { name: "vless-1".into(), protocol: crate::node::Protocol::Vless, address: "1.2.3.4".into(), port: 443, ..Default::default() },
+            ],
+        });
+        st.http_latencies.insert("sub:1:1".into(), "10ms".into());
+        st.http_latencies.insert("sub:1:2".into(), "20ms".into());
+        let cands = st.auto_candidates("auto:sub:1");
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].1.name, "hy2-fast");
+    }
+
+    #[test]
+    fn old_state_json_still_loads() {
+        // 早期 state.json 没有 http_latencies/sys_proxy_*/节点新字段，必须能直接加载
+        let old = r#"{"account":null,"servers":[{"name":"HK-01","protocol":"vless","address":"example.com","port":443,"credential":"u1"}],"subscriptions":[],"connected":"server:1","outbounds":[],"setting":{},"ports":{},"legacyRules":"default: proxy\n","latencies":{}}"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.servers.len(), 1);
+        assert_eq!(st.servers[0].obfs, "");
+        assert_eq!(st.servers[0].up_mbps, 0);
+        assert!(!st.sys_proxy_on);
+        assert_eq!(st.sys_proxy_mode, "");
+        assert_eq!(st.connected_node().unwrap().name, "HK-01");
+        // 已移除的旧字段被忽略，rules_text 缺省为空（加载归一时填默认规则）
+        assert_eq!(st.rules_text, "");
+    }
+
+    #[test]
+    fn old_state_json_without_custom_rules_text_loads() {
+        // 1.2.0 及以前的 state.json 没有 custom_rules_text 字段，必须能加载且为空串
+        let old = r#"{"account":null,"servers":[],"subscriptions":[],"connected":null,"outbounds":[],"setting":{},"ports":{},"legacyRules":"","rules_text":"suffix:cn -> direct\n","latencies":{}}"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.custom_rules_text, "");
+        assert_eq!(st.rules_text, "suffix:cn -> direct\n");
+        // 新字段往返：写入后序列化再读回不丢
+        let mut st = State::new();
+        st.custom_rules_text = "suffix:corp.example -> direct\n".into();
+        let st2: State = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(st2.custom_rules_text, "suffix:corp.example -> direct\n");
+    }
+
+    #[test]
+    fn load_normalizes_empty_rules_and_unknown_mode() {
+        let dir = std::env::temp_dir().join(format!("hapfq-rules-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 旧状态：无 rules_text、pac_mode 为未知旧值、含已移除的旧字段
+        let old = r#"{"account":null,"servers":[],"subscriptions":[],"connected":null,"outbounds":[],"setting":{"pacMode":"legacy-mode"},"ports":{},"legacyRules":"default: proxy\n","latencies":{}}"#;
+        std::fs::write(dir.join("state.json"), old).unwrap();
+        let st = load_state_from(&dir);
+        assert_eq!(st.rules_text, crate::rules::DEFAULT_RULES);
+        assert_eq!(st.setting.pac_mode, "whitelist");
+        let r = crate::rules::parse_rules(&st.rules_text).unwrap();
+        assert_eq!(r.default_outbound, "proxy");
+        // 归一结果已落库：再读一次保持一致
+        let st2 = load_state_from(&dir);
+        assert_eq!(st2.rules_text, st.rules_text);
+        assert_eq!(st2.setting.pac_mode, "whitelist");
+    }
+}
