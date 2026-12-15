@@ -88,7 +88,7 @@ table.nodes tr.autorow td.alias{color:var(--accent)}
 .latcell .mini{font-size:11.5px;color:var(--muted)}
 #logPanel{background:#fff;border:1px solid var(--border);border-radius:12px;margin:12px 0;padding:10px 14px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
 #logPanel pre{margin:8px 0 2px}
-#statusBar{position:fixed;left:0;width:100vw;bottom:0;z-index:30;background:#0f172a;color:#e2e8f0;display:flex;gap:0;align-items:center;padding:6px 10px;font-size:12.5px;flex-wrap:wrap;border-top:1px solid #1e293b}
+#statusBar{position:fixed;left:0;right:calc(100% - 100vw);bottom:0;z-index:30;background:#0f172a;color:#e2e8f0;display:flex;gap:0;align-items:center;padding:6px 10px;font-size:12.5px;flex-wrap:wrap;border-top:1px solid #1e293b}
 #statusBar .sb{display:flex;gap:6px;align-items:center;white-space:nowrap;padding:2px 12px;border-right:1px solid #1e293b}
 #statusBar .sb:last-child{border-right:0}
 #statusBar button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:0 10px;height:26px;font-size:12px}
@@ -325,7 +325,7 @@ function sortNodes(list){const mode=$('sortSel').value;const arr=[...list];
 function sortByLatency(){if($('sortSel').value==='latency')latDesc=!latDesc;else{$('sortSel').value='latency';latDesc=false;syncCselLabels();}renderNodes();}
 function filterNodes(list){const q=$('search').value.trim().toLowerCase();const hideT=$('hideTimeout').checked;
  return list.filter(n=>{if(q&&!(n.name.toLowerCase().includes(q)||(n.address||'').toLowerCase().includes(q)))return false;
-  if(hideT){const b=bestLat(n);if(b&&b.ms===null)return false;}return true;});}
+  if(hideT){if(n.httpLatency==='timeout')return false;if(!n.httpLatency&&n.pingLatency==='timeout')return false;}return true;});}
 function hostOf(n){const a=n.address||'';if(n.port&&a.endsWith(':'+n.port))return a.slice(0,a.length-String(n.port).length-1);return a;}
 function latCell(n){const h=n.httpLatency,t=n.pingLatency;
  const line=(label,v)=>{if(!v)return '';if(v==='timeout')return `<div><span class="mini">${label}</span> <span class="lat bad" style="font-size:12px">timeout</span></div>`;const ms=latMs(v);const c=ms===null?'bad':ms<=200?'good':ms<=500?'mid':'bad';return `<div><span class="mini">${label}</span> <span class="lat ${c}" style="font-size:12px">${esc(v)}</span></div>`;};
