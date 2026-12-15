@@ -311,10 +311,11 @@ function autoExitText(){const cs=connInfo();if(!cs||!(cs.locator||'').startsWith
 let curTab='all';let latDesc=false;let importOpen=true;
 function switchTab(name){document.querySelectorAll('#tabNav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
  ['nodes','rules','settings','update'].forEach(t=>$('page-'+t).classList.toggle('hidden',t!==name));
+ if(name==='nodes')fitTableSoon();
  if(name==='settings'){loadTun();loadSysProxy();if(!advLoaded)loadAdvSettings();loadSubAuto();}
  if(name==='update'&&!coreUpdLoaded)loadCoreUpdates();
  if(name==='rules'){api('rules').then(r=>applyRulesMeta(r,true)).catch(()=>{});}}
-function toggleImport(){importOpen=!importOpen;$('importBody').style.display=importOpen?'':'none';$('importToggle').classList.toggle('closed',!importOpen);}
+function toggleImport(){importOpen=!importOpen;$('importBody').style.display=importOpen?'':'none';$('importToggle').classList.toggle('closed',!importOpen);fitTableSoon();}
 function setTab(k){curTab=k;renderNodes();}
 function findNode(loc){if(!stateData||!loc)return null;for(const n of stateData.servers||[])if(n.locator===loc)return n;for(const s of stateData.subscriptions||[])for(const n of s.servers)if(n.locator===loc)return n;return null;}
 function sortNodes(list){const mode=$('sortSel').value;const arr=[...list];
@@ -397,8 +398,9 @@ function renderSubTabs(segs){const total=segs.reduce((a,x)=>a+x.nodes.length,0);
  <button class="ghost" onclick="renameGroup(${seg.grp})">分组改名</button>
  ${seg.grp>0?`<button class="danger" onclick="deleteGroup(${seg.grp})">删除分组</button>`:''}`;}
  $('subTools').innerHTML=tools;}
-function fitTable(){const tw=document.querySelector('.tablewrap');if(!tw)return;const sb=document.querySelector('.statusbar');const sbH=sb?sb.offsetHeight:46;const top=tw.getBoundingClientRect().top+window.scrollY;const avail=window.innerHeight-(top-window.scrollY)-sbH-14;tw.style.maxHeight=Math.max(180,avail)+'px';}
-window.addEventListener('resize',fitTable);
+function fitTable(){const tw=document.querySelector('.tablewrap');if(!tw||tw.offsetParent===null)return;const sb=$('statusBar');const sbH=sb?sb.offsetHeight:46;const docTop=tw.getBoundingClientRect().top+window.scrollY;let avail=window.innerHeight-docTop-sbH-14;const lp=$('logPanel');if(lp&&logOpen){const lpH=lp.offsetHeight+12;if(avail-lpH>=300)avail-=lpH;}tw.style.maxHeight=Math.max(180,avail)+'px';}
+let fitRaf=0;function fitTableSoon(){if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitTable();});}
+window.addEventListener('resize',fitTableSoon);
 function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.connectedServer&&stateData.connectedServer[0])?stateData.connectedServer[0].locator:'';if(conn==='auto:manual')conn='auto:grp:0';
  const segs=segments();
  if(curTab!=='all'&&!segs.some(x=>x.key===curTab))curTab='all';
@@ -426,7 +428,7 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  const pill=$('corePill');pill.textContent=stateData.running?'核心运行中':'核心未运行';pill.className='pill'+(stateData.running?' on':'');const sw=$('coreSwitch');if(sw&&!sw.disabled)sw.checked=!!stateData.running;
 }
 let logOpen=true;
-function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);}
+function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);fitTableSoon();}
 async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;}catch(e){}}
 function sbTunClick(){if(!tunState.installed){switchTab('settings');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
 async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
@@ -589,7 +591,7 @@ async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{
 async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});toast('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){toast('恢复失败：'+e.message,'err')}}
 setInterval(async()=>{if(!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
  try{stateData=await api('state');renderNodes();}catch(e){}},15000);
-function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.offsetHeight;document.body.style.paddingBottom=(h+10)+'px';$('toasts').style.bottom=(h+10)+'px';}
+function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.offsetHeight;document.body.style.paddingBottom=(h+10)+'px';$('toasts').style.bottom=(h+10)+'px';fitTableSoon();}
 if(window.ResizeObserver)new ResizeObserver(syncBarHeight).observe($('statusBar'));
 window.addEventListener('resize',syncBarHeight);syncBarHeight();
 if(token){showApp();loadVersion();refresh();}else{$('loginCard').classList.remove('hidden');}

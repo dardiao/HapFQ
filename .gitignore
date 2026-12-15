@@ -30,13 +30,7 @@ Desktop.ini
 .vscode/
 .idea/
 
-*.pkg
-*.dgst
-stage/
-pkgroot/
-xrayx/
-sbx/
-
+# Local pkg build outputs
 *.pkg
 *.dgst
 stage/
