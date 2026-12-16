@@ -7,10 +7,17 @@ taskkill /IM xray.exe /T /F | Out-Null
 taskkill /IM hapfq.exe /T /F | Out-Null
 schtasks /Delete /TN HapFQTun /F | Out-Null
 # 系统代理若指向 HapFQ 端口必须关闭，否则卸载后浏览器指向已删除的代理、全机断网；
-# 只关指向 HapFQ 端口的，别家软件的代理不动
+# 只关指向 HapFQ 实际端口的（守护落盘的 ports.txt，读不到回退默认三端口），别家本地代理不动
 $inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $server = (Get-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer
-if ($server -match '(^|;)(socks|http|https)=127\.0\.0\.1:\d+' -or $server -match '127\.0\.0\.1:(20170|20171|20172)') {
+$hapPorts = @('20170', '20171', '20172')
+$portsFile = Join-Path $env:USERPROFILE '.hapfq\ports.txt'
+if (Test-Path $portsFile) {
+  $fromFile = @(Get-Content $portsFile | Where-Object { $_ -match '^\d+$' })
+  if ($fromFile.Count -gt 0) { $hapPorts = $fromFile }
+}
+$portPattern = '127\.0\.0\.1:(' + ($hapPorts -join '|') + ')(?!\d)'
+if ($server -match $portPattern) {
   Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0
   Add-Type -Namespace WinINet -Name Native -MemberDefinition '[DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'
   [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null

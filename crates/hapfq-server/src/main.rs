@@ -2202,18 +2202,55 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(s): Json<Setting>) -> 
 async fn get_ports(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.ports).unwrap())
 }
+/// 端口当前能否绑定（被其他程序占用则 false）。改端口保存前预检，
+/// 避免新端口被占时核心起不来、系统代理还被改指向死端口。
+fn port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Response {
     if let Err(e) = p.validate() {
         return fail(e);
     }
-    let (sys_on, sys_mode) = {
+    let (old, sys_on, sys_mode) = {
+        let st = app.state.lock().await;
+        (st.ports.clone(), st.sys_proxy_on, st.sys_proxy_mode.clone())
+    };
+    let running = core_running(&app).await;
+    // 预检：核心在跑时现端口是自家核心占着的（重启会释放），跳过；其余新端口被占直接拒绝、不落盘
+    let own = [old.socks5, old.http, old.http_with_pac];
+    for (name, port) in [("SOCKS 端口", p.socks5), ("HTTP 端口", p.http), ("规则端口", p.http_with_pac)] {
+        if running && own.contains(&port) {
+            continue;
+        }
+        if !port_free(port) {
+            return fail(format!("{name} {port} 已被其他程序占用，未保存。请换一个空闲端口（避开其他代理软件的端口）。"));
+        }
+    }
+    {
         let mut st = app.state.lock().await;
         st.ports = p.clone();
         let _ = save_state(&st);
-        (st.sys_proxy_on, st.sys_proxy_mode.clone())
-    };
-    // 核心在跑则以新端口重启；系统代理开着则按原模式重写指向新端口
-    restart_if_running(&app).await;
+    }
+    // 核心在跑则以新端口重启；重启失败回滚到原端口并恢复核心，系统代理只在核心确认运行后才重写
+    if running {
+        if let Err(e) = start_core(&app).await {
+            {
+                let mut st = app.state.lock().await;
+                st.ports = old.clone();
+                let _ = save_state(&st);
+            }
+            let restored = start_core(&app).await;
+            if sys_on {
+                if restored.is_ok() {
+                    let mode = if sys_mode == "rule" { "rule" } else { "global" };
+                    let _ = set_system_proxy(true, mode, &old).await;
+                }
+                // 恢复失败时 start_core 已回滚关系统代理，不再指向死端口
+            }
+            return fail(format!("新端口启动核心失败（{e}），已恢复原端口（socks {} http {} 规则 {}）。", old.socks5, old.http, old.http_with_pac));
+        }
+    }
     if sys_on {
         let mode = if sys_mode == "rule" { "rule" } else { "global" };
         match set_system_proxy(true, mode, &p).await {
@@ -4091,7 +4128,32 @@ fn rescue_win() {
     } else {
         println!("✗ 直连自检未通（百度返回 {code}）：检查网线/Wi-Fi，或重启电脑后再试");
     }
-    println!("守护未运行时双击 HapFQ 快捷方式，或运行 hapfq.exe");
+    // 5) 确守护在跑并打开页面
+    let ver = | | std::process::Command::new("curl.exe").args(["-s", "--max-time", "2", "http://127.0.0.1:2017/api/version"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    if !ver().contains("\"version\"") {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let _ = std::process::Command::new("wscript.exe").arg(dir.join("run-hidden.vbs")).spawn();
+            }
+        }
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if ver().contains("\"version\"") { break; }
+        }
+    }
+    if ver().contains("\"version\"") {
+        println!("✓ 守护已运行，正在打开页面…");
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", "http://127.0.0.1:2017"]).status();
+    } else {
+        println!("✗ 守护仍未起来：请双击 HapFQ 快捷方式，或重装安装包");
+    }
+    // 快捷方式启动时窗口一闪而过看不到结果：停住等回车（HAPFQ_NO_PAUSE=1 跳过）
+    if std::env::var("HAPFQ_NO_PAUSE").is_err() {
+        println!("按回车关闭窗口…");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -4149,7 +4211,39 @@ fn rescue_unix() {
     } else {
         println!("✗ 直连自检未通（百度返回 {code}）：检查 Wi-Fi/网线，或重启 Mac 后再试");
     }
-    println!("守护未运行时执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist");
+    // 5) 确守护在跑：页面打不开多半是守护没起来，rescue 一并拉起并打开页面
+    let ver = | | std::process::Command::new("curl").args(["-s", "--max-time", "2", "http://127.0.0.1:2017/api/version"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    if !ver().contains("\"version\"") {
+        let uid = std::process::Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let out = std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), "/Library/LaunchAgents/com.hapfq.plist"]).output();
+        if let Ok(o) = &out {
+            if !o.status.success() {
+                // 任务还挂在 launchd 里但进程没监听时 bootstrap 会失败：kickstart 强制重启兜底
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                println!("· bootstrap 未成功（{err}），改用 kickstart 强制重启守护…");
+                let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]).status();
+            }
+        }
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if ver().contains("\"version\"") { break; }
+        }
+        if !ver().contains("\"version\"") {
+            let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]).status();
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if ver().contains("\"version\"") { break; }
+            }
+        }
+    }
+    let v = ver();
+    if v.contains("\"version\"") {
+        println!("✓ 守护已运行，正在打开页面…");
+        let _ = std::process::Command::new("open").arg("http://127.0.0.1:2017").status();
+    } else {
+        println!("✗ 守护仍未起来：请执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist，或重装安装包");
+    }
 }
 
 #[tokio::main]
@@ -4239,6 +4333,15 @@ mod tests {
         let ports = hapfq_core::setting::Ports::default();
         assert!(super::is_hapfq_proxy_url("socks5h://127.0.0.1:20170", &ports));
         assert!(!super::is_hapfq_proxy_url("socks5h://127.0.0.1:7891", &ports));
+    }
+
+    #[test]
+    fn port_free_detects_occupied() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = listener.local_addr().unwrap().port();
+        assert!(!super::port_free(taken));
+        drop(listener);
+        assert!(super::port_free(taken));
     }
 
     #[test]

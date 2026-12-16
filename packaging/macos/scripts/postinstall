@@ -73,12 +73,25 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   i=0
   while [ $i -lt 20 ]; do
     sleep 0.5
+    # bootout 异步竞态时首轮 bootstrap 可能落空：3 秒还没起来就再 bootstrap 一次
+    if [ $i -eq 6 ]; then
+      launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
+    fi
     RESP=$(curl -s --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "")
     case "$RESP" in
       *'"version":"'"$EXPECTED"'"'*) OK=1; break ;;
     esac
     i=$((i+1))
   done
+  # 桌面一键恢复：页面打不开时双击即可（停 TUN/核心/代理 + 拉起守护 + 开页面）
+  RESCUE_CMD="$USER_HOME/Desktop/HapFQ紧急恢复.command"
+  # 桌面文件写入失败不能阻断安装与开页面（set -e 下裸命令失败会中断脚本）
+  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_CMD" 2>/dev/null; then
+    chmod +x "$RESCUE_CMD" 2>/dev/null || true
+    chown "$CONSOLE_USER" "$RESCUE_CMD" 2>/dev/null || true
+  else
+    echo "WARN: 桌面恢复入口写入失败（不影响守护与页面）"
+  fi
   if [ -n "$OK" ]; then
     echo "daemon $EXPECTED up"
     launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true

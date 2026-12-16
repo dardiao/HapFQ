@@ -88,14 +88,17 @@ table.nodes tr.autorow td.alias{color:var(--accent)}
 .latcell .mini{font-size:11.5px;color:var(--muted)}
 #logPanel{background:#fff;border:1px solid var(--border);border-radius:12px;margin:12px 0;padding:10px 14px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
 #logPanel pre{margin:8px 0 2px}
-#statusBar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:#0f172a;color:#e2e8f0;display:flex;gap:0;align-items:center;padding:6px 10px;font-size:12.5px;flex-wrap:wrap;border-top:1px solid #1e293b}
-#statusBar .sb{display:flex;gap:6px;align-items:center;white-space:nowrap;padding:2px 12px;border-right:1px solid #334155}
+#statusBar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:#ffffff;color:#1e293b;display:flex;gap:0;align-items:center;padding:6px 10px;font-size:12.5px;flex-wrap:wrap;border-top:1px solid #e2e8f0;box-shadow:0 -4px 16px rgba(15,23,42,.06)}
+#statusBar .sb{display:flex;gap:6px;align-items:center;white-space:nowrap;padding:2px 12px;border-right:1px solid #e2e8f0}
 #statusBar .sb:last-child{border-right:0}
-#statusBar button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:0 10px;height:26px;font-size:12px}
-#statusBar button:hover{background:#273449;border-color:#475569}
-#statusBar button.on{background:#14532d;border-color:#166534;color:#bbf7d0}
-#statusBar select{width:auto;background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:4px 6px;font-size:12px}
-#statusBar .dim{color:#94a3b8}
+#statusBar .sb>button{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;padding:0 10px;height:26px;font-size:12px}
+#statusBar .sb>button:hover{background:#e2e8f0;border-color:#94a3b8}
+#statusBar .sb>button.on{background:#dcfce7;border-color:#86efac;color:#166534}
+#statusBar .cselmenu button{background:none;border:none;height:auto}
+#statusBar .cselmenu button:hover{background:var(--accent-bg)}
+#statusBar .cselmenu button.on{background:none;color:var(--accent);font-weight:600}
+#statusBar select{width:auto;background:#ffffff;color:#1e293b;border:1px solid #cbd5e1;padding:4px 6px;font-size:12px}
+#statusBar .dim{color:#64748b}
 #sbNode{flex:1 1 auto;min-width:220px}
 #sbTraffic{font-variant-numeric:tabular-nums}
 body{padding-bottom:46px;overflow-x:hidden}
@@ -122,10 +125,10 @@ body{padding-bottom:46px;overflow-x:hidden}
 .opsmenu .menu .mhead{padding:4px 10px;font-size:11px;color:#94a3b8}
 .opsmenu{position:relative;display:inline-block}
 .opsmenu>button{white-space:nowrap;height:28px;padding:0 10px;font-size:12.5px;border-radius:7px}
-.sb .cselbtn{background:#1e293b;border-color:#334155;color:#e2e8f0;padding:0 9px;height:26px;font-size:12px}
-.sb .cselbtn:hover{background:#273449;border-color:#475569}
-.sb .cselmenu{background:#0f172a;border-color:#334155}
-.sb .cselmenu button{color:#e2e8f0}
+.sb .cselbtn{background:#ffffff;border-color:#cbd5e1;color:#1e293b;padding:0 9px;height:26px;font-size:12px}
+.sb .cselbtn:hover{background:#f8fafc;border-color:#94a3b8}
+.sb .cselmenu{background:#ffffff;border-color:#e2e8f0}
+.sb .cselmenu button{color:#1e293b}
 .sb .cselmenu button:hover{background:#1e293b}
 .sb .cselmenu button.on{color:#93c5fd}
 .autostrip{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
@@ -220,8 +223,8 @@ body{padding-bottom:46px;overflow-x:hidden}
 间隔 <select id="subAutoInterval" style="width:auto"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select>
 <button onclick="saveSubAuto()">保存</button> <button class="ghost" onclick="updateAllSubs()">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p></div>
 <div class="card"><h3>紧急恢复</h3>
-<p class="row"><span class="muted">页面打不开、代理异常时，在终端执行下面这条命令：一键停 TUN、停核心、关系统代理并自检直连。</span></p>
-<p class="row"><code id="rescueCmd" style="background:#0f172a;color:#e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
+<p class="row"><span class="muted">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</span></p>
+<p class="row"><code id="rescueCmd" style="background:#f1f5f9;color:#1e293b;border:1px solid #e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
 <button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p></div>
 <div class="card"><h3>高级设置</h3>
 <p class="row"><span class="flabel">日志等级</span><select id="advLogLevel" style="width:auto"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select>

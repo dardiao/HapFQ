@@ -55,6 +55,8 @@ Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-h
 Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"
 Name: "{group}\卸载 HapFQ"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"
+Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"
 
 [Run]
 ; 装 TUN 计划任务（安装器已是管理员权限，直接运行）
@@ -67,18 +69,44 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Win
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\tun-remove.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "HapFQTunRemove"
 
 [Code]
+// ProxyServer 是否指向给定端口（端口后须是非数字或串尾，避免 20170 误配 201701）
+function ProxyPointsToPort(const ProxyServer, Port: String): Boolean;
+var
+  P: Integer;
+  After: String;
+begin
+  P := Pos('127.0.0.1:' + Port, ProxyServer);
+  if P = 0 then
+    Result := False
+  else
+  begin
+    After := Copy(ProxyServer, P + 10 + Length(Port), 1);
+    Result := (After = '') or ((After < '0') or (After > '9'));
+  end;
+end;
+
 // 覆盖安装前先停旧进程，否则 exe 被占用写不进去（升级时 TUN 路由也会被 sing-box 退出恢复）
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   ProxyServer: String;
+  PortLines: TArrayOfString;
+  I: Integer;
+  IsHapFqProxy: Boolean;
 begin
   // 系统代理若指向 HapFQ 端口先关闭：守护被杀后代理会指向死端口，新守护启动对账也会关，
-  // 但安装中途断网会让用户误以为装坏了；只关 HapFQ 自己的：守护写的是 socks=/http= 形式
-  // （自定义端口也覆盖），另兼容默认端口的旧写法
+  // 但安装中途断网会让用户误以为装坏了；只关指向 HapFQ 实际端口的（守护落盘 ports.txt，
+  // 读不到回退默认三端口），别家本地代理不动
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyServer', ProxyServer) then
-    if (Pos('socks=127.0.0.1:', ProxyServer) > 0) or (Pos('http=127.0.0.1:', ProxyServer) > 0) or (Pos('127.0.0.1:2017', ProxyServer) > 0) then
+  begin
+    IsHapFqProxy := ProxyPointsToPort(ProxyServer, '20170') or ProxyPointsToPort(ProxyServer, '20171') or ProxyPointsToPort(ProxyServer, '20172');
+    if LoadStringsFromFile(ExpandConstant('{%USERPROFILE}\.hapfq\ports.txt'), PortLines) then
+      for I := 0 to GetArrayLength(PortLines) - 1 do
+        if Trim(PortLines[I]) <> '' then
+          IsHapFqProxy := IsHapFqProxy or ProxyPointsToPort(ProxyServer, Trim(PortLines[I]));
+    if IsHapFqProxy then
       RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyEnable', 0);
+  end;
   Exec('schtasks.exe', '/End /TN HapFQTun', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM hapfq-sing-box.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM sing-box.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

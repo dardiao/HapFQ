@@ -52,6 +52,9 @@ impl Ports {
             if self.api == UI_PORT || self.api == self.socks5 || self.api == self.http || self.api == self.http_with_pac {
                 return Err(format!("API 端口 {} 与其他端口冲突", self.api));
             }
+            if self.api == XRAY_API_PORT || self.api == CLASH_API_PORT_FIXED {
+                return Err(format!("API 端口 {} 不能用：这是核心内部 API 端口（20173/20174）", self.api));
+            }
         }
         Ok(())
     }
@@ -136,9 +139,12 @@ pub fn parse_dns_hosts(text: &str) -> Result<Vec<(String, Vec<String>)>, String>
             return Err(format!("DNS hosts 第 {line_no} 行格式错误：应为「域名=IP」，如 example.com=1.2.3.4"));
         };
         let domain = domain.trim().to_lowercase();
+        // 单标签内网名（如 nas）也允许；拒绝空标签与首尾点/连字符
         if domain.is_empty()
             || domain.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-            || !domain.contains('.')
+            || domain.starts_with(['.', '-'])
+            || domain.ends_with(['.', '-'])
+            || domain.contains("..")
         {
             return Err(format!("DNS hosts 第 {line_no} 行域名不合法：「{}」", domain.trim()));
         }
@@ -276,7 +282,9 @@ mod tests {
         // 错误带行号
         assert!(parse_dns_hosts("ok.com=1.1.1.1\nbadline\n").unwrap_err().contains("第 2 行"));
         assert!(parse_dns_hosts("ok.com=999.1.1.1\n").unwrap_err().contains("第 1 行"));
-        assert!(parse_dns_hosts("nodot=1.1.1.1\n").unwrap_err().contains("域名不合法"));
+        // 单标签内网名允许；空标签不合法
+        assert_eq!(parse_dns_hosts("nas=192.168.1.10\n").unwrap()[0].0, "nas");
+        assert!(parse_dns_hosts("a..b=1.1.1.1\n").unwrap_err().contains("域名不合法"));
         assert!(parse_dns_hosts("ok.com=\n").unwrap_err().contains("缺少 IP"));
         assert!(parse_dns_hosts("ok.com=1.1.1.1,abc\n").unwrap_err().contains("IP 不合法"));
     }

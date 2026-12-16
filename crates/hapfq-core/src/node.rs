@@ -200,31 +200,42 @@ impl Node {
     /// 节点身份键（去重判定）：协议+服务器+端口+凭据+传输关键参数。
     /// 不含显示名/分组/证书指纹/指纹伪装——同身份不同名字的机场节点视为同一节点。
     pub fn identity_key(&self) -> String {
-        format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.protocol.as_str(),
+        // 含全部会影响连接行为的字段：tls/allow_insecure（安全语义不同不得合并）、
+        // hysteria2 带宽、WireGuard 地址/reserved/预共享密钥；不含显示名/分组/utls 指纹。
+        // 字段用 \u{1f} 连接并剔除字段内的该字符，避免分隔符碰撞误判同一节点。
+        let parts: Vec<String> = vec![
+            self.protocol.as_str().to_string(),
             self.address.trim().to_lowercase(),
-            self.port,
-            self.credential,
-            self.username,
-            self.method,
+            self.port.to_string(),
+            self.credential.clone(),
+            self.username.clone(),
+            self.method.clone(),
             normalize_network(&self.network),
-            self.security,
-            self.sni,
-            self.path,
-            self.host,
-            self.flow,
-            self.public_key,
-            self.short_id,
-            self.alter_id,
-            self.mode,
-            self.obfs,
-            self.obfs_password,
-            self.congestion_control,
-            self.udp_relay_mode,
-            self.wg_private_key,
-            self.wg_public_key,
-        )
+            self.tls.to_string(),
+            self.security.clone(),
+            self.sni.clone(),
+            self.path.clone(),
+            self.host.clone(),
+            self.flow.clone(),
+            self.public_key.clone(),
+            self.short_id.clone(),
+            self.alter_id.to_string(),
+            self.allow_insecure.to_string(),
+            self.mode.clone(),
+            self.obfs.clone(),
+            self.obfs_password.clone(),
+            self.up_mbps.to_string(),
+            self.down_mbps.to_string(),
+            self.congestion_control.clone(),
+            self.udp_relay_mode.clone(),
+            self.wg_private_key.clone(),
+            self.wg_public_key.clone(),
+            self.wg_address.clone(),
+            self.wg_mtu.to_string(),
+            self.wg_reserved.clone(),
+            self.wg_preshared_key.clone(),
+        ];
+        parts.iter().map(|p| p.replace('\u{1f}', "")).collect::<Vec<_>>().join("\u{1f}")
     }
 
     pub fn display(&self) -> String {

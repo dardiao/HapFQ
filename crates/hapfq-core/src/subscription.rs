@@ -32,7 +32,11 @@ pub fn dedupe_nodes(nodes: Vec<Node>) -> (Vec<Node>, usize) {
 
 /// 过滤关键词拆分：中英文逗号分隔、去空白、去空项、小写化（匹配大小写不敏感）。
 pub fn filter_keywords(raw: &str) -> Vec<String> {
-    raw.split([',', '，']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+    // 中英文逗号与空白（含换行）都作分隔：用户按「日本 香港」填也生效
+    raw.split(|c: char| c == ',' || c == '，' || c.is_whitespace())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// 订阅节点过滤：按节点别名匹配关键词。保留为空 = 全留；排除优先于保留。
@@ -704,6 +708,21 @@ mod tests {
         let (out, removed) = dedupe_nodes(out);
         assert_eq!(removed, 0);
         assert_eq!(out.len(), 4);
+        // 安全语义不同的同址节点不得合并：allow_insecure / tls 不同保留
+        let mut insecure = mk("日本-01 不校验证书", "jp.example.com", 443, "u1", "ws");
+        insecure.allow_insecure = true;
+        let mut plain = mk("日本-01 明文", "jp.example.com", 443, "u1", "ws");
+        plain.tls = false;
+        plain.security = String::new();
+        let (out, removed) = dedupe_nodes(vec![mk("日本-01", "jp.example.com", 443, "u1", "ws"), insecure, plain]);
+        assert_eq!((out.len(), removed), (3, 0));
+        // WireGuard reserved 不同不得合并
+        let wg = |name: &str, reserved: &str| Node {
+            name: name.into(), protocol: Protocol::Wireguard, address: "1.2.3.4".into(), port: 51820,
+            wg_private_key: "k1".into(), wg_public_key: "k2".into(), wg_reserved: reserved.into(), ..Default::default()
+        };
+        let (out, removed) = dedupe_nodes(vec![wg("wg-a", "1,2,3"), wg("wg-b", "4,5,6"), wg("wg-a 副本", "1,2,3")]);
+        assert_eq!((out.len(), removed), (2, 1));
     }
 
     #[test]
@@ -723,7 +742,10 @@ mod tests {
         assert_eq!(removed, 4);
         assert_eq!(out[0].name, "日本-01");
         // 只排除
-        let (out, _) = filter_nodes(nodes, "", "香港,美国");
+        let (out, _) = filter_nodes(nodes.clone(), "", "香港,美国");
+        assert_eq!(out.len(), 3);
+        // 空白分隔同样生效
+        let (out, _) = filter_nodes(nodes, "日本 香港", "");
         assert_eq!(out.len(), 3);
         // 全过滤掉时返回空（调用方负责保留旧列表）
         let (out, removed) = filter_nodes(vec![mk("日本-01")], "火星", "");

@@ -663,7 +663,14 @@ pub fn save_state(state: &State) -> Result<()> {
 }
 
 fn save_state_to(dir: &std::path::Path, state: &State) -> Result<()> {
-    db_write_state(dir, state)
+    db_write_state(dir, state)?;
+    // ports.txt：当前三端口逐行落盘，供 Windows 卸载/覆盖安装脚本精确识别 HapFQ 的系统代理
+    // （只关指向这些端口的，别家本地代理不动）。尽力写，失败不影响状态保存。
+    let _ = std::fs::write(
+        dir.join("ports.txt"),
+        format!("{}\n{}\n{}\n", state.ports.socks5, state.ports.http, state.ports.http_with_pac),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
