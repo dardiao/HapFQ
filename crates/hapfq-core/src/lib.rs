@@ -7,6 +7,8 @@
 //! 协议握手不自研，拉起外部 Xray / sing-box 子进程。
 
 pub mod core_mgr;
+pub mod gateway;
+pub mod juicity;
 pub mod link;
 pub mod node;
 pub mod rules;
@@ -15,6 +17,7 @@ pub mod singbox_gen;
 pub mod speedtest;
 pub mod state;
 pub mod subscription;
+pub mod traffic;
 pub mod xray_gen;
 
 pub use link::{node_to_link, parse_link, to_link};

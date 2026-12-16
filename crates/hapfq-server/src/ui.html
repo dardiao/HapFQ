@@ -36,7 +36,7 @@ textarea{height:56px;resize:vertical;line-height:1.5}
 .toolbar input[type=search]{width:240px}
 .toolbar select{width:auto}
 .badge{font-size:11px;font-weight:600;padding:2px 7px;border-radius:6px;background:#e0e7ff;color:#3730a3;text-transform:uppercase;letter-spacing:.02em}
-.badge.anytls,.badge.hysteria2,.badge.tuic{background:#fae8ff;color:#86198f}
+.badge.anytls,.badge.hysteria2,.badge.tuic,.badge.juicity{background:#fae8ff;color:#86198f}
 .badge.ss{background:#fef3c7;color:#92400e}.badge.wireguard{background:#d1fae5;color:#065f46}.badge.trojan{background:#fee2e2;color:#991b1b}
 .lat{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
 .lat.good{color:var(--ok)}.lat.mid{color:var(--warn)}.lat.bad{color:var(--bad)}.lat.none{color:#94a3b8;font-weight:400}
@@ -160,11 +160,12 @@ body{padding-bottom:46px;overflow-x:hidden}
 <p><input id="u" placeholder="用户名"></p><p><input id="p" type="password" placeholder="密码"></p>
 <p class="row"><button onclick="login()">登录</button> <button class="ghost" onclick="register()">首次注册</button> <span class="muted" id="loginMsg"></span></p></div>
 <div id="app" class="hidden">
-<div class="topbar"><header><div class="logo"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAAe3UlEQVR42tV9edBkVZXn75z7lvy2Wii2okqKtShAFAShWApptIGeEbs7tLvHHmNGWrEDxta2WUPs6cBeQpYuXEJHEY1mZtqOduxWZwzWAUYKtFgKSoWiLKFkL6FYiu/LL9d3z5k/7n3v3Zf58vu+opBxMl5kvHx58y7n3nPuOb9z7klSVQy9RISIiAjA1m1P33HXQ/fc9+hjW598cecrs62eCEAAVEUBgECAq4WIgNoq/YuIwq9dE+5VPA8fFs8JALlWVVUJBPIla9sjkGLwuWEeG0v2WbZ4zRGr1p18zFnvPmHN6gOLOpm5pp7h2q0VYxjATbfdd/03f7Dhxz975dUmEeI4MpFhGug/VEEEVTeGal0K9eOqGcZgRW/Ey3VmmL7IJ1EVmbX9XqaKZUun3nXq284/79+e89snhgOfi0Cu0OafPX75X15/6+33g3RsciyOIihEde7VMW/n846+yS8NGyX/UoD6fdtutsD8O2edeNVnP3bM0YcO06gkkCpExTB/5YbvX3rFV2dnW4uWTDqS4TfsNcBZfv069q4jyiC3EoppNoYBmn6tuWhq4tq/veD8895rRZi4WIZcUkfEMF/2n6//Tx//eyVavHTKWhmiTu38L3xR0LwjH8F3VMc1xUfyQnGwPAVXSNninkQgokuWTlnFxy64+oorbzDMIlJUFXnOEhsZc8Vnb7j6czcu3m8vayXLhIhUCZC6VocnSnNyS+3AXeFC4OY/qeVYBpSoFByuUdWyvGrR3DAXh10d6GExAVrQCECWWWZesu/Sv/u7G9nwX3/mTzJrI2M8iznG++Z/u/kjH/3bxfsusZmtToWjUTh4DvYjqZYEkVYnmYLCtQOoCNHqCqKq5NJA4oKIhzY+rU7bwESG78OcQQCiiHft3PXNr3/6vA+d48hCWWaN4a3bnj7pjAsyEWauLuCiw0UXQxGggOargx253ZcE6OA2qwO9GRDeNMAlTkRCoVXxUt2ShjZErePN4f1Bq7TzxYggAkO08a4vrzlilYp4aXTRp//L9HQrjmNVIuJ87VFxU0Mw/2LAXQSAKe+KEsFVxb6cvy+ewJXI711HuTr5Srn2UyWuFooR0RzUGRZhOvSEw9GpIo6j6ZnZi6/4qnvKzHzrHQ/cfMvGxUsXWSvB8Iue6ZDE0fyigfFoLhSVSInCYooBWodDpUCgFGQKSU9BeVR/SEPkG5TNI2gUsrBTFaGKfj9btGTq5ls23nbHg+x0xy9f/z2nF+dsoV7DU/+zgkyqoirlUy0olfOTuy0p6OoQuMbdV/lH1UK18ldZrFLeXQJI8BA192F5VCsp+5M3mLdcHaMCSqqAfvn67wKgrdueWnvmhd1+ZoicCk/VpVKhNrn+aCBmSWs4XsVPPY3g/lLYEgZZqNq60pByIOQX5PAeppQ3p4MSyFVNC9NGRDRJoh/f+RW+5fb7d+2aiSNTN87Bjd11i0Gcsz/qFjTlBVARgGXv3W+5tAr8lwN7DxFo2HiBso6UNMV0Dds9pAtW2FTjyLz66szNt200k0vXPLbtmTSJVctdkCob7/z16tAE1kwvVQdfowHSglXNGrNPqGYySsITCBCqTMXAag0qJCbq9vvj44lBetD09GzE7Alc3eKH9+qQJkThKvMsGKzxkCZKVVIPKBNDGpAOqXnVn/jSZQEqegUvKChnT67TrMlPaG5s5ZoDoEReHoqqQbLKZpZIczVsd+0GCdgBNGTNFipMbgfVABR1FsagKjz8kxGwSVEeXhevBUMCm6NOOfJ8ZDNrosYhodK9YAJRPjAeklo01JWKhRGSYpg0CyFE+D7QUG6BFzo9zQmqUJ0+XZgElGUSqcqQQVBrRqJ2JhcwLcPjJMpXWnXwxVdz2e7zIUoU9rawv4YaQsguwwMvGnUE8ibCKOIUEmHIjB74WAPBDMmawkTQYazLGS4hwBYw5gBBa8RTYZFVTTQdYX+gavqGemNZReQ+eHFcneSwlt0HyjSvmYYfjkL/RjU0YmJ0CNXUBVRWeTpMmoHxF8DCSHH1xoGhWse2c5Vf+KzsMXhbmcjwPqo1ROcTzwvv94Iqzxmutpd1quIbN4Xz9jDavfpEUAf972kva1Q/ym0ogeTov99nCjWeck1NoW/8kn89BNLGOHU7hQoYSLyKj6UWvMnfHVIEKlweVBh4hWhlKMAGBDCricC56SIW/T71M/S6lPUhosxIUsQxmCHyhlNqwQRiRrstJ67r/8eParMNYifYPYzjVA63c1a9PM6c0lw/wYAjLNTw/LdKTkM3BswwBlGszCCGw5D7XXTaPDNNr77Mv3qWtv+Ctm/jF3ag10djHGkCsW8gmaKFCkIrSFOz4XY56NDuR/4YM1VTpFhFVYtZqbSqtVY7GzKRSQM0VP2T0FkBhhIsAwYgkAW91jbbfx5t3MAbN9Dzz2ojRZLCyhsip0w8cdAc1uig6RHFfO9dpm/khHdgNkMGWKVMySoF97AKK7DIv1JkSplSJuQeZkKZUgb3LWWKTJCBMoVVsoJMkAmskuRYj8BfFmSV+kJdpZ6gr4gT+5b9s5NOsqefpXvvY55+EjtfRJqAec+XkkkmDt0NNw0Rxsb5/nuNmmzt8doTIs4FxMA18BDVhzxYwGEkHuzl4iOIvcVbqYrh22VnMVNP0BVNx+2xR9vTz2Ei89gjyDIkyR7SyCQTh8y/cAa8yWNj5oF7uc927fHo2gKDLaBByvG8AKXLOSUHIDV4Unjfnc1WbOSk5NdOyGu+IXF1epe3w79FqG01HbenvBOr32Ye2YxXdqIxBhkBBS3A12uS8YNyQzwHAVQZCgqxlMCGUyFVpOPmgXs5o+ykE9C1NY14US0BWDTgC9NhJMyDEPVlKEROh5xr+XPnl2hndtVKOfXd5olt/NQTNDZGWmBB+aVKOe099EF+koobVfEEqqI8NAdI5oFCCBpj/MC9xpI96QTq2Jw1BtCcAXdgiLpzBQ7VYq+r2FikNKgi+dAO59XM2TNo1nlj0M10YtK+6z381JO8fQsaY1AJyaqlY8Y5GUKxonkzapKxQ4KpG4XsjTD2GmNm0z2cRfbE49ER1wqp82mgvKySFVKQCFklURIlFRIlqyRComoVohAl9QVQvsP/RBQisK6MUyBzh4nmbhP1MCKRoV6mZOS0M80vtuGXjyMdg8gQjFz6qUoaF+sMMMn4wflk0gIuVO8V6Tg/eA9rZN95vPYU4mmdiyEiq5pGmDCUMBKD1GhqkBokhhKDNH+S37sbSg2l/gklBolBYjTJi7l3Y9AnWEvF+hMvlUpkMRNlY084Nd58H17eiTjNtZLaEdWMl8aXvWvP4nQITDTTzP7gI90/Ok+F/Y7jmCzLsCiOH9ps7rkFaQNalSA1Vp16NiEvjEkFLsBABFAQkzFojOuy/eyqw+xhR8viFC0gy0baQNZiIo6eeCK94qOuhkqrdXK6DAwj2nMCKUyM2Tb22rd99Tdkagms+CFmGRbH8aZNyecupuZrymaE5laAy7o70wKNYz1glT3j3Ozs37dT45jpe+ukMGP8rcJaLEka//o/om9cpVNLIHbhg6OJvc/YM0UqwmwL+67ofGa9Xb4SncyDsDbTxUn80Kb06kvUZkjTkXvtvJqFjlDMRNHrULcjq1b3PvzJ7J1rMZP5LabqZ1OnEyQ89lcX0LafYWwcIgvWg8YOev1BX8ZQq4N9DuhcsV4OeAtaOXWyvi5KowcfTK+5DNJHnMDaGq/pHl5QRBHGJujVl6If3somkWOPQ09JMRgWBIII0hh7rYg23IQ4Xrj2aJKJg143ddBq697Le5/+gj1gJZpdGCJPnUb00P3ptZd76sivM0ZNBXGMODb338Wdvj1hrfayqm/ax3uia3XFSvOLLfTMdqTpAmn0eleQMWi1sPeK7uXX2eUrMduBMVAgs5hsJD99KLn2EkiGOP71UgdBzERj3Gz+EZmGffvx6GaB17YIORAkETUWRT++FXGyYAKN7z6BjKF2C8uWdy5db1cciNkuTAQlZBZTjXjzpnT9ZW8edUJR1WiYzRv1kLfJgavQtSCuuFbB1Ffdd3+z+V569UVE8ULq5Gr4gZZzoiOsVmPQmtWl+3cu/bw94EA0u2AD8WsnfujB9LpL1PZGcpbOCUJojQUy7+bmnZ4iqlDD6be+YGZaYAPxMSMQ53WGZpmMJfYdp1OvF+j9td3QfAU1VlV2itIBVtiBQb+jCK1ZLFvuqdPqwUQeLVqcRj99OP38pRCbqzxUWuGF1Aw+5i6e6nPKwdYCbaLRhk8wkd4nF6d44RkdX2KPORbtDGRKQM8ZXmzIJGbjLYN6kw57r6iKKGrpQNHc0V7dYg1mZ3XZ8u4lX7QHrKRWT9l4YqdRfPcdyRcuJckQJ9puVqJPtF4xpFpngAjGJmCqG00wpWCqXeO+QrFIx6K7/2f27veLSSFSoS8ReiIrDtN9VtCLz3lJRIDoCC2IovppGSWVly3vXvxFu99KzHTVRB61Y8MzLfPEY/Y9f4S0AWvho3pIQzjdP0EdyJg/EIuJSfOTe+n5X5ZydKA/ovMI7CTlXz0ZPbqp987TMNsHGxTMoASbyXhD3nJ49Ox2jVMHm8zhbIlqvXdDgLRBu4W9lnf+4jq770qaaWsUwVqPTagVk3Y++HGYEUjGkDZIVdi/DDxdhPiejfH/+a6aaA/wUlJr+Sf34vjTyMV5a+CJFqtI9C2r8aObF+DF8Sw2J3DEjHYTS5d3PvV5u/xAmm3DMEnh0VePcjU7jpdym4GqQ9cgWKYadeRIJX1dNJXcdEt8w19pkoCjPUACFVFMzz5ObQEZdQBesRKdJ2nJ/gv0X0VgGTDdKIzQIELWwwGHdP5svV22HM22On1HCwJQDt9zxcUTxMARjLeNuNZ6UIjF1FS84db4xs8ibYDNkFvaazJUH5wFhVAZBqSIItq1k5ozMj6JLNMgJoKEkAETi2AihRI5J1YYDCoh8BPVuSw18KwzIHnYpSN/Ga5ZTkshCEVz9EkLyaqEACqk0Gr31vaiifjum+N/uFKTFGS8MVm60wgklb7pcGAjcm+IW6eM9iy1ZjAxBVEwVMkNXFVhIcmYMEFFK27JXGmgCso3p1tWFXGCHdvTay4wO55GOoZMoQbK/nKRusIQp5UxlCAMMVADGIChpvITVwwMZWSKyYl4wy3xP1yJNIEhwHr4q0CVSGo1nxHmbC4uxKJvy4aU8s4wBKAYRIAMRwAoDcKgC/CIjU9i1wuNL30yeu5JxCkkgwP3RPyNW2VOHxOFWIhbd0UAsJDX2RxyCAihbzExFm+4Kb7xSvi1M3+QQd1DrqEgszpdUQRWkUnZrgL9PlQCzHWkK6eMDwtmxceYlzGG1mJsSl98KvruF6nXIRhYgQDeBVZ4rBTWwop/z4rLIhP1ri7rr34fk2PJhpvi/3olktTLHaDGUVAuPfYfB8FA9ysu5aBYpONIxpFZ1zcSwEo+qaBOm8RCTSWAUTkA9d3wKeIyLMgh5MXpQX/ewn/MMjKp7XfxxGZacZQ2JmH7KCS0c+9FMQzX6Di1sdIpkg03p9/6a4kbniNCUHGk+zUMB6HKcZiCvkToW53cSxtTyGw+jjwgQhQEmn6F+oKkkMghNiK5skZEiChUUlHgA5W1RFCQkFhEDRWLX/6EDz5OknHYvt+8oWDml56n6Zc8rCdVMUGsfs9TAJrE8ZNb4u9cq3FC7KTyHGIF8yFp1ah3Msh6csDhmsRotmpMCgW/9ByJ9UKg4lMKp1KhfhdbQMiPix0gRjyu3V146hFaeZSmE5AMEIjF5GR897fj27+ByaWQrLpLE7Ku01k1R2fI9jVp+OeRYzFbE2g/2L1RJ3ZCCUIgzo44GYKayBhVZOAd28GmetSjHg6O8sN1Og8ErApxqzNGNKYCev5xWnGEJo2C1xSEKFYTDRzQgZLuvwpR5DxTGoZOioCJdr1I3ZYyoDo0bM5VTRph+Fe9N8TodrHPgfaIE9Htg7mUsE41ppiaM/zcNoniPFxGR4PlGi10MWvu+eQYFMGwqmDH47Tf4YhjiIsFJR0OZ2JGu5Wd/bH+O34LrVY+b3lYoVg0xqKNP0j+8S8xuQhqa7ZtDUPccwlFtdGcCgK6s/0TzpWJSTRdc0H4nwCN2Dy7Fa88BxPnzc3FwgsOFyMFCRGDEuIIZGASWMHLz8OyWkBGKLkg0sxsuUcFqqxCfvcHqUBhtNPLjj9HDj8B7aYfz9yAEA37P4Ll02tjxer+qR/AbB9qgi2JIQQBDJmt91G3ncumeQzRBRPIb/kMTpVSUAJEiBrottF8hUwMgdaej1bRdIy2/phffgmcr2qvEDnlQJRM/30XUdKAzYZwLFpQbHuuB1Bme+/9lE5MwWZ+AwmJyTG1uubRH3o7Hjn5RjfBCw19oXyD4AQcg1NwAorUJDr9CmZnKpxeNYgRJbxrR7zlbsQGVrwJIkW8AqPdyQ5c03vfpdSZhTJgqKLgLDAGztDsK/2z/rR/9ClodkCcK6X5ZS2SONr2ID33GJJGBVHSUafv5iKQ1qMVFIFiIkOUAAk4gYl1+mV0LJGhekmnGsVm47/SbBuIvGKpefylKIjRbPdO+t3+OX9O7V2AarGOqFaCUnBOkYEIzNTcma37UO+3z8dsFyDPUOGlDKvRxu8EJ3CGKh+kVD2BqDpvpW2uYFAEipQSpQgcgWK3lPDajPa6dUCvQgXpGD/zaLz5fyNNKBNYhiVYgmUIwRLUoNnpnvnh3u9+hmyP+m1QDBfNqTzEblqi8RQh61J7pv+eC7vnXqqtHiwgDAsShjCJIWGyiqQRbdvEW3+ExgREfA0UhB4pBUZ1EaNYJ26ocu5FAwSS4SS0A1vLqBwGjMMS6xehKOI0vvvGbM0ZEqXIbMC2QYKP2Vbv5A/ofofEN1/HTz+icYI4VRdw5snhA3lUCaqU9ajXln0O7p3zyf4xZ6DdDREoLbUNhYJ6WXzn9VBRZRpAAlRdrKlWe00jgjgthpO4kDt8qtCIEKtW4CCQ2/45D+/w6nrQkkWS4oVt0Z039N77KTSbMFEAvAQnQWdm+295R3be1+KHfmAe+h7vfIL7Xcl7kEs5BQCT6rJV/bf9m+zE98vkYpppKbPX2bRMSwMAYnVqIt7wbd5+nzSWQCyxsxiUQEruPG+wEIKY0WgEsFtvNRMb4lgpKn0PhetDI38IqYBKBvRisdpYEm/8Jz10bX/1yWi1YEwQnpNzEDM6baW4d/If0nG/Z57fYp5/FK88i26bjPGrNk518X6y/Ai74q06OYmupdm2ejCAtLJuQKqajEW/+Gl8x5eRTjlnlIOGwuDswqVDROHsRgsX0QHWZgB2MXp5WateXo6MwQKUWIVN9L0r7Ye/LktXoNcGmTyEsTy0RMSqlpp95Tg78Njs4GMHD6EXXez1MNMidphUPsbiKDQK3ZWo/RplHTUxGYJYHToqXKQzGVj77GjGKLMJjFJCCGAYVQCR28uUYnCsFINiFJmFdISaCWJRxDGaL6XfuYxbTZgGMvFgm4VauA1OrUJIYSCCdhszLTTbaLXRLK4WZtqY7aAvUKNCavPzqU69sm4XIwgBEdq9/pp13T+4FlbIWvJRMmXiAw4cgARwABJxnmwDEM9WrAgQl2rqBY/zMdSAIkIEjQiRX4kU5afz8yPpOcP6Y/JQEkuNCfrVY+k/f5I7LSTjsEJCXtNVt+8Uii9BDRABxs8KIkIMxKCYYHIAk0jIb17CEPJ7PyJfDyI0e/0j1vXefxWgavs+CsUd/Ne8kwW6GDj12AXUWhULtaqiWtz4LACVe4FCnbHgwCefZ8Ad+s+NP5eAIMhM4DFH99z2tTGFZx5O/+lC89oONMYgGQVGnCpcsCJEqQjSEMkDjDXPS6C5CeRzF5AIieQ/LKPTvNI80+mvWdf9vatUVKXvEBg3IAmsZDcUEXG8xnOoqlok2gnPiUsOm1pRFxmXp01Aztkjkoqxz9JBpDbTxiLseCS58U+in9+jY+NKjCxHclW89aue3TxU6qbOY5j+3U+FKywCydRmEFUravPeush/MKbb2ep12e9fQy7sDFGg/NMAdFuErPveu706d54QwRC4qowz1Hgl2IO7nN+7089UcRyFCGZp9TCUCEwiSBej9WryL3/euOVa7jTRmIDG6Csyj1uTMoFJiZSDi0iJHLRs87PwQsgUiDQZRzzunruSnumESYkowkynf/i63vuuhigkA5kwprW0bB3llEyaHugztZTaexlZXoYhE3O/o/sfYw89Bf1+bk/lfCEWJoq2bzTPb6aoAS1Prhc+s/ycuuYhCiAVMoZMxE/fH227k8Cy9CBMTAKxR/41RP5L/D+H4sV3AIw4RRxRrxM//C9mx6Oy6u3o9b1PIVjgUIUSOl3Z/3DsdWi09TYShYmqSLiGhkwEteSltQygcoNGJwmIETOyicHMRwIkABuCZwkd2pEriauoovHJ+CI0X4hu/5to07fsYe+2h51hlx2u6ThyHSCPiBevtVPlXD11O7xjS7R9A2+7jV9+nFQp6/bW/gdkdWCkApSij+yY36LGV+L/dTH1O8TlieYQciYt9SCZG/ElQNlQ+2XzzBa0uyhCVpmhgO1jvMGzLzq9pjYNSPWUclUHsVZNovEYZnZE9389evi/6+KVsvdq2ftwXbJC0r0wthimocmEErjfhu1R5zVqvUTTO+jlx/mln9OrT1OvhSjVxmKoRD9cT1k/O2Qtul2A86D+Ql93RLcyuUiO+3dm4w3guGpc5wuEQBNTa3cj9lYlB9jzYNvwsDyb0lilemcEzV0/QYkhQrZLtued/SbSKCGKNEoBkO1BMmQ9SJ9UFKxRjCglMvl2RCBQv6OFFlqIYiJAymPMKojH3GZLNegkCKCJqZMVo2a9LnETjYxbhtYeWngdMQhFPFXhl88TDxWaGXEYcF4T6UA0BFpTzeqdL0QiUu/8oiEXVm0iufrxBtEsNA/wtvC4zEGhQM6LV/WC6cikZapzOj8GuzcqwCWCCu3paH692TUrQuHX2cqeYdJvYqzqyInW3XIrvjEvHh1Eqrt1eGJhcMCCZrKWS6v5o+hNJNCoDEqDwOtvFNu9ea8oSeJOp0uGy2OCztOgAWBYKHah0y5M40LF4b/cDUtFAhoqAxOH9/zQGx42MRgNhABXyzsWopphD8NqaSgUgrRa1Uj1Q0QajYT3XrYkszZfLxqwu5aQO2x5MpfKU7rerIdUD/BKEdqdB55Uj5WWh3zz04KDTDkcxTBwQFgGopmr1VaFQzgcGujJyMVORFlm99tvGa9evSrrZUysijJFooYmR57Ra0hxyFNoUhiRp0V+CArSq4XJ1wpfXWkZzuuzpCrLV9DL/HlQTGnQH025d6CM/ZlT9DBl/ezoow7j0991AjSINvBZeAPmUiYyech6FUHzOUipSGE2mFdqQBmhIAuYjtCYwjVVLi6qUKGidVXLaDVlYUGO0tipTSajNeeyVU495e302GPbT1z7oV6vx1yGJBEN5zMrQizCwPli2SgRBfksBzD7AaV2OLVSmP+kLmZjrr1y/t3AnR6oKlN5b8usLFQVQBpH0f0b/5HXrDn49NOO63ZmjTt1oRrAj1okJnVpRT24WOCIKqrWZUHTMjtooQlLmQrU35QAV5j1VD2EKUONlk2ow8pUqtfwa6CSork8JUH+PI/erSwi960x3G03Tz/9uCOPOoQBfOITf5xnAAgdTwXKUHHfehlZHg5BRYjSkIwva9A6iRt+JUGdMlQ/aqT1YPekWo/Ula/2tvokz0usgHziz/49ABaRs8465ayzz2hOT0eReVNU5d9sxScyzenXzjr7jLPPPlVEfMLtLVu2n3jiHwrUuc3ms3v0/0M9cP4+u7/WEBFDeOCBbx955KEiwsawtXLUUYesv+7y9uwuZi5YcQSTv6kvIJBj1ecA3ui2wEyd1q7rPv/pI4881Frx+aSN4SyzHzv/AxdffGFz+qXIxNX8mv8vzQjVUZAN7Wbmwvn/kCGKoub0zosvufD8j77fMRYCzQUi1hhz0UXXrF//tcb4ImMia+1utE+72+MyPdec2T0XktpzT1/GmCzLuu3XPvUXf7r+7y+11jK7I9yVPx7x/2/zpS996/LLr221WpNTixQqVnQAFiXseeeGE5DSUKrIsExNulHdbYFPQ8no2BgAszPT4xMTV33u4o9//IMiQsEfj9T/dc3DDz928UXX3HnXPQA3xsYjY5w/NUhgV0avD6SwHAL8tTYXYome+0Uy6ATxfz8x9M8RpedNR22ONIds9lA8kbO2Op1ZAGeeecq111523HFr5vrrmoBG1hgD4Pvfv/NrX/3nDfdsajabADFHUWTYx+BUU0ZraVoXT0p/Bg2RTUsfI6qQZyU8rnpWsMwCly/jWqcOwkTTxSQWkShWMmutZIAumlp06mnHXXDBB88994xw4BUCuX/KGrb0i2MwP9m89Y47Nt5996Zt257cufPVVrsjIoUZVPw/itJcSk4wkiI1fg2ZNCBNTVJ9qjinBnALwshjHkXEHDOPj6XL9lp8xBEHrzv9+HN+Z91b33o45vz7rP8L3c0wICy/yfAAAAAASUVORK5CYII=" alt="HapFQ" style="width:26px;height:26px;border-radius:6px;vertical-align:-6px;margin-right:6px">Hap<span>FQ</span></div><span class="pill" id="verPill">…</span><span class="pill" id="corePill">核心未运行</span><label class="coreswitch" title="启动 / 停止核心"><input type="checkbox" id="coreSwitch" onchange="coreToggle(this)"><span class="track"><span class="knob"></span></span></label>
+<div class="topbar"><header><div class="logo"><img src="data:image/png;base64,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" alt="HapFQ" style="width:26px;height:26px;border-radius:6px;vertical-align:-6px;margin-right:6px">Hap<span>FQ</span></div><span class="pill" id="verPill">…</span><a class="pill hidden" id="updBadge" target="_blank" rel="noopener" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;text-decoration:none;font-weight:600"></a><span class="pill" id="corePill">核心未运行</span><label class="coreswitch" title="启动 / 停止核心"><input type="checkbox" id="coreSwitch" onchange="coreToggle(this)"><span class="track"><span class="knob"></span></span></label>
 <span style="flex:1"></span><div class="avatarwrap"><button class="avatar" onclick="toggleAvatarMenu(event)" title="账号"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button><div class="avatarmenu" id="avatarMenu"><div class="amhead">已登录</div><button onclick="logout()">退出登录</button></div></div></header>
 <nav id="tabNav">
 <button data-tab="nodes" class="active" onclick="switchTab('nodes')">节点</button>
 <button data-tab="rules" onclick="switchTab('rules')">分流规则</button>
+<button data-tab="traffic" onclick="switchTab('traffic')">连接与流量</button>
 <button data-tab="settings" onclick="switchTab('settings')">设置</button>
 <button data-tab="update" onclick="switchTab('update')">更新与备份</button>
 </nav></div>
@@ -208,12 +209,36 @@ body{padding-bottom:46px;overflow-x:hidden}
 <textarea id="rulesText" style="height:110px" placeholder="在这里编辑分流规则（保存后生效），一行一条：类型:值 -> 出口（proxy/direct/block）。示例：&#10;geosite:cn -> direct&#10;suffix:baidu.com -> direct&#10;keyword:ads -> block&#10;ip:192.168.0.0/16 -> direct&#10;default -> proxy"></textarea>
 <p class="row"><button onclick="saveRules()">保存并生效</button> <span class="muted" id="rulesMsg">手动保存后模式变为「自定义」</span></p></div>
 </section>
+<section id="page-traffic" class="page hidden">
+<div class="card"><h3>当前连接</h3>
+<p class="row"><input id="connFilter" type="search" placeholder="过滤（目标 / 节点）" style="width:240px" oninput="renderConns()">
+<span class="muted" id="connSummary">读取中…</span></p>
+<div class="tablewrap" style="max-height:46vh"><table class="nodes"><thead><tr><th>源</th><th>目标</th><th>出口节点</th><th>上传</th><th>下载</th><th>开始时间</th></tr></thead>
+<tbody id="connBody"></tbody></table></div>
+<p class="row"><span class="muted" id="connNote"></span></p></div>
+<div class="card"><h3>流量统计</h3>
+<p class="row"><button class="ghost histRangeBtn" data-range="today" onclick="loadHistory('today')">今日</button>
+<button class="ghost histRangeBtn" data-range="7d" onclick="loadHistory('7d')">近 7 天</button>
+<button class="ghost histRangeBtn" data-range="30d" onclick="loadHistory('30d')">近 30 天</button>
+<span class="muted" id="histTotals">读取中…</span></p>
+<div id="histEmpty" class="muted hidden">这段时间还没有流量记录。开启核心并产生流量后，守护每 30 秒采样一次按节点记账（保留 90 天）。</div>
+<div id="histCharts">
+<p class="row"><strong style="font-size:13.5px">趋势</strong><span class="muted">下载（蓝）/ 上传（绿）</span></p>
+<canvas id="trendCanvas" style="width:100%;height:220px"></canvas>
+<p class="row" style="margin-top:10px"><strong style="font-size:13.5px">按节点排行</strong><span class="muted">上下行合计前 10</span></p>
+<canvas id="nodeCanvas" style="width:100%;height:260px"></canvas>
+</div></div>
+</section>
 <section id="page-settings" class="page hidden">
 <div class="card"><h3>TUN 透明代理</h3>
  <div class="row"><span>状态：</span><span class="muted" id="tunState">读取中…</span>
  <button id="tunInstallBtn" class="hidden" onclick="installTun()">安装 TUN 辅助服务</button>
  <button id="tunBtn" class="primary hidden" onclick="toggleTun()">开启 TUN</button></div>
  <div class="muted" style="margin-top:6px">开启后全机流量进代理（终端、Docker、不认系统代理的软件也走），国内与内网直连。TUN 与系统代理互斥；停止核心时 TUN 自动关闭并恢复路由。安装需下载 sing-box 时会依次尝试 HapFQ 核心、系统代理、直连；开启 TUN 前请关闭其他 VPN 的 TUN/全局模式，避免双 TUN 冲突。</div></div>
+<div class="card"><h3>IP 转发网关模式</h3>
+ <div class="row"><span>状态：</span><span class="muted" id="gwState">读取中…</span>
+ <button id="gwBtn" onclick="toggleGateway()">开启网关模式</button></div>
+ <div class="muted" style="margin-top:6px" id="gwHint">开启后，局域网其他设备（手机、电视、游戏机）把网关和 DNS 都填成本机局域网 IP，流量就经 HapFQ 的 TUN 分流出网（与本机规则一致）。需要核心运行且 TUN 已开启；关闭 TUN 或停止核心时网关自动关闭并恢复系统转发设置。仅限可信局域网使用：同网络的设备都能借此出网。管理页面监听不受网关模式影响（仍默认只监听本机）。</div></div>
 <div class="card"><h3>系统代理与订阅更新</h3>
 <p class="row"><span class="flabel">系统代理</span><span class="muted" id="sysproxyState">读取中…</span>
 <select id="sysproxyMode" style="width:auto"><option value="global">全局（SOCKS 20170）</option><option value="rule">规则（规则口 20172，国内直连）</option></select>
@@ -225,7 +250,8 @@ body{padding-bottom:46px;overflow-x:hidden}
 <div class="card"><h3>紧急恢复</h3>
 <p class="row"><span class="muted">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</span></p>
 <p class="row"><code id="rescueCmd" style="background:#f1f5f9;color:#1e293b;border:1px solid #e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
-<button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p></div>
+<button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p>
+<p class="row"><button class="ghost" onclick="downloadDiagnostics()">导出诊断报告</button> <span class="muted">生成脱敏诊断文件（版本、端口、TUN/系统代理状态、节点计数与最近日志；不含订阅链接与凭据），报问题时附上它</span></p></div>
 <div class="card"><h3>高级设置</h3>
 <p class="row"><span class="flabel">日志等级</span><select id="advLogLevel" style="width:auto"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select>
 <span class="flabel">节点探测 URL</span><input id="advProbeUrl" style="width:320px" placeholder="https://www.google.com/generate_204"></p>
@@ -238,6 +264,11 @@ TCP Fast Open <select id="advTfo" style="width:auto"><option value="default">默
 <span class="muted">逗号分隔，如 http,tls,quic；留空关闭嗅探</span></p>
 <p class="row"><span class="flabel">局域网共享</span><select id="advPortSharing" style="width:auto"><option value="true">开</option><option value="false">关</option></select>
 <span class="muted">开后局域网设备可用本机代理（入站监听所有网卡）；关时只监听本机</span></p>
+<p class="row"><span class="flabel">局域网访问管理页面</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
+<button class="ghost" onclick="restartDaemon()">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
+<p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与上面的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
+<p class="row"><span class="flabel">定时自动测速</span><select id="advAutoSpeedtest" style="width:auto"><option value="0">关</option><option value="1">每 1 小时</option><option value="3">每 3 小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option></select>
+<span class="muted">按间隔对全部订阅节点跑真测速更新延迟（开启后约 1 分钟先测一轮）；测速走临时核心，不影响当前连接</span></p>
 <p class="row"><span class="flabel">TUN 排除进程</span><input id="advTunExclude" style="width:320px" placeholder="进程名，逗号分隔">
 <span class="muted">这些进程的流量不进 TUN、走直连</span></p>
 <p class="row"><span class="flabel">订阅更新路线</span><select id="advSubRoute" style="width:auto"><option value="proxy">代理优先</option><option value="direct">直连优先</option></select>
@@ -263,7 +294,9 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="updateCore('sing-box')">更新 sing-box</button>
 <button class="ghost" onclick="loadCoreUpdates(true)">检查更新</button> <span class="muted" id="coreMsg"></span></p>
 <p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p>
-<p class="row"><span class="muted">Geo 更新下载 geoip/geosite 数据与 sing-box 规则集；核心更新从 GitHub 下载最新版并校验（Xray 官方 SHA-256），运行中会先停核、换完自动重启</span></p></div>
+<p class="row"><span class="muted">Geo 更新下载 geoip/geosite 数据与 sing-box 规则集；核心更新从 GitHub 下载最新版并校验（Xray 官方 SHA-256），运行中会先停核、换完自动重启</span></p>
+<p class="row"><span class="flabel">HapFQ 本体</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="checkAppUpdate()">检查更新</button> <a id="appUpdLink" class="hidden" target="_blank" rel="noopener" style="color:var(--accent);font-weight:600">前往下载</a></p>
+<p class="row"><span class="muted">守护每 24 小时自动查一次 GitHub 最新版，有新版时页面顶部会出现「新版本」徽章；点「前往下载」到发布页下载新版安装包覆盖安装</span></p></div>
 <div class="card"><h3>配置备份</h3>
  <div class="row"><button onclick="downloadBackup()">导出备份</button>
  <button onclick="document.getElementById('restoreFile').click()">导入恢复</button>
@@ -277,6 +310,7 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <span class="sb">系统代理 <select id="sbSysMode" onchange="sbSysChange()"><option value="off">关</option><option value="rule">规则</option><option value="global">全局</option></select></span>
 <span class="sb">分流 <select id="sbRuleMode" onchange="sbRuleChange()"><option value="whitelist">白名单</option><option value="blacklist">黑名单</option><option value="gfwlist">GFWList</option><option value="global">全局</option><option value="rules">自定义</option></select></span>
 <span class="sb" id="sbNode">未连接节点</span>
+<span class="sb hidden" id="sbGateway"></span>
 <span class="sb" id="sbTraffic"></span>
 </footer>
 </div>
@@ -304,6 +338,7 @@ function toast(msg,kind='info',ms){const t=document.createElement('div');
  t.querySelector('.x').onclick=()=>{clearTimeout(timer);close();};
  return {update:(m,k='ok',ms2)=>{set(m,k);arm(ms2||(k==='err'?6000:3500));},setText:(m)=>{t.querySelector('span').textContent=m;},close};}
 let token=localStorage.getItem('hapfq_token')||'';
+let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
 async function api(path,opt={}){const r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},...opt});const j=await r.json();
  if(r.status===401){if(path==='login'||path==='account')throw new Error(j.error||'登录失败');
@@ -325,11 +360,12 @@ function autoExitText(){const cs=connInfo();if(!cs||!(cs.locator||'').startsWith
  return (cs.autoProbed||0)===0?'当前出口：探测中…':'当前出口：候选全不可用';}
 let curTab='all';let latDesc=false;let importOpen=true;
 function switchTab(name){document.querySelectorAll('#tabNav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
- ['nodes','rules','settings','update'].forEach(t=>$('page-'+t).classList.toggle('hidden',t!==name));
+ ['nodes','rules','traffic','settings','update'].forEach(t=>$('page-'+t).classList.toggle('hidden',t!==name));
  if(name==='nodes')fitTableSoon();
- if(name==='settings'){loadTun();loadSysProxy();if(!advLoaded)loadAdvSettings();loadSubAuto();}
- if(name==='update'&&!coreUpdLoaded)loadCoreUpdates();
- if(name==='rules'){api('rules').then(r=>applyRulesMeta(r,true)).catch(()=>{});}}
+ if(name==='settings'){loadTun();loadSysProxy();loadGateway();if(!advLoaded)loadAdvSettings();loadSubAuto();}
+ if(name==='update'){loadAppUpdate();if(!coreUpdLoaded)loadCoreUpdates();}
+ if(name==='rules'){api('rules').then(r=>applyRulesMeta(r,true)).catch(()=>{});}
+ if(name==='traffic'){startConnPoll();loadHistory(histRange);}else stopConnPoll();}
 function toggleImport(){importOpen=!importOpen;$('importBody').style.display=importOpen?'':'none';$('importToggle').classList.toggle('closed',!importOpen);fitTableSoon();}
 function setTab(k){curTab=k;renderNodes();}
 function findNode(loc){if(!stateData||!loc)return null;for(const n of stateData.servers||[])if(n.locator===loc)return n;for(const s of stateData.subscriptions||[])for(const n of s.servers)if(n.locator===loc)return n;return null;}
@@ -344,7 +380,7 @@ function filterNodes(list){const q=$('search').value.trim().toLowerCase();const 
   if(hideT&&!keep.has(n.locator)){if(n.httpLatency==='timeout')return false;if(!n.httpLatency&&n.pingLatency==='timeout')return false;}return true;});}
 function hostOf(n){const a=n.address||'';if(n.port&&a.endsWith(':'+n.port))return a.slice(0,a.length-String(n.port).length-1);return a;}
 function latCell(n){const h=n.httpLatency,t=n.pingLatency;
- const line=(label,v)=>{if(!v)return '';if(v==='timeout')return `<div><span class="mini">${label}</span> <span class="lat bad" style="font-size:12px">timeout</span></div>`;const ms=latMs(v);const c=ms===null?'bad':ms<=200?'good':ms<=500?'mid':'bad';return `<div><span class="mini">${label}</span> <span class="lat ${c}" style="font-size:12px">${esc(v)}</span></div>`;};
+ const line=(label,v)=>{if(!v)return '';if(v==='timeout')return `<div><span class="mini">${label}</span> <span class="lat bad" style="font-size:12px">timeout</span></div>`;if(v==='udp')return `<div><span class="mini">${label}</span> <span class="lat none" style="font-size:12px">UDP</span></div>`;const ms=latMs(v);const c=ms===null?'bad':ms<=200?'good':ms<=500?'mid':'bad';return `<div><span class="mini">${label}</span> <span class="lat ${c}" style="font-size:12px">${esc(v)}</span></div>`;};
  const html=line('真',h)+line('TCP',t);return html?`<div class="latcell">${html}</div>`:'<span class="lat none">未测速</span>';}
 function nodeRow(n,conn,subName){const sel=conn===n.locator;
  const cs=connInfo();const ac=cs&&cs.autoCurrent;const isExit=!!(ac&&ac.locator===n.locator);
@@ -450,14 +486,16 @@ function updateStatusBits(conn){
 }
 // 状态轮询：外部变化（rescue 停核、核心异常退出）也要反映到页面；运行状态翻转时全量刷新
 let lastRunning=null;
+let pollCount=0;
 async function pollStatus(){
  if(!token)return;
+ pollCount++;if(pollCount%6===0)loadVersion();
  try{
   const d=await api('state');
   const was=lastRunning;lastRunning=!!d.running;
   stateData=d;
   if(was!==null&&was!==lastRunning){refresh();return;}
-  updateStatusBits();loadTun();loadSysProxy();
+  updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();
  }catch(e){}
 }
 setInterval(pollStatus,5000);
@@ -477,7 +515,52 @@ async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
  try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:on?v:($('sysproxyMode').value||'rule')})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
 async function refresh(){try{stateData=await api('state');renderNodes();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
-async function loadVersion(){try{const d=await api('version');$('verPill').textContent='v'+(d.version||'');}catch(e){}}
+async function loadVersion(){try{const d=await api('version');$('verPill').textContent='v'+(d.version||'');
+ const b=$('updBadge');if(b){if(d.updateAvailable&&d.latestVersion){b.textContent='新版本 v'+d.latestVersion;b.href=d.releaseUrl||'#';b.classList.remove('hidden');}else b.classList.add('hidden');}
+ serverAllowLanUi=d.allowLanUi;envOverrideFlag=!!d.envOverride;if(d.bootId)lastBootId=d.bootId;
+ const ls=$('lanUiState');if(ls)ls.textContent='当前监听 '+d.bindAddr+(d.envOverride?'（由 HAPFQ_ADDR 环境变量决定，改设置不生效）':d.restartNeeded?'（设置已改，重启守护后生效）':'');
+ return d;}catch(e){return null;}}
+async function fetchVersionTimeout(ms){const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),ms||2500);try{const r=await fetch('/api/version',{headers:{Authorization:'Bearer '+token},signal:ctl.signal});const j=await r.json();if(!j.ok)throw new Error(j.error||'error');return j.data;}finally{clearTimeout(to);}}
+async function restartDaemon(){
+ const sel=$('advAllowLanUi');
+ if(sel&&serverAllowLanUi!==null&&(sel.value==='true')!==!!serverAllowLanUi){
+  toast('局域网设置还没保存，先保存再重启…','info',4000);
+  await saveAdvSettings();
+  const v=await loadVersion();
+  if(v&&(sel.value==='true')!==!!v.allowLanUi){toast('保存未生效，请先点「保存并生效」再重启守护','err',8000);return;}
+ }
+ const host=location.hostname;
+ const isLoop=(host==='127.0.0.1'||host==='localhost'||host==='::1'||host==='[::1]');
+ let warn='重启守护会短暂中断代理连接（核心/TUN/系统代理会在重启后自动恢复）。继续？';
+ if(!isLoop&&serverAllowLanUi===false&&!envOverrideFlag)warn='重启后守护只监听本机（局域网访问已关），本设备将打不开页面，只能在本机打开。'+warn;
+ if(!confirm(warn))return;
+ let oldBoot=lastBootId;
+ try{const v0=await fetchVersionTimeout(2500);oldBoot=v0.bootId||oldBoot;}catch(e){}
+ const t=toast('守护重启中，页面将自动恢复…');
+ try{await api('daemon/restart',{method:'POST',body:'{}'});}catch(e){t.update('重启被拒绝：'+e.message,'err',8000);return;}
+ let n=0;const iv=setInterval(async()=>{n++;try{const d=await fetchVersionTimeout(2500);if(d.bootId&&d.bootId!==oldBoot){clearInterval(iv);t.update('守护已重启（v'+d.version+'）','ok');loadVersion();refresh();}}catch(e){}if(n>40){clearInterval(iv);t.update('守护重启超时：Mac 双击桌面「HapFQ紧急恢复」，Windows 双击 HapFQ 快捷方式','err',12000);}},1000);}
+let spWasRunning=false;
+async function pollSpeedtest(){try{const d=await api('speedtest/status');
+ if(d.running){$('pingMsg').textContent=(d.source==='auto'?'定时自动真测速中':'真测速中')+'（'+d.done+'/'+d.total+'）…';spWasRunning=true;}
+ else if(spWasRunning){spWasRunning=false;$('pingMsg').textContent='测速完成';refresh();}
+}catch(e){}}
+async function loadAppUpdate(){try{const d=await api('update/status');const el=$('appUpdVer');if(!el)return;
+ el.textContent='当前 v'+d.current+(d.checking?' · 检查中…':d.latest?(' · 最新 v'+d.latest+(d.updateAvailable?'（可更新）':'')):' · 最新版未查到')+(d.checkedAt?(' · 检查于 '+fmtTs(d.checkedAt)):'')+(d.lastError&&!d.checking?(' · 上次检查失败：'+d.lastError):'');
+ const lk=$('appUpdLink');if(lk){lk.href=d.releaseUrl||'#';lk.classList.toggle('hidden',!d.updateAvailable);}
+ const btn=$('appUpdCheckBtn');if(btn)btn.disabled=!!d.checking;
+}catch(e){}}
+async function checkAppUpdate(){const btn=$('appUpdCheckBtn');if(btn)btn.disabled=true;const t=toast('正在检查 HapFQ 新版本…');
+ try{let d=await api('update/check',{method:'POST',body:'{}'});
+  let n=0;while(d&&d.checking&&n<30){await new Promise(r=>setTimeout(r,1000));d=await api('update/status');n++;}
+  if(d&&d.checking)t.update('检查仍在进行中，稍后刷新查看','info',6000);
+  else t.update(d.updateAvailable?('有新版本 v'+d.latest+'，点「前往下载」获取'):'已是最新版本（v'+d.current+'）','ok');
+  loadAppUpdate();loadVersion();
+ }catch(e){t.update('检查更新失败：'+e.message,'err')}finally{if(btn)btn.disabled=false;}}
+async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',{headers:{Authorization:'Bearer '+token}});
+ if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
+ if(!r.ok)throw new Error('导出失败');
+ const cd=r.headers.get('Content-Disposition')||'';const m=/filename="?([^";]+)"?/.exec(cd);const fname=m?m[1]:'hapfq-diagnostics.md';
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href);toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
 const CARET_SVG='<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 const BOLT_SVG='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>';
 function syncCselLabels(){document.querySelectorAll('select[data-csel]').forEach(sel=>{if(sel._cselSync)sel._cselSync();});}
@@ -540,7 +623,9 @@ async function loadTun(){try{tunState=await api('tun');
  ib.textContent=tunState.installed?'重新安装 TUN 辅助服务（更新到当前版本）':'安装 TUN 辅助服务';
  const b=$('tunBtn');b.classList.toggle('hidden',!tunState.installed);
  b.textContent=tunState.enabled?'关闭 TUN':'开启 TUN';
- const sb=$('sbTunBtn');sb.textContent=!tunState.installed?'TUN 未安装':tunState.running?'TUN 运行中':tunState.enabled?'TUN 已开启':'TUN 已关闭';sb.classList.toggle('on',!!(tunState.running||tunState.enabled));}catch(e){$('tunState').textContent=e.message;}}
+ const sb=$('sbTunBtn');sb.textContent=!tunState.installed?'TUN 未安装':tunState.running?'TUN 运行中':tunState.enabled?'TUN 已开启':'TUN 已关闭';sb.classList.toggle('on',!!(tunState.running||tunState.enabled));
+ updateGwChip(!!tunState.gatewayActive,tunState.gatewayLanIp||'');
+ if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){$('tunState').textContent=e.message;}}
 async function installTun(){const t=toast('正在安装 TUN 辅助服务…');
  const poll=setInterval(async()=>{try{const d=await api('tun');if(d.installStep)t.setText('正在安装 TUN 辅助服务：'+d.installStep);}catch(e){}},2000);
  try{await api('tun/install',{method:'POST',body:'{}'});clearInterval(poll);t.update('辅助服务已安装','ok');}catch(e){clearInterval(poll);t.update('安装失败：'+e.message,'err',12000);}loadTun();}
@@ -560,6 +645,8 @@ async function loadAdvSettings(){try{const s=await api('settings');
  $('advTfo').value=['yes','no'].includes(s.tcpFastOpen)?s.tcpFastOpen:'default';
  $('advSniffing').value=s.inboundSniffing||'';
  $('advPortSharing').value=s.portSharing?'true':'false';
+ $('advAllowLanUi').value=s.allowLanUi?'true':'false';
+ $('advAutoSpeedtest').value=String([1,3,6,12,24].includes(s.autoSpeedtestIntervalHours)?s.autoSpeedtestIntervalHours:0);
  $('advTunExclude').value=s.tunExcludeProcesses||'';
  $('advSubRoute').value=s.proxyModeWhenSubscribe==='direct'?'direct':'proxy';
  $('advDnsMode').value=['remote','custom'].includes(s.dnsMode)?s.dnsMode:'system';
@@ -574,6 +661,9 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.muxOn=$('advMuxOn').value;s.mux=+$('advMux').value||8;
  s.tcpFastOpen=$('advTfo').value;s.inboundSniffing=$('advSniffing').value.trim();
  s.portSharing=$('advPortSharing').value==='true';
+ const lanChanged=(!!s.allowLanUi)!==($('advAllowLanUi').value==='true');
+ s.allowLanUi=$('advAllowLanUi').value==='true';
+ s.autoSpeedtestIntervalHours=+$('advAutoSpeedtest').value||0;
  s.tunExcludeProcesses=$('advTunExclude').value.trim();
  s.proxyModeWhenSubscribe=$('advSubRoute').value;
  s.dnsMode=$('advDnsMode').value;s.dnsServers=$('advDnsServers').value.trim();
@@ -581,7 +671,10 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.dnsHijack=$('advDnsHijack').value;
  s.autoStrategy=$('advAutoStrategy').value;
  await api('settings',{method:'PUT',body:JSON.stringify(s)});
- $('advMsg').textContent='已保存';toast('高级设置已保存并生效','ok');}catch(e){$('advMsg').textContent=e.message}}
+ const v=await loadVersion();
+ if(v&&v.envOverride&&lanChanged){$('advMsg').textContent='已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效';toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
+ else if(v&&v.restartNeeded){$('advMsg').textContent='已保存：局域网访问设置需重启守护生效';toast('已保存，点「立即重启守护」后生效','info',8000);}
+ else{$('advMsg').textContent='已保存';toast('高级设置已保存并生效','ok');}}catch(e){$('advMsg').textContent=e.message}}
 async function shareNode(loc){try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
  $('shareTitle').textContent='分享节点：'+(d.name||'');
  $('shareQr').innerHTML=d.svg;$('shareLink').value=d.link||'';
@@ -620,7 +713,7 @@ async function updateGfwlist(){const t=toast('正在下载 GFWList…');try{cons
 async function updateGeo(){const t=toast('正在下载 Geo 数据…');try{const d=await api('geo/update',{method:'POST'});t.update('Geo 数据已更新（'+d.files.length+' 个文件）','ok');}catch(e){t.update('Geo 更新失败：'+e.message,'err')}refresh();}
 let coreUpdLoaded=false;
 function verText(c){if(!c)return '—';const cur=c.current||'unknown';const lat=c.latest?(' · 最新 '+c.latest.replace(/^v/,'')):' · 最新版查询失败';const up=c.latest&&cur!=='unknown'&&c.latest.replace(/^v/,'')!==cur?'（可更新）':'';return '当前 '+cur+lat+up;}
-async function loadCoreUpdates(manual){try{const d=await api('core/updates');coreUpdLoaded=true;
+async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('core/updates');coreUpdLoaded=true;
  $('xrayVer').textContent=verText(d.xray);$('sbVer').textContent=verText(d.singbox);
  const tsb=d.tunSingbox&&d.tunSingbox.current;
  $('tunSbRow').classList.toggle('hidden',!tsb);
@@ -635,6 +728,82 @@ setInterval(()=>{if(token&&$('logAuto').checked)loadLogs();},5000);
 // 自动组运行中时每 15 秒轻量刷新状态，让「当前出口」跟上 observatory 探测（不刷分流规则/日志，不打扰编辑）
 function fmtBytes(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(1)+' MB';return (b/1073741824).toFixed(2)+' GB'}
 async function pollTraffic(){try{const t=await api('traffic');const sb=$('sbTraffic');if(sb)sb.textContent=t.running?('↑ '+fmtBytes(t.upRate)+'/s ↓ '+fmtBytes(t.downRate)+'/s · 本次 ↑'+fmtBytes(t.up)+' ↓'+fmtBytes(t.down)):('累计 ↑'+fmtBytes(t.totalUp)+' ↓'+fmtBytes(t.totalDown));}catch(e){}}
+// ---------- 网关模式 ----------
+let gwState={enabled:false,active:false};
+async function loadGateway(){try{const d=await api('gateway');gwState=d;
+ const btn=$('gwBtn'),st=$('gwState');if(!btn)return;
+ btn.textContent=d.active?'关闭网关模式':'开启网关模式';
+ btn.disabled=!d.active&&!d.canEnable;
+ let txt;
+ if(d.active)txt='运行中 · 转发 '+(d.forwarding===true?'开（已读回）':d.forwarding===false?'关':'读回失败')+' · DNS 转发 '+(d.dnsRunning?'运行中':'未运行')+' · 本机局域网 IP：'+(d.lanIp||'未检测到');
+ else if(d.enabled)txt='已开启偏好，等待 TUN 运行后自动恢复'+(d.lastError?' · 上次失败：'+d.lastError:'');
+ else txt='已关闭'+(d.canEnable?'':' · '+d.reason)+(d.lastError?' · 上次失败：'+d.lastError:'');
+ st.textContent=txt;
+ const hint=$('gwHint');if(hint&&d.active&&d.lanIp)hint.textContent='其他设备设置：网关填 '+d.lanIp+'，DNS 填 '+d.lanIp+'（手动 IP 时子网掩码照旧）。关闭 TUN 或停止核心时网关自动关闭并恢复。仅限可信局域网使用。管理页面监听不受影响（仍默认只监听本机）。';
+ updateGwChip(d.active,d.lanIp);
+}catch(e){}}
+function updateGwChip(active,ip){const chip=$('sbGateway');if(!chip)return;
+ if(active){chip.textContent='网关 '+(ip||'');chip.classList.remove('hidden');}
+ else chip.classList.add('hidden');}
+async function toggleGateway(){const on=!gwState.active;
+ if(on&&!confirm('开启网关模式后，局域网其他设备把网关和 DNS 填成本机 IP 即可经 HapFQ 出网。系统 IP 转发会被打开，关闭网关/TUN/核心时自动恢复。仅限可信局域网。继续？'))return;
+ const t=toast(on?'正在开启网关模式…':'正在关闭网关模式…');
+ try{await api('gateway',{method:'POST',body:JSON.stringify({on})});t.update(on?'网关模式已开启':'网关模式已关闭','ok');}
+ catch(e){t.update('网关操作失败：'+e.message,'err',10000);}
+ loadGateway();}
+// ---------- 连接与流量 ----------
+let connTimer=null;let connData=null;let histRange='today';
+function startConnPoll(){stopConnPoll();loadConns();connTimer=setInterval(loadConns,2000);}
+function stopConnPoll(){if(connTimer){clearInterval(connTimer);connTimer=null;}}
+async function loadConns(){try{connData=await api('connections');renderConns();}catch(e){}}
+function fmtConnTime(s){if(!s)return '';const d=new Date(s);if(!isNaN(d))return d.toLocaleTimeString();return s;}
+function renderConns(){const tb=$('connBody');if(!tb||!connData)return;
+ const q=($('connFilter').value||'').trim().toLowerCase();
+ const list=(connData.connections||[]).filter(c=>!q||(c.target||'').toLowerCase().includes(q)||(c.node||'').toLowerCase().includes(q));
+ $('connSummary').textContent=(connData.mode==='xray'?'最近连接事件 ':'当前连接 ')+(connData.total||0)+' 条 · ↑ '+fmtBytes(connData.upRate||0)+'/s ↓ '+fmtBytes(connData.downRate||0)+'/s'+(q?' · 过滤后 '+list.length+' 条':'');
+ $('connNote').textContent=connData.note||'';
+ if(!list.length){tb.innerHTML='<tr><td colspan="6" class="muted">暂无连接</td></tr>';return;}
+ tb.innerHTML=list.map(c=>'<tr><td>'+esc(c.source||'—')+'</td><td>'+esc(c.target||'')+(c.status==='rejected'?' <span class="lat bad">已拒绝</span>':'')+'</td><td>'+esc(c.node||c.outbound||'')+'</td><td>'+(c.up==null?'—':fmtBytes(c.up))+'</td><td>'+(c.down==null?'—':fmtBytes(c.down))+'</td><td>'+esc(fmtConnTime(c.start))+'</td></tr>').join('');}
+async function loadHistory(range){histRange=range;
+ document.querySelectorAll('.histRangeBtn').forEach(b=>b.classList.toggle('primary',b.dataset.range===range));
+ try{const off=-new Date().getTimezoneOffset();
+ const d=await api('traffic/history?range='+range+'&utcOffsetMin='+off);
+ $('histTotals').textContent='总上传 '+fmtBytes(d.totalUp||0)+' · 总下载 '+fmtBytes(d.totalDown||0);
+ const empty=!(d.totalUp||d.totalDown);
+ $('histEmpty').classList.toggle('hidden',!empty);
+ $('histCharts').classList.toggle('hidden',empty);
+ if(!empty){drawTrend(d.series||[]);drawNodeBars(d.byNode||[]);}
+}catch(e){$('histTotals').textContent=e.message;}}
+function setupCanvas(cv){const dpr=window.devicePixelRatio||1;const w=cv.clientWidth||600,h=cv.clientHeight||220;
+ cv.width=w*dpr;cv.height=h*dpr;const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);return {ctx,w,h};}
+function drawTrend(series){const cv=$('trendCanvas');if(!cv)return;const {ctx,w,h}=setupCanvas(cv);
+ const padL=64,padR=10,padT=10,padB=24;const iw=w-padL-padR,ih=h-padT-padB;
+ const max=Math.max(1,...series.map(p=>Math.max(p.up,p.down)));
+ ctx.strokeStyle='#e2e8f0';ctx.fillStyle='#64748b';ctx.font='11px sans-serif';ctx.lineWidth=1;
+ for(let i=0;i<=4;i++){const y=padT+ih-ih*i/4;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(padL+iw,y);ctx.stroke();
+  ctx.textAlign='right';ctx.fillText(fmtBytes(Math.round(max*i/4)),padL-6,y+4);}
+ const step=series.length>12?Math.ceil(series.length/8):1;
+ ctx.textAlign='center';
+ series.forEach((p,i)=>{if(i%step)return;const x=padL+iw*(series.length<2?0:i/(series.length-1));
+  const d=new Date(p.t*1000);const lab=histRange==='today'?d.getHours()+':00':(d.getMonth()+1)+'/'+d.getDate();
+  ctx.fillText(lab,x,h-6);});
+ const line=(key,color)=>{ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();
+  series.forEach((p,i)=>{const x=padL+iw*(series.length<2?0:i/(series.length-1));const y=padT+ih-ih*(p[key]/max);
+   if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();};
+ line('down','#2563eb');line('up','#16a34a');}
+function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,w,h}=setupCanvas(cv);
+ const top=byNode.slice(0,10);if(!top.length)return;
+ const padL=150,padR=90,padT=8;const iw=w-padL-padR;const bh=Math.min(22,(h-padT*2)/top.length-6);
+ const max=Math.max(1,...top.map(n=>n.up+n.down));
+ ctx.font='12px sans-serif';
+ top.forEach((n,i)=>{const y=padT+i*(bh+6);const total=n.up+n.down;
+  ctx.fillStyle='#334155';ctx.textAlign='right';
+  let name=n.name||n.node||'';if(name.length>14)name=name.slice(0,13)+'…';
+  ctx.fillText(name,padL-8,y+bh-6);
+  const dw=iw*(n.down/max),uw=iw*(n.up/max);
+  ctx.fillStyle='#2563eb';ctx.fillRect(padL,y,dw,bh);
+  ctx.fillStyle='#16a34a';ctx.fillRect(padL+dw,y,uw,bh);
+  ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
 async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();URL.revokeObjectURL(a.href);toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
 async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});toast('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){toast('恢复失败：'+e.message,'err')}}

@@ -15,8 +15,10 @@
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -134,8 +136,142 @@ fn pid_alive(pid: &str) -> bool {
     }
 }
 
+// ---------- IP 转发网关模式（helper 侧执行） ----------
+// 网关 = 开系统 IP 转发 + 在局域网 IP 的 53 端口跑 DNS 转发服务。
+// LAN 设备把网关/DNS 填本机局域网 IP 后，流量经内核转发进 TUN 走既有分流；
+// DNS 查询由转发服务发出（本机流量，进 TUN 被 hijack-dns 按 DNS 规则应答，
+// 与本机解析语义一致）。sing-box v1.14.9 没有 DNS server 入站类型，故转发服务
+// 在 helper 内实现 UDP 中继（选型说明见 2.0.0 报告）。
+
+/// DNS 转发上游：中继把查询发往这里；包从本机发出后进 TUN 被 hijack-dns 接管，
+/// 实际应答由 sing-box 的 DNS 规则决定，上游地址只作 TUN 未劫持时的兜底直连目标。
+fn dns_upstream() -> SocketAddr {
+    std::env::var("HAPFQ_GATEWAY_DNS_UPSTREAM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| SocketAddr::from(([223, 5, 5, 5], 53)))
+}
+
+/// 应答校验：ID 与查询一致且 QR 位为应答，防串话与伪造应答
+fn dns_response_matches(query: &[u8], resp: &[u8]) -> bool {
+    query.len() >= 12 && resp.len() >= 12 && query[0] == resp[0] && query[1] == resp[1] && (resp[2] & 0x80) != 0
+}
+
+/// 一次 DNS 中继交换：把查询发给上游，收应答并校验（不匹配的包丢弃继续等，最多等满超时）
+fn dns_exchange(query: &[u8], upstream: SocketAddr, timeout: Duration) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect(upstream).ok()?;
+    sock.send(query).ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    loop {
+        let remain = deadline.checked_duration_since(std::time::Instant::now())?;
+        sock.set_read_timeout(Some(remain)).ok()?;
+        match sock.recv(&mut buf) {
+            Ok(n) if dns_response_matches(query, &buf[..n]) => return Some(buf[..n].to_vec()),
+            Ok(_) => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// DNS 中继主循环：每查询一线程（局域网量级足够），stop 置位后 500ms 内退出
+fn run_dns_relay(sock: UdpSocket, upstream: SocketAddr, stop: Arc<AtomicBool>) {
+    let sock = Arc::new(sock);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut buf = [0u8; 4096];
+    while !stop.load(Ordering::Relaxed) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, client)) => {
+                let query = buf[..n].to_vec();
+                let sock2 = Arc::clone(&sock);
+                std::thread::spawn(move || {
+                    if let Some(resp) = dns_exchange(&query, upstream, Duration::from_secs(5)) {
+                        let _ = sock2.send_to(&resp, client);
+                    }
+                });
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+struct GatewayRuntime {
+    dns_stop: Arc<AtomicBool>,
+    dns_thread: Option<std::thread::JoinHandle<()>>,
+    lan_ip: String,
+}
+
+impl GatewayRuntime {
+    fn dns_running(&self) -> bool {
+        !self.dns_stop.load(Ordering::Relaxed)
+            && self.dns_thread.as_ref().map(|t| !t.is_finished()).unwrap_or(false)
+    }
+
+    fn stop_dns(&mut self) {
+        self.dns_stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.dns_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// IP 转发 sysctl 键（macOS / Linux；Windows 走 netsh，见 tun-run）
+#[cfg(not(target_os = "windows"))]
+fn forwarding_key() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "net.inet.ip.forwarding"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "net.ipv4.ip_forward"
+    }
+}
+
+/// 解析 sysctl 输出里的转发值：`sysctl -n key` 只回 "1"；`sysctl key` 回 "key: 1" / "key = 1"
+fn parse_sysctl_forwarding(out: &str) -> Option<bool> {
+    let v = out.trim().rsplit([':', '=']).next()?.trim();
+    match v {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// 读回 IP 转发状态（Unix：sysctl -n）
+#[cfg(not(target_os = "windows"))]
+fn forwarding_readback() -> Option<bool> {
+    let out = Command::new("sysctl").args(["-n", forwarding_key()]).output().ok()?;
+    parse_sysctl_forwarding(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 设置 IP 转发并读回验证：读回与目标不一致即报错（不假装成功）
+#[cfg(not(target_os = "windows"))]
+fn set_forwarding(on: bool) -> Result<bool, String> {
+    let arg = format!("{}={}", forwarding_key(), if on { 1 } else { 0 });
+    let out = Command::new("sysctl").args(["-w", &arg]).output().map_err(|e| format!("sysctl 执行失败: {e}"))?;
+    let readback = forwarding_readback();
+    if readback == Some(on) {
+        Ok(on)
+    } else {
+        let msg = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        Err(format!(
+            "IP 转发{}后读回为 {}（sysctl 输出：{}）",
+            if on { "开启" } else { "关闭" },
+            match readback {
+                Some(true) => "开",
+                Some(false) => "关",
+                None => "无法读取",
+            },
+            msg.trim()
+        ))
+    }
+}
+
 struct HelperState {
     child: Option<Child>,
+    gateway: Option<GatewayRuntime>,
 }
 
 impl HelperState {
@@ -146,7 +282,64 @@ impl HelperState {
         }
     }
 
+    fn gateway_json(&mut self) -> Value {
+        #[cfg(not(target_os = "windows"))]
+        let forwarding = forwarding_readback();
+        #[cfg(target_os = "windows")]
+        let forwarding: Option<bool> = None;
+        match &self.gateway {
+            Some(g) => json!({
+                "active": true,
+                "forwarding": forwarding,
+                "dnsRunning": g.dns_running(),
+                "lanIp": g.lan_ip,
+            }),
+            None => json!({"active": false, "forwarding": forwarding, "dnsRunning": false, "lanIp": Value::Null}),
+        }
+    }
+
+    /// 开网关：先开 IP 转发（读回验证），再绑 DNS 中继；任一步失败回滚已开的部分
+    #[cfg(not(target_os = "windows"))]
+    fn gateway_on(&mut self, lan_ip: &str) -> Result<Value, String> {
+        if !self.running() {
+            return Err("TUN 未运行：网关模式靠 TUN 分流，先开 TUN 再开网关".into());
+        }
+        if let Some(g) = &self.gateway {
+            if g.lan_ip == lan_ip && g.dns_running() {
+                return Ok(self.gateway_json());
+            }
+            let _ = self.gateway_off();
+        }
+        let ip: Ipv4Addr = lan_ip.parse().map_err(|_| format!("局域网 IP 不合法: {lan_ip}"))?;
+        set_forwarding(true)?;
+        let sock = match UdpSocket::bind((ip, 53)) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = set_forwarding(false);
+                return Err(format!("DNS 转发服务绑定 {lan_ip}:53 失败（{e}）：53 端口可能被其他服务占用，已回滚 IP 转发"));
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let upstream = dns_upstream();
+        let thread = std::thread::spawn(move || run_dns_relay(sock, upstream, stop2));
+        self.gateway = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string() });
+        Ok(self.gateway_json())
+    }
+
+    /// 关网关：按 GATEWAY_STOP_ORDER 先停 DNS 转发再关 IP 转发（读回验证）
+    fn gateway_off(&mut self) -> Result<Value, String> {
+        if let Some(mut g) = self.gateway.take() {
+            g.stop_dns();
+        }
+        #[cfg(not(target_os = "windows"))]
+        set_forwarding(false)?;
+        Ok(self.gateway_json())
+    }
+
     fn stop(&mut self) {
+        // TUN 停止即网关停止：先恢复网关（DNS+转发），再停 sing-box 恢复路由
+        let _ = self.gateway_off();
         if let Some(mut c) = self.child.take() {
             terminate_pid(c.id());
             let _ = c.wait();
@@ -239,12 +432,30 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
             st.stop();
             json!({"ok": true, "running": false})
         }
+        Some("gateway") => {
+            let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+            if on {
+                let lan_ip = req.get("lanIp").and_then(|v| v.as_str()).unwrap_or("");
+                #[cfg(not(target_os = "windows"))]
+                match st.gateway_on(lan_ip) {
+                    Ok(g) => json!({"ok": true, "gateway": g}),
+                    Err(e) => json!({"ok": false, "gateway": st.gateway_json(), "error": e}),
+                }
+                #[cfg(target_os = "windows")]
+                json!({"ok": false, "error": "Windows 网关由计划任务通道处理"})
+            } else {
+                match st.gateway_off() {
+                    Ok(g) => json!({"ok": true, "gateway": g}),
+                    Err(e) => json!({"ok": false, "gateway": st.gateway_json(), "error": e}),
+                }
+            }
+        }
         Some("status") => {
             let running = st.running();
             let pid = st.child.as_ref().map(|c| c.id());
             // 带上 helper 自身版本：守护升级后特权目录里的 helper 副本不会自动更新，
             // 守护靠这个字段发现版本不一致并提示重新安装（旧 helper 无此字段同样视为旧版）
-            json!({"ok": true, "running": running, "pid": pid, "version": env!("CARGO_PKG_VERSION")})
+            json!({"ok": true, "running": running, "pid": pid, "version": env!("CARGO_PKG_VERSION"), "gateway": st.gateway_json()})
         }
         _ => json!({"ok": false, "error": "未知命令"}),
     }
@@ -266,7 +477,7 @@ fn serve_stream<S: Read + Write>(stream: S, state: Arc<Mutex<HelperState>>) {
 
 /// helper 主循环（由 `hapfq tun-helper` 子命令进入，以管理员权限运行）。
 pub fn run_helper() -> anyhow::Result<()> {
-    let state = Arc::new(Mutex::new(HelperState { child: None }));
+    let state = Arc::new(Mutex::new(HelperState { child: None, gateway: None }));
     #[cfg(unix)]
     {
         let sock = sock_path();
@@ -368,13 +579,123 @@ fn win_running() -> bool {
     win_read_state_pid().map(|pid| pid_alive(&pid.to_string())).unwrap_or(false)
 }
 
+// ---------- Windows 网关：守护写 gateway.json 期望，tun-run（SYSTEM）执行并写 gateway-state.json ----------
+
+#[cfg(target_os = "windows")]
+fn win_gateway_desired_path() -> PathBuf {
+    helper_dir().join("gateway.json")
+}
+
+#[cfg(target_os = "windows")]
+fn win_gateway_state_path() -> PathBuf {
+    helper_dir().join("gateway-state.json")
+}
+
+/// 解析 `netsh interface ipv4 show interfaces`：每行 Idx Met MTU 状态 名称（名称可含空格）
+fn parse_netsh_interfaces(out: &str) -> Vec<(u32, String)> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(idx) = parts.next().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let rest: Vec<&str> = parts.collect();
+        if rest.len() < 3 {
+            continue;
+        }
+        // rest = [Met, MTU, 状态, 名称...]
+        let name = rest[3..].join(" ");
+        v.push((idx, name));
+    }
+    v
+}
+
+/// 解析 `netsh interface ipv4 show interface <idx>` 的转发状态（英文/中文 Windows 都认）
+fn parse_netsh_forwarding(out: &str) -> Option<bool> {
+    for line in out.lines() {
+        let lower = line.to_lowercase();
+        if lower.contains("forwarding") || line.contains("转发") {
+            if lower.contains("enabled") || line.contains("启用") {
+                return Some(true);
+            }
+            if lower.contains("disabled") || line.contains("禁用") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Windows 转发读回：任一非回环接口转发开着即 true（普通用户也能跑 netsh show）
+#[cfg(target_os = "windows")]
+fn win_forwarding_readback() -> Option<bool> {
+    let out = Command::new("netsh").args(["interface", "ipv4", "show", "interfaces"]).output().ok()?;
+    let ifaces = parse_netsh_interfaces(&String::from_utf8_lossy(&out.stdout));
+    let mut any = false;
+    for (idx, name) in ifaces {
+        if name.to_lowercase().contains("loopback") || name.contains("回环") {
+            continue;
+        }
+        let o = Command::new("netsh").args(["interface", "ipv4", "show", "interface", &idx.to_string()]).output().ok()?;
+        if parse_netsh_forwarding(&String::from_utf8_lossy(&o.stdout)) == Some(true) {
+            any = true;
+        }
+    }
+    Some(any)
+}
+
+/// Windows 网关状态：优先读 tun-run 写的 gateway-state.json；TUN 没在跑时以 netsh 读回为准
+#[cfg(target_os = "windows")]
+fn win_gateway_json() -> Value {
+    if win_running() {
+        if let Ok(text) = std::fs::read_to_string(win_gateway_state_path()) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                return v;
+            }
+        }
+        return json!({"active": false, "forwarding": win_forwarding_readback(), "dnsRunning": false, "lanIp": Value::Null});
+    }
+    json!({"active": false, "forwarding": win_forwarding_readback(), "dnsRunning": false, "lanIp": Value::Null})
+}
+
 #[cfg(target_os = "windows")]
 fn win_call(req: Value) -> Result<Value, String> {
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("status") => {
             let running = win_running();
             let version = std::fs::read_to_string(helper_dir().join("helper-version.txt")).ok().map(|t| t.trim().to_string());
-            Ok(json!({"ok": true, "running": running, "pid": win_read_state_pid(), "version": version}))
+            Ok(json!({"ok": true, "running": running, "pid": win_read_state_pid(), "version": version, "gateway": win_gateway_json()}))
+        }
+        Some("gateway") => {
+            let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+            let lan_ip = req.get("lanIp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if on && !win_running() {
+                return Err("TUN 未运行：网关模式靠 TUN 分流，先开 TUN 再开网关".into());
+            }
+            let dir = helper_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::write(win_gateway_desired_path(), json!({"on": on, "lanIp": lan_ip}).to_string())
+                .map_err(|e| format!("写网关期望状态失败: {e}"))?;
+            if !win_running() {
+                // TUN 没在跑：tun-run 退出时已恢复转发与 DNS，这里只落期望文件
+                return Ok(json!({"ok": true, "gateway": win_gateway_json()}));
+            }
+            // 等 tun-run 执行并写回状态（最多 8 秒）
+            for _ in 0..40 {
+                let g = win_gateway_json();
+                let active = g.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+                if on && active && g.get("forwarding").and_then(|v| v.as_bool()) == Some(true) && g.get("dnsRunning").and_then(|v| v.as_bool()) == Some(true) {
+                    return Ok(json!({"ok": true, "gateway": g}));
+                }
+                if !on && !active {
+                    return Ok(json!({"ok": true, "gateway": g}));
+                }
+                if let Some(err) = g.get("error").and_then(|v| v.as_str()) {
+                    if !err.is_empty() {
+                        return Err(err.to_string());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err("网关状态未在 8 秒内生效：请查看 %ProgramData%\\HapFQ\\gateway-state.json 与 tun.log".into())
         }
         Some("start") => {
             let cfg = req.get("config").ok_or("缺少 config")?;
@@ -440,6 +761,9 @@ fn win_call(req: Value) -> Result<Value, String> {
             Err("TUN 启动超时：sing-box 未在 10 秒内就绪，请查看 %ProgramData%\\HapFQ\\tun.log".into())
         }
         Some("stop") => {
+            // 网关期望一并关掉：tun-run 退出时恢复转发；守护在 TUN 重新启动后
+            // 按偏好重新发 gateway on，不靠残留期望文件擅自恢复
+            let _ = std::fs::write(win_gateway_desired_path(), json!({"on": false, "lanIp": ""}).to_string());
             // 先写停止标志等 tun-run 自行终止 sing-box 并删状态文件（路由干净恢复），
             // /End 只作等不到干净退出时的兜底：/End 硬杀 tun-run 会让 sing-box 成孤儿占路由
             let _ = std::fs::write(win_stop_flag(), "stop");
@@ -521,23 +845,174 @@ pub fn run_tun_run() -> anyhow::Result<()> {
         win_state_path(),
         json!({"pid": child.id(), "version": env!("CARGO_PKG_VERSION")}).to_string(),
     );
+    let mut gateway = WinGateway::default();
+    gateway.write_state();
     loop {
         if win_stop_flag().exists() {
+            // 先恢复网关（DNS+转发），再停 sing-box 恢复路由
+            gateway.restore();
             terminate_pid(child.id());
             let _ = child.wait();
             let _ = std::fs::remove_file(win_state_path());
             return Ok(());
         }
+        gateway.poll();
         match child.try_wait() {
             Ok(Some(status)) => {
+                gateway.restore();
                 let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
                 let tail: String = tail.chars().rev().take(400).collect::<String>().chars().rev().collect();
                 let _ = std::fs::remove_file(win_state_path());
                 return fail(format!("sing-box 启动后退出 ({status}): {}", tail.trim()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(300)),
-            Err(e) => return fail(format!("sing-box 状态检查失败: {e}")),
+            Err(e) => {
+                gateway.restore();
+                return fail(format!("sing-box 状态检查失败: {e}"));
+            }
         }
+    }
+}
+
+/// Windows 网关执行体（tun-run 内，SYSTEM 权限）：按 gateway.json 期望开/关
+/// netsh 接口转发 + DNS 中继，状态写 gateway-state.json 供守护读回。
+/// 只恢复自己开过的接口（开之前已是 enabled 的接口不动）。
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct WinGateway {
+    active: bool,
+    lan_ip: String,
+    dns: Option<GatewayRuntime>,
+    /// 本次开启时由我们从 disabled 改成 enabled 的接口 idx（恢复时只关这些）
+    enabled_idx: Vec<u32>,
+    error: String,
+}
+
+#[cfg(target_os = "windows")]
+impl WinGateway {
+    fn write_state(&self) {
+        let v = json!({
+            "active": self.active,
+            "forwarding": if self.active { win_forwarding_readback() } else { Some(false) },
+            "dnsRunning": self.dns.as_ref().map(|d| d.dns_running()).unwrap_or(false),
+            "lanIp": if self.lan_ip.is_empty() { Value::Null } else { json!(self.lan_ip) },
+            "error": self.error,
+        });
+        let _ = std::fs::write(win_gateway_state_path(), v.to_string());
+    }
+
+    fn desired() -> (bool, String) {
+        let Ok(text) = std::fs::read_to_string(win_gateway_desired_path()) else { return (false, String::new()) };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { return (false, String::new()) };
+        (
+            v.get("on").and_then(|x| x.as_bool()).unwrap_or(false),
+            v.get("lanIp").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        )
+    }
+
+    fn poll(&mut self) {
+        let (on, lan_ip) = Self::desired();
+        if on && (!self.active || self.lan_ip != lan_ip) {
+            self.apply(&lan_ip);
+        } else if !on && self.active {
+            self.restore();
+        }
+    }
+
+    fn apply(&mut self, lan_ip: &str) {
+        self.restore();
+        self.error.clear();
+        let ip: Ipv4Addr = match lan_ip.parse() {
+            Ok(ip) => ip,
+            Err(_) => {
+                self.error = format!("局域网 IP 不合法: {lan_ip}");
+                self.write_state();
+                return;
+            }
+        };
+        // 接口转发：逐个非回环接口读状态，disabled 的改 enabled 并记账
+        let out = Command::new("netsh").args(["interface", "ipv4", "show", "interfaces"]).output();
+        let ifaces = match out {
+            Ok(o) => parse_netsh_interfaces(&String::from_utf8_lossy(&o.stdout)),
+            Err(e) => {
+                self.error = format!("netsh 列接口失败: {e}");
+                self.write_state();
+                return;
+            }
+        };
+        let mut enabled_idx: Vec<u32> = Vec::new();
+        for (idx, name) in ifaces {
+            if name.to_lowercase().contains("loopback") || name.contains("回环") {
+                continue;
+            }
+            let show = Command::new("netsh").args(["interface", "ipv4", "show", "interface", &idx.to_string()]).output();
+            let cur = show.ok().and_then(|o| parse_netsh_forwarding(&String::from_utf8_lossy(&o.stdout)));
+            if cur == Some(true) {
+                continue;
+            }
+            let set = Command::new("netsh")
+                .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled"])
+                .output();
+            match set {
+                Ok(o) if o.status.success() => enabled_idx.push(idx),
+                Ok(o) => {
+                    self.error = format!("接口 {name} 开转发失败: {}", String::from_utf8_lossy(&o.stdout).trim());
+                    self.enabled_idx = enabled_idx;
+                    self.restore();
+                    self.write_state();
+                    return;
+                }
+                Err(e) => {
+                    self.error = format!("接口 {name} 开转发失败: {e}");
+                    self.enabled_idx = enabled_idx;
+                    self.restore();
+                    self.write_state();
+                    return;
+                }
+            }
+        }
+        if win_forwarding_readback() != Some(true) {
+            self.error = "IP 转发开启后读回仍为关（netsh 未生效）".into();
+            self.enabled_idx = enabled_idx;
+            self.restore();
+            self.write_state();
+            return;
+        }
+        // DNS 中继
+        let sock = match UdpSocket::bind((ip, 53)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = format!("DNS 转发服务绑定 {lan_ip}:53 失败（{e}）：53 端口可能被其他服务占用，已回滚 IP 转发");
+                self.enabled_idx = enabled_idx;
+                self.restore();
+                self.write_state();
+                return;
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let upstream = dns_upstream();
+        let thread = std::thread::spawn(move || run_dns_relay(sock, upstream, stop2));
+        self.dns = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string() });
+        self.enabled_idx = enabled_idx;
+        self.lan_ip = lan_ip.to_string();
+        self.active = true;
+        self.write_state();
+    }
+
+    /// 恢复：先停 DNS 再关自己开过的接口转发（GATEWAY_STOP_ORDER）
+    fn restore(&mut self) {
+        if let Some(mut d) = self.dns.take() {
+            d.stop_dns();
+        }
+        for idx in self.enabled_idx.drain(..) {
+            let _ = Command::new("netsh")
+                .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=disabled"])
+                .output();
+        }
+        self.active = false;
+        self.lan_ip.clear();
+        self.write_state();
     }
 }
 
@@ -576,6 +1051,21 @@ pub fn status() -> Option<bool> {
     call(json!({"cmd": "status"})).ok().and_then(|v| v.get("running").and_then(|r| r.as_bool()))
 }
 
+/// status 全量响应（含 gateway 字段；旧 helper 无 gateway 字段时返回 None 部分）
+pub fn status_full() -> Option<Value> {
+    call(json!({"cmd": "status"})).ok()
+}
+
+/// 网关开关：返回 helper 读回的 gateway 对象（active/forwarding/dnsRunning/lanIp）
+pub fn gateway(on: bool, lan_ip: &str) -> Result<Value, String> {
+    let v = call(json!({"cmd": "gateway", "on": on, "lanIp": lan_ip}))?;
+    if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+        Ok(v.get("gateway").cloned().unwrap_or_else(|| json!({"active": false})))
+    } else {
+        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("网关操作失败").to_string())
+    }
+}
+
 /// helper 自报版本；旧版 helper 的 status 不带 version 字段，返回 None（按旧版处理）
 pub fn version() -> Option<String> {
     call(json!({"cmd": "status"})).ok().and_then(|v| v.get("version").and_then(|r| r.as_str()).map(|s| s.to_string()))
@@ -596,5 +1086,55 @@ pub fn stop() -> Result<(), String> {
         Ok(())
     } else {
         Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("TUN 停止失败").to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysctl_forwarding_parse() {
+        assert_eq!(parse_sysctl_forwarding("1\n"), Some(true));
+        assert_eq!(parse_sysctl_forwarding("0"), Some(false));
+        assert_eq!(parse_sysctl_forwarding("net.inet.ip.forwarding: 1"), Some(true));
+        assert_eq!(parse_sysctl_forwarding("net.ipv4.ip_forward = 0"), Some(false));
+        assert_eq!(parse_sysctl_forwarding("garbage"), None);
+    }
+
+    #[test]
+    fn netsh_parse() {
+        let ifaces = parse_netsh_interfaces(
+            "\nIdx     Met         MTU          State                Name\n---  ----------  ----------  ------------  ---------------------------\n  1          75  4294967295  connected     Loopback Pseudo-Interface 1\n 12          25        1500  connected     Ethernet\n 15          35        1500  disconnected  Wi-Fi\n",
+        );
+        assert_eq!(ifaces.len(), 3);
+        assert_eq!(ifaces[1], (12, "Ethernet".to_string()));
+        assert_eq!(ifaces[0].1, "Loopback Pseudo-Interface 1");
+        // 英文与中文转发状态
+        assert_eq!(parse_netsh_forwarding("Forwarding                : enabled"), Some(true));
+        assert_eq!(parse_netsh_forwarding("Forwarding                : disabled"), Some(false));
+        assert_eq!(parse_netsh_forwarding("转发                        : 已启用"), Some(true));
+        assert_eq!(parse_netsh_forwarding("转发                        : 已禁用"), Some(false));
+        assert_eq!(parse_netsh_forwarding("MTU : 1500"), None);
+    }
+
+    #[test]
+    fn dns_response_matching() {
+        let mut q = vec![0u8; 12];
+        q[0] = 0x12;
+        q[1] = 0x34;
+        let mut r = q.clone();
+        r[2] = 0x81; // QR=1
+        assert!(dns_response_matches(&q, &r));
+        // ID 不符
+        let mut bad = r.clone();
+        bad[1] = 0x35;
+        assert!(!dns_response_matches(&q, &bad));
+        // QR 未置位（是查询不是应答）
+        let mut bad2 = r.clone();
+        bad2[2] = 0x01;
+        assert!(!dns_response_matches(&q, &bad2));
+        // 截断包
+        assert!(!dns_response_matches(&q, &r[..8]));
     }
 }

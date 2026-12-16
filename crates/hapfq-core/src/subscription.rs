@@ -280,7 +280,7 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
             network: {
                 let n = get("network");
                 if n.is_empty() {
-                    if proto == Protocol::Wireguard { "udp".into() } else { "tcp".into() }
+                    if matches!(proto, Protocol::Wireguard | Protocol::Juicity) { "udp".into() } else { "tcp".into() }
                 } else { normalize_network(&n) }
             },
             tls: is_tls,
@@ -313,8 +313,8 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
             fingerprint: get("client-fingerprint"),
             alter_id: p.get("alterId").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
             allow_insecure: p.get("skip-cert-verify").and_then(|x| x.as_bool()).unwrap_or(false),
-            // tuic 的 uuid 存 username（credential 存 password，见 node.rs 注释）
-            username: if proto == Protocol::Tuic { get("uuid") } else { get("username") },
+            // tuic/juicity 的 uuid 存 username（credential 存 password，见 node.rs 注释）
+            username: if matches!(proto, Protocol::Tuic | Protocol::Juicity) { get("uuid") } else { get("username") },
             mode: nested_str("xhttp-opts", "mode"),
             obfs: get("obfs"),
             obfs_password: get("obfs-password"),
@@ -392,14 +392,14 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
             protocol: proto,
             address: o.get("server").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             port: o.get("server_port").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
-            // tuic 的 uuid 存 username、password 存 credential；其余协议 uuid/password 二选一进 credential
-            credential: if proto == Protocol::Tuic {
+            // tuic/juicity 的 uuid 存 username、password 存 credential；其余协议 uuid/password 二选一进 credential
+            credential: if matches!(proto, Protocol::Tuic | Protocol::Juicity) {
                 o.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string()
             } else {
                 o.get("uuid").or_else(|| o.get("password")).and_then(|x| x.as_str()).unwrap_or("").to_string()
             },
             method: o.get("method").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            network: if proto == Protocol::Wireguard { "udp".into() } else { normalize_network(o.get("transport").and_then(|t| t.get("type")).and_then(|x| x.as_str()).unwrap_or("tcp")) },
+            network: if matches!(proto, Protocol::Wireguard | Protocol::Juicity) { "udp".into() } else { normalize_network(o.get("transport").and_then(|t| t.get("type")).and_then(|x| x.as_str()).unwrap_or("tcp")) },
             // trojan/anytls/hysteria2/tuic 协议本身强制 TLS，订阅省略 tls 块也按 TLS 处理
             tls: o.get("tls").and_then(|x| x.get("enabled")).and_then(|x| x.as_bool()).unwrap_or(false)
                 || matches!(proto, Protocol::Trojan | Protocol::Anytls | Protocol::Hysteria2 | Protocol::Tuic | Protocol::Juicity),
@@ -424,7 +424,7 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
             fingerprint: o.get("tls").and_then(|t| t.get("utls")).and_then(|u| u.get("fingerprint")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
             alter_id: o.get("alter_id").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
             allow_insecure: o.get("tls").and_then(|t| t.get("insecure")).and_then(|x| x.as_bool()).unwrap_or(false),
-            username: if proto == Protocol::Tuic {
+            username: if matches!(proto, Protocol::Tuic | Protocol::Juicity) {
                 o.get("uuid").and_then(|x| x.as_str()).unwrap_or("").to_string()
             } else {
                 o.get("username").and_then(|x| x.as_str()).unwrap_or("").to_string()

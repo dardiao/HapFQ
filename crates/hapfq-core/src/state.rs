@@ -106,6 +106,10 @@ pub struct State {
     /// TUN 透明代理开关（持久化；开启时核心经特权 helper 以 root 运行 sing-box TUN）
     #[serde(default)]
     pub tun_enabled: bool,
+    /// IP 转发网关模式偏好（持久化；TUN 启动成功后自动恢复，关 TUN/停核心时清掉，
+    /// 状态机见 gateway::gateway_transition）
+    #[serde(default)]
+    pub gateway_enabled: bool,
     /// 系统代理模式："global"（socks 全局）| "rule"（http 规则口）
     #[serde(default)]
     pub sys_proxy_mode: String,
@@ -142,6 +146,113 @@ impl State {
                     .ok_or_else(|| anyhow!("节点不存在 {locator}"))
             }
             _ => Err(anyhow!("非法 locator {locator}（应为 server:N 或 sub:M:N）")),
+        }
+    }
+
+    /// locator 当前指向节点的身份键（locator 解析不到返回 None）。
+    /// 测速结果回写前用它复核：测速期间节点被替换/删除时旧结果不能写到新节点头上。
+    pub fn identity_at(&self, locator: &str) -> Option<String> {
+        self.resolve(locator).ok().map(|n| n.identity_key())
+    }
+
+    /// 全部节点 locator（手动 + 各订阅，按现有顺序）
+    pub fn all_locators(&self) -> Vec<String> {
+        let mut v: Vec<String> = (1..=self.servers.len()).map(|i| format!("server:{i}")).collect();
+        for (si, sub) in self.subscriptions.iter().enumerate() {
+            v.extend((1..=sub.servers.len()).map(|i| format!("sub:{}:{i}", si + 1)));
+        }
+        v
+    }
+
+    /// 整体替换一条订阅的节点（订阅更新）：按身份键重映射延迟/连接/outbound 引用，
+    /// 同一身份的新节点继承旧延迟，消失的节点延迟随之清除（复用 replace_subscription_servers）。
+    pub fn replace_subscription_by_identity(&mut self, si: usize, nodes: Vec<Node>) {
+        if si >= self.subscriptions.len() {
+            return;
+        }
+        let mut new_idx: HashMap<String, usize> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            new_idx.entry(n.identity_key()).or_insert(i);
+        }
+        let remap: Vec<Option<usize>> = self.subscriptions[si].servers.iter().map(|n| new_idx.get(&n.identity_key()).copied()).collect();
+        self.replace_subscription_servers(si, nodes, &remap);
+    }
+
+    /// 延迟表按身份快照：身份键 -> (TCP 延迟, 真测速延迟)。删节点等会引起 locator
+    /// 编号移位的变更前取快照，变更后按身份重建，避免延迟串到别的节点。
+    pub fn latency_snapshot_by_identity(&self) -> HashMap<String, (Option<String>, Option<String>)> {
+        let mut m: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        for loc in self.all_locators() {
+            if let Some(id) = self.identity_at(&loc) {
+                let tcp = self.latencies.get(&loc).cloned();
+                let http = self.http_latencies.get(&loc).cloned();
+                if tcp.is_some() || http.is_some() {
+                    m.entry(id).or_insert((tcp, http));
+                }
+            }
+        }
+        m
+    }
+
+    /// 按身份快照重建延迟表：当前每个 locator 的身份在快照里有记录才写入，
+    /// 快照里已不存在的身份（被删节点）的延迟自然丢弃。
+    pub fn apply_latency_snapshot(&mut self, snap: &HashMap<String, (Option<String>, Option<String>)>) {
+        self.latencies.clear();
+        self.http_latencies.clear();
+        for loc in self.all_locators() {
+            if let Some(id) = self.identity_at(&loc) {
+                if let Some((tcp, http)) = snap.get(&id) {
+                    if let Some(v) = tcp {
+                        self.latencies.insert(loc.clone(), v.clone());
+                    }
+                    if let Some(v) = http {
+                        self.http_latencies.insert(loc.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// locator -> 身份键快照（变更前取，配合 remap_locators_by_identity）
+    pub fn locator_identity_snapshot(&self) -> HashMap<String, String> {
+        self.all_locators().into_iter().filter_map(|loc| self.identity_at(&loc).map(|id| (loc, id))).collect()
+    }
+
+    /// 节点增删后按身份重映射 connected 与 outbound 引用（locator 编号会移位）：
+    /// 节点型 locator 按身份找回新编号，找不到清除；auto:sub:M 按订阅地址找回新下标；
+    /// auto:grp/auto:manual 不受节点增删影响，原样保留。
+    pub fn remap_locators_by_identity(&mut self, before: &HashMap<String, String>, sub_addr_before: &[String]) {
+        let mut id2loc: HashMap<String, String> = HashMap::new();
+        for loc in self.all_locators() {
+            if let Some(id) = self.identity_at(&loc) {
+                id2loc.entry(id).or_insert(loc);
+            }
+        }
+        let remap = |loc: &str| -> Option<String> {
+            if let Some(rest) = loc.strip_prefix("auto:sub:") {
+                if let Ok(m) = rest.parse::<usize>() {
+                    if let Some(addr) = sub_addr_before.get(m.wrapping_sub(1)) {
+                        return self.subscriptions.iter().position(|s| &s.address == addr).map(|ni| format!("auto:sub:{}", ni + 1));
+                    }
+                }
+                return Some(loc.to_string());
+            }
+            if loc.starts_with("auto:") {
+                return Some(loc.to_string());
+            }
+            match before.get(loc) {
+                Some(id) => id2loc.get(id).cloned(),
+                None => Some(loc.to_string()),
+            }
+        };
+        if let Some(c) = self.connected.clone() {
+            self.connected = remap(&c);
+        }
+        for g in &mut self.outbounds {
+            g.members = g.members.iter().filter_map(|m| remap(m)).collect();
+            if let Some(p) = &g.pinned {
+                g.pinned = remap(p);
+            }
         }
     }
 
@@ -334,9 +445,6 @@ impl State {
         let ms = |v: &str| -> Option<u32> { v.trim().trim_end_matches("ms").parse().ok() };
         let mut ranked: Vec<(u32, usize, String, Node)> = Vec::new();
         for (idx, (loc, n)) in nodes.into_iter().enumerate() {
-            if n.protocol == crate::node::Protocol::Juicity {
-                continue;
-            }
             let http = self.http_latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
             let tcp = self.latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
             let score = match (ms(http), ms(tcp)) {
@@ -353,10 +461,11 @@ impl State {
         }
         ranked.sort_by_key(|(score, idx, _, _)| (*score, *idx));
         let Some((_, _, _, best)) = ranked.first() else { return Vec::new() };
-        // 家族多数决：排名前 10 中数 sing-box / Xray 两家族，多数胜出，平局跟随最快节点
+        // 家族多数决：排名前 10 中数 sing-box / Xray 两家族，多数胜出，平局跟随最快节点。
+        // juicity 家族中立（链式转换后两边都能跑）：不计票、两家族都入候选。
         let top = &ranked[..ranked.len().min(10)];
         let singbox_count = top.iter().filter(|(_, _, _, n)| n.uses_singbox()).count();
-        let xray_count = top.len() - singbox_count;
+        let xray_count = top.iter().filter(|(_, _, _, n)| !n.uses_singbox() && n.protocol != crate::node::Protocol::Juicity).count();
         let singbox_family = if singbox_count > xray_count {
             true
         } else if xray_count > singbox_count {
@@ -366,7 +475,7 @@ impl State {
         };
         ranked
             .into_iter()
-            .filter(|(_, _, _, n)| n.uses_singbox() == singbox_family)
+            .filter(|(_, _, _, n)| n.uses_singbox() == singbox_family || n.protocol == crate::node::Protocol::Juicity)
             .take(10)
             .map(|(_, _, loc, n)| (loc, n))
             .collect()
@@ -548,7 +657,9 @@ fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
          PRAGMA synchronous=NORMAL;
          PRAGMA busy_timeout=5000;
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS traffic_samples (ts INTEGER NOT NULL, node TEXT NOT NULL, name TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_traffic_samples_ts ON traffic_samples(ts);",
     )?;
     Ok(conn)
 }
@@ -662,6 +773,61 @@ pub fn save_state(state: &State) -> Result<()> {
     save_state_to(&data_dir(), state)
 }
 
+// ---------- 流量采样（traffic_samples 表，连接与流量页用） ----------
+
+/// 流量采样保留天数：守护每 30 秒写增量行，超期行随写入清理
+pub const TRAFFIC_RETENTION_DAYS: i64 = 90;
+
+fn traffic_insert_to(dir: &std::path::Path, rows: &[crate::traffic::TrafficSample]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut conn = open_db(dir)?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare("INSERT INTO traffic_samples (ts, node, name, up, down) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        for r in rows {
+            stmt.execute(rusqlite::params![r.ts, r.node, r.name, r.up as i64, r.down as i64])?;
+        }
+    }
+    let newest = rows.iter().map(|r| r.ts).max().unwrap_or(0);
+    tx.execute(
+        "DELETE FROM traffic_samples WHERE ts < ?1",
+        rusqlite::params![newest - TRAFFIC_RETENTION_DAYS * 86400],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 写入一批增量采样行并清理 90 天前的旧行
+pub fn traffic_insert_samples(rows: &[crate::traffic::TrafficSample]) -> Result<()> {
+    traffic_insert_to(&data_dir(), rows)
+}
+
+fn traffic_load_from(dir: &std::path::Path, since_ts: i64) -> Vec<crate::traffic::TrafficSample> {
+    let Ok(conn) = open_db(dir) else { return Vec::new() };
+    let Ok(mut stmt) = conn.prepare("SELECT ts, node, name, up, down FROM traffic_samples WHERE ts >= ?1 ORDER BY ts") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![since_ts], |r| {
+        Ok(crate::traffic::TrafficSample {
+            ts: r.get(0)?,
+            node: r.get(1)?,
+            name: r.get(2)?,
+            up: r.get::<_, i64>(3)?.max(0) as u64,
+            down: r.get::<_, i64>(4)?.max(0) as u64,
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok()).collect()
+}
+
+/// 读取 since_ts 起的全部采样行（聚合在 traffic::aggregate 做）
+pub fn traffic_load_samples(since_ts: i64) -> Vec<crate::traffic::TrafficSample> {
+    traffic_load_from(&data_dir(), since_ts)
+}
+
 fn save_state_to(dir: &std::path::Path, state: &State) -> Result<()> {
     db_write_state(dir, state)?;
     // ports.txt：当前三端口逐行落盘，供 Windows 卸载/覆盖安装脚本精确识别 HapFQ 的系统代理
@@ -708,6 +874,31 @@ mod tests {
         let loaded3 = load_state_from(&dir);
         assert_eq!(loaded3.account.as_ref().unwrap().username, "u");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traffic_samples_roundtrip_and_retention() {
+        use crate::traffic::TrafficSample;
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hapfq-traffic-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000i64;
+        let old = now - (TRAFFIC_RETENTION_DAYS + 1) * 86400;
+        traffic_insert_to(&dir, &[
+            TrafficSample { ts: old, node: "n1".into(), name: "节点1".into(), up: 1, down: 2 },
+            TrafficSample { ts: now - 60, node: "n1".into(), name: "节点1".into(), up: 10, down: 20 },
+            TrafficSample { ts: now, node: "direct".into(), name: "直连".into(), up: 3, down: 4 },
+        ]).unwrap();
+        // 90 天前的行已被清理
+        let rows = traffic_load_from(&dir, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].up, 10);
+        assert_eq!(rows[1].node, "direct");
+        // since 过滤
+        assert_eq!(traffic_load_from(&dir, now).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -897,6 +1088,43 @@ mod tests {
         let old = r#"{"account":null,"servers":[],"subscriptions":[{"address":"https://e.com/s","servers":[]}],"connected":null,"outbounds":[],"setting":{},"ports":{},"latencies":{}}"#;
         let st2: State = serde_json::from_str(old).unwrap();
         assert_eq!(st2.subscriptions[0].filter_include, "");
+    }
+
+    #[test]
+    fn replace_subscription_by_identity_remaps_latency_and_connection() {
+        let node = |name: &str, addr: &str| Node { name: name.into(), address: addr.into(), port: 443, protocol: crate::node::Protocol::Vless, credential: "u".into(), ..Default::default() };
+        let mut st = State::new();
+        st.subscriptions.push(Subscription { address: "https://x/sub".into(), servers: vec![node("A", "a.example.com"), node("B", "b.example.com")], ..Default::default() });
+        st.http_latencies.insert("sub:1:1".into(), "100ms".into());
+        st.http_latencies.insert("sub:1:2".into(), "200ms".into());
+        st.connected = Some("sub:1:2".into());
+        // 更新后顺序颠倒且 A 改名（身份不变）：延迟与连接应跟随身份
+        st.replace_subscription_by_identity(0, vec![node("B2", "b.example.com"), node("A2", "a.example.com")]);
+        assert_eq!(st.http_latencies.get("sub:1:1").map(|s| s.as_str()), Some("200ms"));
+        assert_eq!(st.http_latencies.get("sub:1:2").map(|s| s.as_str()), Some("100ms"));
+        assert_eq!(st.connected.as_deref(), Some("sub:1:1"));
+        // B 消失：其延迟清除、连接清除
+        st.replace_subscription_by_identity(0, vec![node("A2", "a.example.com")]);
+        assert_eq!(st.http_latencies.get("sub:1:1").map(|s| s.as_str()), Some("100ms"));
+        assert_eq!(st.connected, None);
+    }
+
+    #[test]
+    fn latency_snapshot_survives_locator_shift() {
+        let node = |name: &str, addr: &str| Node { name: name.into(), address: addr.into(), port: 443, protocol: crate::node::Protocol::Vless, credential: "u".into(), ..Default::default() };
+        let mut st = State::new();
+        st.servers = vec![node("A", "a.example.com"), node("B", "b.example.com")];
+        st.latencies.insert("server:1".into(), "10ms".into());
+        st.latencies.insert("server:2".into(), "20ms".into());
+        st.connected = Some("server:2".into());
+        let lat = st.latency_snapshot_by_identity();
+        let locs = st.locator_identity_snapshot();
+        st.servers.remove(0); // B 从 server:2 移到 server:1
+        st.remap_locators_by_identity(&locs, &[]);
+        st.apply_latency_snapshot(&lat);
+        assert_eq!(st.connected.as_deref(), Some("server:1"));
+        assert_eq!(st.latencies.get("server:1").map(|s| s.as_str()), Some("20ms"));
+        assert_eq!(st.latencies.len(), 1);
     }
 
     #[test]

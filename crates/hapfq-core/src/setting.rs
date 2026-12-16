@@ -100,6 +100,11 @@ pub struct Setting {
     /// 本实现扩展：外部核心路径（xray / sing-box）
     pub core_path: String,
     pub core_type: String,
+    /// 允许局域网访问管理页面：false（默认）守护只绑 127.0.0.1，true 绑 0.0.0.0。
+    /// 与 port_sharing（代理入站监听所有网卡）是两回事，互不影响。改后需重启守护生效。
+    pub allow_lan_ui: bool,
+    /// 定时自动真测速间隔（小时）：0=关（默认），可选 1/3/6/12/24。
+    pub auto_speedtest_interval_hours: i64,
 }
 
 impl Setting {
@@ -111,6 +116,15 @@ impl Setting {
     /// 解析 dns_hosts 文本（保存时校验、生成配置时取用）。出错返回带行号的中文说明。
     pub fn dns_hosts_entries(&self) -> Result<Vec<(String, Vec<String>)>, String> {
         parse_dns_hosts(&self.dns_hosts)
+    }
+
+    /// 定时自动测速间隔校验：只允许 0（关）/1/3/6/12/24 小时。
+    pub fn validate_auto_speedtest_interval(&self) -> Result<(), String> {
+        if [0, 1, 3, 6, 12, 24].contains(&self.auto_speedtest_interval_hours) {
+            Ok(())
+        } else {
+            Err(format!("定时自动测速间隔 {} 不合法：只能选关/1/3/6/12/24 小时", self.auto_speedtest_interval_hours))
+        }
     }
 
     /// 自动组负载策略归一化：非法/空值回退 leastPing（旧 state 无此字段时 serde default 给 leastPing）。
@@ -212,6 +226,8 @@ impl Default for Setting {
             auto_strategy: "leastPing".into(),
             core_path: String::new(),
             core_type: "xray".into(),
+            allow_lan_ui: false,
+            auto_speedtest_interval_hours: 0,
         }
     }
 }
@@ -233,6 +249,24 @@ mod tests {
         assert_eq!(v["dnsServers"], "");
         assert_eq!(v["tunExcludeProcesses"], "");
         assert_eq!(v["dnsHosts"], "");
+        // 1.8.0 新字段：旧 JSON 缺失时默认关/0
+        assert_eq!(s.allow_lan_ui, false);
+        assert_eq!(s.auto_speedtest_interval_hours, 0);
+        assert_eq!(v["allowLanUi"], false);
+        assert_eq!(v["autoSpeedtestIntervalHours"], 0);
+    }
+
+    #[test]
+    fn auto_speedtest_interval_validation() {
+        let mut s = Setting::default();
+        for ok in [0, 1, 3, 6, 12, 24] {
+            s.auto_speedtest_interval_hours = ok;
+            assert!(s.validate_auto_speedtest_interval().is_ok(), "{ok}");
+        }
+        for bad in [-1, 2, 5, 48] {
+            s.auto_speedtest_interval_hours = bad;
+            assert!(s.validate_auto_speedtest_interval().is_err(), "{bad}");
+        }
     }
 
     #[test]

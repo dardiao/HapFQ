@@ -137,7 +137,7 @@ pub fn outbound_json(node: &Node, tag: &str) -> Result<Value> {
             }
             s
         }),
-        Protocol::Juicity => return Err(anyhow!("juicity 协议暂不支持（Xray 与 sing-box 均未接入），请换其他节点")),
+        Protocol::Juicity => return Err(anyhow!("juicity 节点须先经链式转换（juicity::chain_transform）再生成配置")),
         p => return Err(anyhow!("{} 协议需 sing-box 核心，Xray 不支持（守护进程会按协议自动选核心）", p.as_str())),
     };
     let mut ob = json!({"tag": tag, "protocol": proto, "settings": settings});

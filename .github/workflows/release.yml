@@ -17,11 +17,13 @@ jobs:
             target: aarch64-apple-darwin
             xray_asset: Xray-macos-arm64-v8a.zip
             singbox_asset: sing-box-1.14.9-darwin-arm64.tar.gz
+            juicity_asset: juicity-macos-arm64.zip
             pkg_arch: arm64
           - os: macos-15
             target: x86_64-apple-darwin
             xray_asset: Xray-macos-64.zip
             singbox_asset: sing-box-1.14.9-darwin-amd64.tar.gz
+            juicity_asset: juicity-macos-x86_64.zip
             pkg_arch: x86_64
     runs-on: ${{ matrix.os }}
     steps:
@@ -55,14 +57,19 @@ jobs:
           python -c "import hashlib,re,sys; exp=re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('xray.zip.dgst').read()).group(1).lower(); got=hashlib.sha256(open('xray.zip','rb').read()).hexdigest(); print('xray sha256', got); sys.exit(0 if got==exp else 'xray sha256 mismatch')"
           echo "== download sing-box =="
           curl -fL -o singbox.pkg "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/${{ matrix.singbox_asset }}"
-          mkdir -p xrayx sbx
+          echo "== download juicity =="
+          curl -fL -o juicity.zip "https://github.com/juicity/juicity/releases/download/v0.5.0/${{ matrix.juicity_asset }}"
+          mkdir -p xrayx sbx jux
           echo "== extract xray =="
           python -m zipfile -e xray.zip xrayx
           cp xrayx/xray xrayx/geoip.dat xrayx/geosite.dat stage/
           echo "== extract sing-box =="
           tar -xzf singbox.pkg -C sbx
           cp sbx/*/sing-box stage/
-          chmod +x stage/xray stage/sing-box
+          echo "== extract juicity =="
+          python -m zipfile -e juicity.zip jux
+          cp jux/juicity-client stage/
+          chmod +x stage/xray stage/sing-box stage/juicity-client
           echo "== stage contents =="
           ls -la stage stage/rules
       - name: Package macOS .pkg
@@ -121,8 +128,12 @@ jobs:
           curl.exe -fL --ssl-revoke-best-effort -o singbox.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip"
           Write-Output "== download wintun =="
           curl.exe -fL --ssl-revoke-best-effort -o wintun.zip "https://www.wintun.net/builds/wintun-0.14.1.zip"
+          Write-Output "== download juicity =="
+          curl.exe -fL --ssl-revoke-best-effort -o juicity.zip "https://github.com/juicity/juicity/releases/download/v0.5.0/juicity-windows-x86_64.zip"
           Expand-Archive xray.zip -DestinationPath xrayx -Force
           Copy-Item xrayx\xray.exe, xrayx\geoip.dat, xrayx\geosite.dat stage\
+          Expand-Archive juicity.zip -DestinationPath jux -Force
+          Copy-Item jux\juicity-client.exe stage\
           Expand-Archive singbox.zip -DestinationPath sbx -Force
           Copy-Item sbx\sing-box-1.14.9-windows-amd64\sing-box.exe stage\
           Expand-Archive wintun.zip -DestinationPath wtx -Force

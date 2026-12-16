@@ -343,13 +343,18 @@ fn parse_juicity(link: &str) -> Result<Node> {
         protocol: Protocol::Juicity,
         address: host(&url),
         port: url.port().unwrap_or(443),
-        credential: url.password().unwrap_or("").to_string(),
-        username: url.username().to_string(),
+        credential: pct_decode(url.password().unwrap_or("")),
+        username: pct_decode(url.username()),
         network: "udp".into(),
         tls: true,
         sni: query(&url, "sni"),
         security: "tls".into(),
         allow_insecure: query(&url, "allow_insecure") == "1" || query(&url, "insecure") == "1",
+        congestion_control: {
+            let c = query(&url, "congestion_control");
+            if c.is_empty() { query(&url, "congestion-controller") } else { c }
+        },
+        cert_pin: query(&url, "pinned_certchain_sha256"),
         ..Default::default()
     })
 }
@@ -565,6 +570,7 @@ pub fn node_to_link(node: &Node) -> Option<String> {
             if !node.congestion_control.is_empty() { q.push(format!("congestion_control={}", pct_encode(&node.congestion_control))); }
             if !node.sni.is_empty() { q.push(format!("sni={}", pct_encode(&node.sni))); }
             if node.allow_insecure { q.push("allow_insecure=1".into()); }
+            if !node.cert_pin.is_empty() { q.push(format!("pinned_certchain_sha256={}", pct_encode(&node.cert_pin))); }
             let qs = if q.is_empty() { String::new() } else { format!("?{}", q.join("&")) };
             format!("juicity://{}:{}@{}{}{}", pct_encode(&node.username), pct_encode(&node.credential), hp, qs, f)
         }
@@ -673,6 +679,30 @@ mod tests {
         assert_eq!(j.protocol, Protocol::Juicity);
         assert_eq!(j.username, "uuid-1");
         assert_eq!(j.credential, "pass123");
+        assert_eq!(j.congestion_control, "bbr");
+        assert_eq!(j.sni, "example.com");
+    }
+
+    #[test]
+    fn juicity_link_roundtrip() {
+        let link = "juicity://00000000-0000-0000-0000-000000000001:p%40ss@ju.example.com:8443?congestion_control=cubic&sni=www.example.com&allow_insecure=1&pinned_certchain_sha256=abc123#JU%20Node";
+        let n = parse_link(link).unwrap();
+        assert_eq!(n.name, "JU Node");
+        assert_eq!(n.credential, "p@ss");
+        assert_eq!(n.port, 8443);
+        assert!(n.allow_insecure);
+        assert_eq!(n.cert_pin, "abc123");
+        let back = parse_link(&node_to_link(&n).unwrap()).unwrap();
+        assert_eq!(back.protocol, Protocol::Juicity);
+        assert_eq!(back.username, n.username);
+        assert_eq!(back.credential, n.credential);
+        assert_eq!(back.address, n.address);
+        assert_eq!(back.port, n.port);
+        assert_eq!(back.congestion_control, "cubic");
+        assert_eq!(back.sni, n.sni);
+        assert!(back.allow_insecure);
+        assert_eq!(back.cert_pin, "abc123");
+        assert_eq!(back.name, n.name);
     }
 
     #[test]

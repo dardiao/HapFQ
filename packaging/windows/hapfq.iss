@@ -38,6 +38,7 @@ Source: "stage\xray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\geoip.dat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\geosite.dat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\sing-box.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\juicity-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\rules\*.srs"; DestDir: "{app}\rules"; Flags: ignoreversion

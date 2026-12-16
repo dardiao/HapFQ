@@ -70,9 +70,13 @@ fn tls_block(node: &Node) -> Value {
     let mut tls = json!({
         "enabled": true,
         "server_name": sni,
-        "insecure": node.allow_insecure,
-        "utls": {"enabled": true, "fingerprint": fingerprint}
+        "insecure": node.allow_insecure
     });
+    // uTLS 是 TCP TLS 指纹伪装，QUIC 协议（hysteria2/tuic）带上会在拨号时被 sing-box
+    // 以 "unsupported usage for uTLS" 拒绝（check 能过、连接全失败）；只给 TCP 类协议写
+    if !matches!(node.protocol, Protocol::Hysteria2 | Protocol::Tuic) {
+        tls["utls"] = json!({"enabled": true, "fingerprint": fingerprint});
+    }
     if node.security == "reality" {
         tls["reality"] = json!({"enabled": true, "public_key": node.public_key, "short_id": node.short_id});
     }
@@ -209,7 +213,7 @@ pub fn outbound_json(node: &Node, tag: &str) -> Result<Value> {
         // WireGuard 在 sing-box 1.14 不是 outbound 而是 endpoint，单节点路径走
         // endpoint_json；outbound_json 收到 WG 说明调用方选错了生成路径
         Protocol::Wireguard => return Err(anyhow!("wireguard 在 sing-box 中是 endpoint 不是 outbound，请走 endpoint 生成（单节点 generate_singbox 已处理；自动组请走 Xray 家族）")),
-        Protocol::Juicity => return Err(anyhow!("juicity 协议暂不支持（Xray 与 sing-box 均未接入），请换其他节点")),
+        Protocol::Juicity => return Err(anyhow!("juicity 节点须先经链式转换（juicity::chain_transform）再生成配置")),
         p => return Err(anyhow!("sing-box 生成器不支持 {} 协议", p.as_str())),
     };
     ob["tag"] = json!(tag);
@@ -616,6 +620,8 @@ pub fn generate_singbox(node: &Node, setting: &Setting, ports: &Ports, rules_dir
             "endpoints": [endpoint_json(node, "proxy")?],
             "outbounds": outbounds,
             "route": route_block(setting, &rs, rules_dir, custom_rules),
+            // clash_api 与其他 sing-box 配置一致：流量统计与连接查看靠它（WG 分支曾漏带）
+            "experimental": experimental_block()
         }));
     }
     let mut proxy_ob = outbound_json(node, "proxy")?;
@@ -935,6 +941,23 @@ mod tests {
         assert!(rules.iter().all(|r| r["action"] != "hijack-dns"));
         assert_eq!(rules[1]["protocol"], "dns");
         assert_eq!(rules[1]["outbound"], "direct");
+        // 链式 TUN 防双跳：xray 与 sing-box（含 .exe）进程流量直连
+        let pn = rules.iter().find(|r| r.get("process_name").is_some()).expect("process_name rule");
+        let names: Vec<&str> = pn["process_name"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        for want in ["xray", "xray.exe", "sing-box", "sing-box.exe"] {
+            assert!(names.contains(&want), "missing {want}");
+        }
+        assert_eq!(pn["outbound"], "direct");
+        // 原生 TUN 同样有 process_name 直连规则覆盖临时核心
+        let base = generate_singbox(&anytls_node(), &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
+        let v = add_tun_inbound(base, &Setting::default(), &dir, &Rules::default());
+        let rules = v["route"]["rules"].as_array().unwrap();
+        let pn = rules.iter().find(|r| r.get("process_name").is_some()).expect("native process_name rule");
+        let names: Vec<&str> = pn["process_name"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        for want in ["xray", "sing-box", "sing-box.exe"] {
+            assert!(names.contains(&want), "native missing {want}");
+        }
+        assert_eq!(pn["outbound"], "direct");
         // TUN 链式 remote：dns-remote 为 DoH
         let mut s = Setting::default();
         s.dns_mode = "remote".into();
@@ -1057,7 +1080,7 @@ mod tests {
         // 防环路主防线：Xray 进程流量直连（在 DNS 劫持之后、IP 排除之前）
         let pnames: Vec<&str> = rules[2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert!(pnames.contains(&"xray"), "process_name 须含 xray: {pnames:?}");
-        assert!(pnames.contains(&"xray"));
+        assert!(pnames.contains(&"juicity-client"), "process_name 须含 juicity-client: {pnames:?}");
         assert_eq!(rules[2]["outbound"], "direct");
         assert_eq!(rules[3]["ip_cidr"][0], "203.0.113.7/32");
         assert_eq!(rules[3]["outbound"], "direct");
@@ -1216,6 +1239,20 @@ mod tests {
         // TUN 链式不带 clash_api：链式流量在 Xray 侧统计，避免双计
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
         assert!(v.get("experimental").is_none());
+        // hysteria2/tuic（QUIC）不得带 utls：sing-box 拨号时以 unsupported usage for uTLS 拒绝
+        let hy2 = Node { protocol: Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, credential: "pw".into(), sni: "example.com".into(), ..Default::default() };
+        let ob = outbound_json(&hy2, "proxy").unwrap();
+        assert!(ob["tls"].get("utls").is_none(), "hy2 出站不得带 utls");
+        let tuic = Node { protocol: Protocol::Tuic, address: "1.2.3.4".into(), port: 443, credential: "pw".into(), username: "11111111-2222-3333-4444-555555555555".into(), sni: "example.com".into(), ..Default::default() };
+        let ob = outbound_json(&tuic, "proxy").unwrap();
+        assert!(ob["tls"].get("utls").is_none(), "tuic 出站不得带 utls");
+        // anytls（TCP）保留 utls
+        let ob = outbound_json(&anytls_node(), "proxy").unwrap();
+        assert_eq!(ob["tls"]["utls"]["fingerprint"], "chrome");
+        // WireGuard 单节点同样带 clash_api（2.0.0 补：此前 WG 模式流量统计与连接查看无数据）
+        let wg = Node { protocol: Protocol::Wireguard, address: "wg.example.com".into(), port: 51820, wg_private_key: "aGVsbG8=".into(), wg_public_key: "d29ybGQ=".into(), wg_address: "10.0.0.2/32".into(), ..Default::default() };
+        let v = generate_singbox(&wg, &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
+        assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
     }
 
     #[test]
@@ -1280,11 +1317,11 @@ mod tests {
         let rules = v["route"]["rules"].as_array().unwrap();
         let pnames: Vec<&str> = rules[2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         // xray 恒在首位，用户进程去空、去空格、去重追加
-        assert_eq!(pnames, vec!["xray", "xray.exe", "WeChat", "QQ"]);
-        // 默认空串：只有 xray
+        assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe", "WeChat", "QQ"]);
+        // 默认空串：xray + juicity-client 防环路名单
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], dir, &Rules::default(), &[]);
         let pnames: Vec<&str> = v["route"]["rules"][2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        assert_eq!(pnames, vec!["xray", "xray.exe"]);
+        assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe"]);
     }
 }
 
@@ -1333,6 +1370,19 @@ pub fn add_tun_inbound(mut cfg: Value, setting: &Setting, rules_dir: &Path, cust
     } else {
         tun_rules.push(json!({"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"}));
     }
+    // 防双跳：临时测速核心（xray/sing-box）拨节点的流量直连，不再被 TUN 捕获二次转发；
+    // 用户 TUN 排除进程同样追加。须在分流规则之前命中
+    let mut tun_process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string()];
+    for p in setting.tun_exclude_processes.split(',') {
+        let p = p.trim();
+        if !p.is_empty() && !tun_process_names.iter().any(|x| x == p) {
+            tun_process_names.push(p.to_string());
+        }
+    }
+    tun_rules.push(json!({"inbound": ["tun-in"], "process_name": tun_process_names, "action": "route", "outbound": "direct"}));
+    // juicity 链式节点：juicity-client 拨节点服务器的流量直连（防 TUN 捕获成环），
+    // 与链式模式的 process_name 防线一致；无 juicity 时此规则无命中、无副作用
+    tun_rules.push(json!({"process_name": ["juicity-client", "juicity-client.exe"], "action": "route", "outbound": "direct"}));
     if use_rules_text(setting, custom_rules) {
         let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, Some("tun-in"));
         tun_rules.extend(custom);
@@ -1395,7 +1445,10 @@ pub fn generate_singbox_tun_chain(
     // 放在 hijack-dns 之后：Xray 的 DNS 查询仍被劫持由 sing-box 应答（节点域名走 dns-local）。
     // 用户在设置里填的 TUN 排除进程（tun_exclude_processes）追加在 xray 之后，去空去重。
     // Windows 上进程名带 .exe 后缀，两个都列（防环路主防线在 Windows 上同样生效）
-    let mut process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string()];
+    // juicity-client 同理：它拨节点服务器的 QUIC 流量必须直连，否则被 TUN 捕获经自身链式出口成环
+    // sing-box 一并排除：测速等临时 sing-box 核心拨节点的流量若再被 TUN 捕获，
+    // 会形成 TUN->临时核心->TUN 的双跳环路；hapfq-sing-box 是 TUN helper 内的副本名
+    let mut process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string(), "juicity-client".to_string(), "juicity-client.exe".to_string()];
     for p in setting.tun_exclude_processes.split(',') {
         let p = p.trim();
         if !p.is_empty() && !process_names.iter().any(|x| x == p) {

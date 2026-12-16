@@ -11,8 +11,8 @@ OUT_DIR="$(dirname "$SRC")"
 VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "//; s/"//')
 ARCH=$(uname -m)
 case "$ARCH" in
-  arm64)  XRAY_ASSET=Xray-macos-arm64-v8a.zip; SB_ASSET=sing-box-1.14.9-darwin-arm64.tar.gz; PKG_ARCH=arm64 ;;
-  x86_64) XRAY_ASSET=Xray-macos-64.zip;       SB_ASSET=sing-box-1.14.9-darwin-amd64.tar.gz; PKG_ARCH=x86_64 ;;
+  arm64)  XRAY_ASSET=Xray-macos-arm64-v8a.zip; SB_ASSET=sing-box-1.14.9-darwin-arm64.tar.gz; JU_ASSET=juicity-macos-arm64.zip; PKG_ARCH=arm64 ;;
+  x86_64) XRAY_ASSET=Xray-macos-64.zip;       SB_ASSET=sing-box-1.14.9-darwin-amd64.tar.gz; JU_ASSET=juicity-macos-x86_64.zip; PKG_ARCH=x86_64 ;;
   *) echo "不支持的架构: $ARCH"; exit 1 ;;
 esac
 echo "== HapFQ $VERSION 本地打包 ($PKG_ARCH) =="
@@ -32,7 +32,7 @@ echo "== [3/5] 准备核心（优先复用 ~/.hapfq 里已有的，缺了再下�
 cp rules/*.srs "$STAGE/rules/"
 cp target/release/hapfq "$STAGE/hapfq"
 strip "$STAGE/hapfq" || true
-for f in xray geoip.dat geosite.dat sing-box; do
+for f in xray geoip.dat geosite.dat sing-box juicity-client; do
   if [ -f "$HOME/.hapfq/$f" ]; then cp "$HOME/.hapfq/$f" "$STAGE/$f"; echo "复用 ~/.hapfq/$f"; fi
 done
 if [ ! -f "$STAGE/xray" ]; then
@@ -49,7 +49,13 @@ if [ ! -f "$STAGE/sing-box" ]; then
   mkdir -p "$WORK/sbx" && tar -xzf "$WORK/singbox.tar.gz" -C "$WORK/sbx"
   cp "$WORK"/sbx/*/sing-box "$STAGE/"
 fi
-chmod +x "$STAGE/hapfq" "$STAGE/xray" "$STAGE/sing-box"
+if [ ! -f "$STAGE/juicity-client" ]; then
+  echo "下载 juicity v0.5.0 ..."
+  curl -fL -o "$WORK/juicity.zip" "https://github.com/juicity/juicity/releases/download/v0.5.0/$JU_ASSET"
+  mkdir -p "$WORK/jux" && python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux"
+  cp "$WORK/jux/juicity-client" "$STAGE/"
+fi
+chmod +x "$STAGE/hapfq" "$STAGE/xray" "$STAGE/sing-box" "$STAGE/juicity-client"
 ls -la "$STAGE" "$STAGE/rules"
 
 echo "== [4/5] pkgbuild =="

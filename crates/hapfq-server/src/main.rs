@@ -5,7 +5,7 @@
 //! 设置/端口、分流规则、分组（outbounds）、订阅自动更新、macOS 系统代理、TUN、日志。
 
 use axum::{
-    extract::{Query, Request, State as AxState},
+    extract::{ConnectInfo, Query, Request, State as AxState},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -27,7 +27,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -38,10 +39,457 @@ mod helper;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!("ui.html");
+const APP_REPO: &str = "dardiao/HapFQ";
+const APP_RELEASE_URL: &str = "https://github.com/dardiao/HapFQ/releases/latest";
+
+/// 守护 UI 监听地址：HAPFQ_ADDR 环境变量优先（显式覆盖）；否则按 allowLanUi
+/// 选 0.0.0.0:2017（局域网可访问）或 127.0.0.1:2017（默认，只监听本机）。
+fn ui_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool) -> String {
+    resolve_bind_addr(env_addr, allow_lan_ui).0
+}
+
+/// 解析守护监听地址：返回 (地址, 是否由 HAPFQ_ADDR 决定, HAPFQ_ADDR 不合法时的错误说明)。
+/// HAPFQ_ADDR 必须能解析为 SocketAddr 且端口非 0；不合法时回退默认 127.0.0.1:2017
+/// 并带回错误说明（调用方记守护日志），绝不 panic、绝不按坏地址硬绑。
+fn resolve_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool) -> (String, bool, Option<String>) {
+    match env_addr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(a) => match a.parse::<SocketAddr>() {
+            Ok(sa) if sa.port() != 0 => (a.to_string(), true, None),
+            Ok(_) => ("127.0.0.1:2017".to_string(), false, Some(format!("HAPFQ_ADDR={a} 端口为 0"))),
+            Err(e) => ("127.0.0.1:2017".to_string(), false, Some(format!("HAPFQ_ADDR={a} 不是合法的 IP:端口（{e}）"))),
+        },
+        None if allow_lan_ui => ("0.0.0.0:2017".to_string(), false, None),
+        None => ("127.0.0.1:2017".to_string(), false, None),
+    }
+}
+
+/// 监听地址是否为局域网可见（非回环）：解析失败按局域网处理（保守提示重启）。
+fn bind_is_lan(addr: &str) -> bool {
+    match addr.parse::<SocketAddr>() {
+        Ok(sa) => !sa.ip().is_loopback(),
+        Err(_) => true,
+    }
+}
+
+/// 首次注册只允许本机来源：局域网开关打开时也一样，防别人抢注第一个账号。
+fn registration_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false),
+    }
+}
+
+/// 定时真测速是否到期：间隔 0=关；从未测过（last=0）视为到期（开启后先测一轮）。
+fn speedtest_due(interval_hours: i64, last_finished: i64, now: i64) -> bool {
+    interval_hours > 0 && (last_finished <= 0 || now - last_finished >= interval_hours * 3600)
+}
+
+/// 本体版本检查是否到期：成功后 24 小时一次；失败后 1 小时才可重试（短退避，
+/// 不因一次网络故障把下一次检查推迟整整一天）；从未成功视为到期；
+/// 时间戳在未来（系统时钟回拨）一律视为到期，避免检查被永久冻结。
+fn update_check_due(last_success: i64, last_attempt: i64, now: i64) -> bool {
+    let success_due = last_success <= 0 || last_success > now || now - last_success >= 24 * 3600;
+    let attempt_ok = last_attempt <= 0 || last_attempt > now || now - last_attempt >= 3600;
+    success_due && attempt_ok
+}
+
+/// 解析语义化版本：容忍 v 前缀与构建元数据（+...）；预发布后缀按点拆分。
+fn parse_semver(s: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+    let s = s.trim().trim_start_matches('v').trim_start_matches('V');
+    let s = s.split('+').next()?;
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, p.split('.').map(|x| x.to_string()).collect::<Vec<_>>()),
+        None => (s, Vec::new()),
+    };
+    let mut it = core.split('.');
+    let major: u64 = it.next()?.parse().ok()?;
+    let minor: u64 = it.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = it.next().unwrap_or("0").parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+/// latest 是否比 current 新（语义化比较：正式版 > 同号预发布；预发布逐段比，数字段按数值）。
+fn version_newer(latest: &str, current: &str) -> bool {
+    let (Some(l), Some(c)) = (parse_semver(latest), parse_semver(current)) else { return false };
+    if (l.0, l.1, l.2) != (c.0, c.1, c.2) {
+        return (l.0, l.1, l.2) > (c.0, c.1, c.2);
+    }
+    match (l.3.is_empty(), c.3.is_empty()) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => false,
+        (false, false) => {
+            for i in 0..l.3.len().max(c.3.len()) {
+                let (a, b) = (l.3.get(i), c.3.get(i));
+                match (a, b) {
+                    (None, Some(_)) => return false,
+                    (Some(_), None) => return true,
+                    (Some(a), Some(b)) => {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(x), Ok(y)) => x.cmp(&y),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord == std::cmp::Ordering::Greater;
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            false
+        }
+    }
+}
+
+/// ASCII 大小写不敏感查找：按字节扫描、只折叠 ASCII 大小写。
+/// 不用 to_lowercase() 再找下标——İ 等字符小写后字节数变化会让下标错位，
+/// 切片轻则抹错位置、重则 panic。needle 须为 ASCII；命中的下标必在字符边界上
+/// （UTF-8 多字节序列里不含 ASCII 字节）。
+fn find_ascii_ci(hay: &str, needle: &str, from: usize) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() || from > h.len() {
+        return None;
+    }
+    let mut i = from;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].iter().zip(n.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    find_ascii_ci(hay, needle, 0).is_some()
+}
+
+/// 诊断报告脱敏：抹掉订阅 URL、节点链接、UUID、密码/token 类键值与 Authorization 头。
+/// 只做文本级替换，宁可多抹不可漏：报告要能放心贴给别人看。
+fn redact_sensitive(text: &str) -> String {
+    redact_sensitive_with(text, &[])
+}
+
+/// 带已知订阅地址的脱敏：先把 state 里已知的订阅 address 整串精确抹除
+/// （路径型 token 如 https://host/TOKEN/sub 只有整串匹配才抹得掉），再走通用规则。
+fn redact_sensitive_with(text: &str, known_addresses: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        out.push_str(&redact_line_with(line, known_addresses));
+        out.push('\n');
+    }
+    out
+}
+
+fn redact_line(line: &str) -> String {
+    redact_line_with(line, &[])
+}
+
+fn redact_line_with(line: &str, known_addresses: &[String]) -> String {
+    let mut s = line.to_string();
+    // 已知订阅地址整串精确抹除（长地址先抹，避免短地址先命中截断长地址）
+    let mut addrs: Vec<&String> = known_addresses.iter().filter(|a| a.len() >= 8).collect();
+    addrs.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for a in addrs {
+        if s.contains(a.as_str()) {
+            s = s.replace(a.as_str(), "[订阅地址已隐藏]");
+        }
+    }
+    // 节点分享链接整段抹掉（scheme://...，scheme 匹配大小写不敏感）
+    for scheme in ["vmess://", "vless://", "trojan://", "ss://", "ssr://", "hysteria2://", "hy2://", "tuic://", "anytls://", "juicity://", "wg://", "socks://", "socks5://"] {
+        let mut from = 0;
+        while let Some(pos) = find_ascii_ci(&s, scheme, from) {
+            let end = s[pos..].find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>').map(|e| pos + e).unwrap_or(s.len());
+            s.replace_range(pos..end, "[节点链接已隐藏]");
+            from = pos + "[节点链接已隐藏]".len();
+        }
+    }
+    // http/https 链接的 userinfo 段（user:pass@host）：只抹 userinfo，保留主机与路径结构
+    s = redact_http_userinfo(&s);
+    // URL 查询串里的 token/key 等参数（订阅链接常见形态）
+    s = redact_url_params(&s);
+    // UUID 形态
+    s = redact_uuids(&s);
+    // 键值形态：password/token/secret/private_key 等（JSON 与 key=value 两种；长键先抹）
+    for key in ["authorization", "private_key", "pre_shared_key", "privatekey", "publickey", "credential", "password", "shortid", "passwd", "secret", "cookie", "token", "uuid", "hash", "salt", "pbk", "psk", "sid", "pass", "pwd"] {
+        s = redact_key_value(&s, key);
+    }
+    s
+}
+
+/// http/https 链接 userinfo 脱敏：https://user:pass@host/path -> https://***@host/path
+fn redact_http_userinfo(s: &str) -> String {
+    let mut out = s.to_string();
+    for scheme in ["https://", "http://"] {
+        let mut from = 0;
+        while let Some(pos) = find_ascii_ci(&out, scheme, from) {
+            let auth_start = pos + scheme.len();
+            let auth_end = out[auth_start..]
+                .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\'')
+                .map(|e| auth_start + e)
+                .unwrap_or(out.len());
+            if let Some(at) = out[auth_start..auth_end].rfind('@') {
+                if at > 0 {
+                    out.replace_range(auth_start..auth_start + at, "***");
+                    from = auth_start + 3 + 1;
+                    continue;
+                }
+            }
+            from = auth_end.max(pos + scheme.len());
+        }
+    }
+    out
+}
+
+fn redact_url_params(s: &str) -> String {
+    let mut out = s.to_string();
+    for key in ["token=", "password=", "passwd=", "secret=", "signature=", "session=", "auth=", "uuid=", "sign=", "code=", "pass=", "pwd=", "key=", "id="] {
+        let mut start = 0;
+        while let Some(pos0) = find_ascii_ci(&out, key, start) {
+            // 参数键须处在 ?/&/; 之后（或串首），避免误伤普通文本里的 id= 等字样
+            let prev_ok = pos0 == 0 || matches!(out.as_bytes()[pos0 - 1], b'?' | b'&' | b';');
+            if !prev_ok {
+                start = pos0 + key.len();
+                continue;
+            }
+            let pos = pos0 + key.len();
+            let end = out[pos..].find(|c: char| c == '&' || c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>').map(|e| pos + e).unwrap_or(out.len());
+            if end > pos {
+                out.replace_range(pos..end, "***");
+            }
+            start = pos + 3;
+        }
+    }
+    out
+}
+
+fn redact_uuids(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    while i < bytes.len() {
+        if i + 36 <= bytes.len() {
+            let w = &bytes[i..i + 36];
+            let uuid_shape = [8usize, 13, 18, 23].iter().all(|&p| w[p] == b'-')
+                && w.iter().enumerate().all(|(j, &b)| [8usize, 13, 18, 23].contains(&j) || is_hex(b));
+            if uuid_shape {
+                out.push_str("[UUID已隐藏]");
+                i += 36;
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn redact_key_value(s: &str, key: &str) -> String {
+    let mut out = s.to_string();
+    let mut start = 0;
+    while let Some(kpos) = find_ascii_ci(&out, key, start) {
+        // 前边界：键前不能是字母数字/_/-（防 compass 里的 pass、shortid 里的 sid 误命中）
+        if kpos > 0 {
+            let prev = out[..kpos].chars().last().unwrap_or(' ');
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+                start = kpos + key.len();
+                continue;
+            }
+        }
+        let after = kpos + key.len();
+        // 键后允许后缀字符（secretKey、private_key 形态）：吞掉 [A-Za-z0-9_-]* 再要求分隔符
+        let mut suf_end = after;
+        while suf_end < out.len() {
+            let c = out.as_bytes()[suf_end];
+            if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' {
+                suf_end += 1;
+            } else {
+                break;
+            }
+        }
+        // 后缀后跳过引号/空格须紧跟 : 或 =，避免误伤含键名的普通词
+        let rest = &out[suf_end..];
+        let trimmed = rest.trim_start_matches(['"', '\'', ' ', '\t']);
+        if !(trimmed.starts_with(':') || trimmed.starts_with('=')) {
+            start = after;
+            continue;
+        }
+        let sep_at = out.len() - trimmed.len();
+        let val_trim = out[sep_at + 1..].trim_start_matches([' ', '\t']);
+        let vpos = out.len() - val_trim.len();
+        // Authorization 的值含空格（Bearer <token>）：整段抹到行尾
+        if key == "authorization" {
+            if out.len() > vpos {
+                out.replace_range(vpos.., "***");
+            }
+            start = vpos + 3;
+            continue;
+        }
+        // 引号包裹的值抹到配对引号（空格/逗号不截断，带空格的密码也抹干净）
+        if let Some(q) = out[vpos..].chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner_start = vpos + q.len_utf8();
+            match out[inner_start..].find(q) {
+                Some(rel) => {
+                    let end = inner_start + rel;
+                    if end > inner_start {
+                        out.replace_range(inner_start..end, "***");
+                    }
+                }
+                None => out.replace_range(inner_start.., "***"),
+            }
+            start = inner_start + 3;
+            continue;
+        }
+        let end = out[vpos..]
+            .find(|c: char| c == '"' || c == '\'' || c == ',' || c == '}' || c == ']' || c == ';' || c.is_whitespace())
+            .map(|e| vpos + e)
+            .unwrap_or(out.len());
+        if end > vpos {
+            out.replace_range(vpos..end, "***");
+        }
+        start = vpos + 3;
+    }
+    out
+}
+
+/// 私网/回环/链路本地 IPv4 判定（诊断脱敏用）
+fn is_private_ipv4(o: [u8; 4]) -> bool {
+    o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+}
+
+/// 掩码文本中的 IPv4（只换 IP 本体，端口保留）：private_only=true 只掩私网，false 全掩
+fn mask_ipv4s(s: &str, private_only: bool) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let boundary = i == 0 || !(b[i - 1].is_ascii_digit() || b[i - 1] == b'.');
+        if boundary && b[i].is_ascii_digit() {
+            // 尝试解析 a.b.c.d
+            let mut parts: Vec<(usize, usize)> = Vec::new(); // (start,end) 每段
+            let mut j = i;
+            let mut ok = true;
+            for seg in 0..4 {
+                let st = j;
+                let mut val: u32 = 0;
+                let mut ndig = 0;
+                while j < b.len() && b[j].is_ascii_digit() && ndig < 3 {
+                    val = val * 10 + (b[j] - b'0') as u32;
+                    j += 1;
+                    ndig += 1;
+                }
+                if ndig == 0 || val > 255 || (j < b.len() && b[j].is_ascii_digit()) {
+                    ok = false;
+                    break;
+                }
+                parts.push((st, j));
+                if seg < 3 {
+                    if j < b.len() && b[j] == b'.' {
+                        j += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && parts.len() == 4 {
+                // 尾部紧跟 .数字 说明是更长串（如版本号），不当 IP
+                let tail_bad = j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit();
+                if !tail_bad {
+                    let oct: [u8; 4] = [0, 1, 2, 3].map(|k| s[parts[k].0..parts[k].1].parse().unwrap_or(0));
+                    if !private_only || is_private_ipv4(oct) {
+                        out.push_str("[IP已隐藏]");
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// 掩码 marker 之后的主机名（保留 :端口 与后续标签）：tcp:example.com:443 -> tcp:[域名已隐藏]:443
+fn mask_host_after(s: &str, marker: &str) -> String {
+    let mut out = s.to_string();
+    let mut from = 0;
+    while let Some(pos) = find_ascii_ci(&out, marker, from) {
+        let hstart = pos + marker.len();
+        if hstart >= out.len() {
+            break;
+        }
+        // IPv6 字面量 [::1]:443：整段掩码
+        let hend = if out[hstart..].starts_with('[') {
+            out[hstart..].find(']').map(|e| hstart + e + 1).unwrap_or(out.len())
+        } else {
+            out[hstart..]
+                .find(|c: char| c == ':' || c.is_whitespace() || c == ']' || c == '"' || c == '\'')
+                .map(|e| hstart + e)
+                .unwrap_or(out.len())
+        };
+        if hend > hstart {
+            out.replace_range(hstart..hend, "[域名已隐藏]");
+            from = hstart + "[域名已隐藏]".len();
+        } else {
+            from = hstart;
+        }
+    }
+    out
+}
+
+/// 核心日志行脱敏：通用脱敏之上，accepted/inbound/connection to 行再掩目标域名与来源 IP
+/// （保留出站标签与端口，日志仍可用于排障）；其余行只掩私网 IPv4。
+fn redact_core_line(line: &str) -> String {
+    redact_core_line_with(line, &[])
+}
+
+fn redact_core_line_with(line: &str, known_addresses: &[String]) -> String {
+    let mut s = redact_line_with(line, known_addresses);
+    let sensitive = contains_ascii_ci(&s, "accepted") || contains_ascii_ci(&s, "inbound") || contains_ascii_ci(&s, "connection to");
+    if sensitive {
+        s = mask_host_after(&s, "tcp:");
+        s = mask_host_after(&s, "udp:");
+        s = mask_host_after(&s, "connection to ");
+        s = mask_ipv4s(&s, false);
+    } else {
+        s = mask_ipv4s(&s, true);
+    }
+    s
+}
+
+/// Juicity 链式客户端进程（juicity 节点经本地 SOCKS 链式接入，见 hapfq_core::juicity）
+struct JuicityProc {
+    child: tokio::process::Child,
+    port: u16,
+    name: String,
+}
+
+impl JuicityProc {
+    fn running(&mut self) -> bool {
+        match self.child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+}
 
 struct App {
     state: Mutex<State>,
     core: Mutex<Option<CoreManager>>,
+    /// Juicity 链式客户端（随核心生命周期启停，看门狗盯存活）
+    juicity: Mutex<Vec<JuicityProc>>,
     logs: Mutex<VecDeque<String>>,
     /// TUN 原生模式（sing-box 家族节点）：核心由特权 helper 以 root 运行，不在 core 里
     tun_native: Mutex<bool>,
@@ -51,7 +499,70 @@ struct App {
     starting: Mutex<u32>,
     /// 流量统计（本次运行累计 + 历史总量，见 traffic_loop）
     traffic: Mutex<TrafficState>,
+    /// 流量历史采样（30 秒一轮按节点增量落库，见 sample_traffic_history）
+    hist: Mutex<HistState>,
+    /// 网关模式运行时状态（偏好在 State.gateway_enabled，激活以 helper 读回为准）
+    gateway: Mutex<GatewayRuntimeState>,
+    /// 连接页速率差分基线（clash 总量上次值）
+    conn_prev: Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// 守护实际监听地址（启动时定死；改 allowLanUi 后与设置不一致即提示重启）
+    bind_addr: String,
+    /// 真测速进度（手动与定时自动共用，页面轮询显示）
+    speedtest: Mutex<SpeedtestStatus>,
+    /// HapFQ 本体版本检查状态（后台 24h 查一次 + 手动触发）
+    update_check: Mutex<UpdateCheckState>,
+    /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
+    /// 避免旧守护还没退出时探活误报「已重启」
+    boot_id: String,
+    /// 监听地址是否由 HAPFQ_ADDR 环境变量决定（决定时改设置不生效）
+    env_override: bool,
+    /// sing-box 自动下载串行锁：并发 ensure 只下载一次
+    singbox_lock: Mutex<()>,
+    /// 登录失败限速：来源 IP -> (连续失败次数, 锁定到期 unix 秒)
+    login_attempts: Mutex<HashMap<IpAddr, (u32, i64)>>,
     // 系统代理开关状态记在 State.sys_proxy_on/sys_proxy_mode（持久化，停核时据此自动关闭）
+}
+
+impl SpeedtestStatus {
+    /// 启动时从 auto-speedtest.json 恢复最近一轮结果（重启后页面仍可见上一轮时间/结果）
+    fn from_meta() -> Self {
+        let meta = read_meta("auto-speedtest.json");
+        let total = meta.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        Self {
+            running: false,
+            done: total,
+            total,
+            started_at: 0,
+            finished_at: meta.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+            source: meta.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            last_error: meta.get("lastError").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SpeedtestStatus {
+    running: bool,
+    done: usize,
+    total: usize,
+    started_at: i64,
+    finished_at: i64,
+    /// manual | auto
+    source: String,
+    last_error: String,
+}
+
+#[derive(Clone, Default)]
+struct UpdateCheckState {
+    latest: Option<String>,
+    /// 最近一次成功检查时间（= last_success_at，字段名保留兼容页面 checkedAt）
+    checked_at: i64,
+    checking: bool,
+    last_error: String,
+    /// 最近一次尝试时间（成功或失败都记；失败退避按它算）
+    last_attempt_at: i64,
+    /// 最近一次成功时间（24h 到期按它算）
+    last_success_at: i64,
 }
 
 // ---------- 流量统计 ----------
@@ -204,38 +715,154 @@ fn parse_clash_connections(v: &Value) -> Option<(u64, u64)> {
     Some((up, down))
 }
 
+/// 解析 statsquery 的全部出站计数（按 tag 汇总 uplink/downlink），供按节点流量历史归因
+fn parse_xray_outbound_stats(text: &str) -> Vec<(String, u64, u64)> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+    let Some(stats) = v["stat"].as_array() else { return Vec::new() };
+    let val = |s: &Value| -> u64 {
+        s["value"].as_u64().or_else(|| s["value"].as_str().and_then(|x| x.parse().ok())).unwrap_or(0)
+    };
+    let mut map: std::collections::BTreeMap<String, (u64, u64)> = std::collections::BTreeMap::new();
+    for s in stats {
+        let name = s["name"].as_str().unwrap_or("");
+        let parts: Vec<&str> = name.split(">>>").collect();
+        if parts.len() != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
+            continue;
+        }
+        let e = map.entry(parts[1].to_string()).or_insert((0, 0));
+        match parts[3] {
+            "uplink" => e.0 += val(s),
+            "downlink" => e.1 += val(s),
+            _ => {}
+        }
+    }
+    map.into_iter().map(|(t, (u, d))| (t, u, d)).collect()
+}
+
+/// 流量历史采样状态：出站 tag -> 节点映射 + 增量计算器（30 秒一轮落库）
+#[derive(Default)]
+struct HistState {
+    /// (出站 tag, 节点键, 显示名)
+    tags: Vec<(String, String, String)>,
+    counters: hapfq_core::traffic::NodeCounters,
+    conn_tracker: hapfq_core::traffic::ConnTracker,
+    last_at: Option<std::time::Instant>,
+}
+
+impl HistState {
+    fn node_of(&self, tag: &str) -> (String, String) {
+        if let Some((_, k, n)) = self.tags.iter().find(|(t, _, _)| t == tag) {
+            return (k.clone(), n.clone());
+        }
+        match tag {
+            "direct" => ("direct".into(), "直连".into()),
+            "block" => ("block".into(), "拦截".into()),
+            other => (other.to_string(), other.to_string()),
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.last_at.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true)
+    }
+
+    /// 一轮历史采样：输入各节点累计计数，算增量并落库
+    fn record(&mut self, cur: Vec<(String, String, u64, u64)>) {
+        self.last_at = Some(std::time::Instant::now());
+        let deltas = self.counters.apply(&cur);
+        if deltas.is_empty() {
+            return;
+        }
+        let ts = now_secs();
+        let rows: Vec<hapfq_core::traffic::TrafficSample> = deltas
+            .into_iter()
+            .map(|(node, name, up, down)| hapfq_core::traffic::TrafficSample { ts, node, name, up, down })
+            .collect();
+        if let Err(e) = hapfq_core::state::traffic_insert_samples(&rows) {
+            eprintln!("hapfq: traffic sample insert failed: {e}");
+        }
+    }
+}
+
+/// 出站 tag -> 节点映射：自动组 proxy-N 对候选（用链式转换前的真实节点归因，
+/// juicity 节点的流量记在 juicity 节点名下）；单节点 proxy 对当前节点
+fn build_node_tags(candidates: &[(String, Node)], auto: bool) -> Vec<(String, String, String)> {
+    let mut tags: Vec<(String, String, String)> = Vec::new();
+    if auto {
+        for (i, (_, n)) in candidates.iter().enumerate() {
+            tags.push((format!("proxy-{}", i + 1), n.identity_key(), n.name.clone()));
+        }
+    } else if let Some((_, n)) = candidates.first() {
+        tags.push(("proxy".into(), n.identity_key(), n.name.clone()));
+    }
+    tags.push(("direct".into(), "direct".into(), "直连".into()));
+    tags.push(("block".into(), "block".into(), "拦截".into()));
+    tags
+}
+
+/// 拉 sing-box clash /connections 全量响应（流量总量与连接查看共用一次请求）
+async fn fetch_clash_connections() -> Option<Value> {
+    let url = format!("http://127.0.0.1:{CLASH_API_PORT}/connections");
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().ok()?;
+    client.get(&url).send().await.ok()?.json::<Value>().await.ok()
+}
+
 async fn sample_traffic(app: &Shared) {
+    sample_traffic_inner(app, false).await;
+}
+
+/// force_hist=true 时不等 30 秒间隔立即记一轮历史（停核前冲刷最后一截增量）
+async fn sample_traffic_inner(app: &Shared, force_hist: bool) {
     let (source, xray_path, api_port) = {
         let t = app.traffic.lock().await;
         (t.source, t.xray_path.clone(), t.api_port)
     };
     let Some(source) = source else { return };
-    let sample = match source {
+    let hist_due = force_hist || app.hist.lock().await.due();
+    match source {
         TrafficSource::Xray => {
             let Some(xray) = xray_path else { return };
             let server = format!("127.0.0.1:{api_port}");
             let fut = tokio::process::Command::new(&xray)
                 .args(["api", "statsquery", &format!("--server={server}"), "-pattern", ""])
                 .output();
-            match tokio::time::timeout(Duration::from_secs(2), fut).await {
-                Ok(Ok(out)) if out.status.success() => parse_xray_stats(&String::from_utf8_lossy(&out.stdout)),
-                _ => None,
+            let text = match tokio::time::timeout(Duration::from_secs(2), fut).await {
+                Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+                _ => return,
+            };
+            if let Some((up, down)) = parse_xray_stats(&text) {
+                app.traffic.lock().await.apply_sample(up, down);
+            }
+            if hist_due {
+                let mut hist = app.hist.lock().await;
+                let cur: Vec<(String, String, u64, u64)> = parse_xray_outbound_stats(&text)
+                    .into_iter()
+                    .map(|(tag, u, d)| {
+                        let (k, n) = hist.node_of(&tag);
+                        (k, n, u, d)
+                    })
+                    .collect();
+                hist.record(cur);
             }
         }
         TrafficSource::Singbox => {
-            let url = format!("http://127.0.0.1:{CLASH_API_PORT}/connections");
-            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build();
-            match client {
-                Ok(c) => match c.get(&url).send().await {
-                    Ok(resp) => resp.json::<Value>().await.ok().and_then(|v| parse_clash_connections(&v)),
-                    Err(_) => None,
-                },
-                Err(_) => None,
+            let Some(v) = fetch_clash_connections().await else { return };
+            if let Some((up, down)) = parse_clash_connections(&v) {
+                app.traffic.lock().await.apply_sample(up, down);
+            }
+            if hist_due {
+                let mut hist = app.hist.lock().await;
+                let conns: Vec<(String, String, String, u64, u64)> = hapfq_core::traffic::parse_clash_connection_list(&v)
+                    .into_iter()
+                    .map(|c| {
+                        let tag = c.chains.last().cloned().unwrap_or_default();
+                        let (k, n) = hist.node_of(&tag);
+                        (c.id, k, n, c.up, c.down)
+                    })
+                    .collect();
+                let cumulative = hist.conn_tracker.apply(&conns);
+                hist.record(cumulative);
             }
         }
-    };
-    if let Some((up, down)) = sample {
-        app.traffic.lock().await.apply_sample(up, down);
     }
 }
 
@@ -247,7 +874,7 @@ async fn traffic_loop(app: Shared) {
 }
 
 /// 核心启动成功后登记采集源（换核前先并入旧 session）
-async fn traffic_set_source(app: &Shared, source: TrafficSource, xray_path: Option<PathBuf>, api_port: u16) {
+async fn traffic_set_source(app: &Shared, source: TrafficSource, xray_path: Option<PathBuf>, api_port: u16, tags: Vec<(String, String, String)>) {
     let mut t = app.traffic.lock().await;
     t.merge_and_clear();
     t.source = Some(source);
@@ -257,6 +884,14 @@ async fn traffic_set_source(app: &Shared, source: TrafficSource, xray_path: Opti
     t.prev_up = Some(0);
     t.prev_down = Some(0);
     t.prev_at = Some(std::time::Instant::now());
+    drop(t);
+    // 历史采样同步重置：新核心计数器从 0 起，已知节点基线置 0
+    let mut hist = app.hist.lock().await;
+    hist.tags = tags;
+    let keys: Vec<String> = hist.tags.iter().map(|(_, k, _)| k.clone()).collect();
+    hist.counters.reset_with_zero(&keys);
+    hist.conn_tracker.reset();
+    hist.last_at = None;
 }
 
 async fn get_traffic(AxState(app): AxState<Shared>) -> Response {
@@ -269,6 +904,116 @@ async fn get_traffic(AxState(app): AxState<Shared>) -> Response {
         "downRate": t.down_rate,
         "totalUp": t.total_up + t.session_up,
         "totalDown": t.total_down + t.session_down,
+    }))
+}
+
+/// GET /api/connections：当前连接列表。
+/// sing-box 模式经 clash_api /connections（逐连接字节与开始时间齐全，速率由总量差分算）；
+/// Xray 模式解析 core.log 的 access 行（最近连接事件，无逐连接字节，up/down 为 null）。
+async fn get_connections(AxState(app): AxState<Shared>) -> Response {
+    let source = app.traffic.lock().await.source;
+    match source {
+        Some(TrafficSource::Singbox) => {
+            let Some(v) = fetch_clash_connections().await else {
+                return ok(json!({"mode": "singbox", "connections": [], "total": 0, "upRate": 0, "downRate": 0,
+                    "note": "sing-box clash 接口暂无响应（核心可能正在启动）"}));
+            };
+            let (tot_up, tot_down) = parse_clash_connections(&v).unwrap_or((0, 0));
+            let (up_rate, down_rate) = {
+                let mut prev = app.conn_prev.lock().await;
+                let now = std::time::Instant::now();
+                let rates = match *prev {
+                    Some((pu, pd, pat)) => {
+                        let dt = now.duration_since(pat).as_secs_f64();
+                        if dt > 0.0 && tot_up >= pu && tot_down >= pd {
+                            (((tot_up - pu) as f64 / dt) as u64, ((tot_down - pd) as f64 / dt) as u64)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    None => (0, 0),
+                };
+                *prev = Some((tot_up, tot_down, now));
+                rates
+            };
+            let hist = app.hist.lock().await;
+            let mut conns: Vec<Value> = hapfq_core::traffic::parse_clash_connection_list(&v)
+                .into_iter()
+                .map(|c| {
+                    let tag = c.chains.last().cloned().unwrap_or_default();
+                    let (_, node_name) = hist.node_of(&tag);
+                    json!({
+                        "id": c.id, "source": c.source, "target": c.target,
+                        "node": node_name, "outbound": tag,
+                        "up": c.up, "down": c.down, "start": c.start, "status": "accepted",
+                    })
+                })
+                .collect();
+            conns.sort_by(|a, b| {
+                let sa = a["up"].as_u64().unwrap_or(0) + a["down"].as_u64().unwrap_or(0);
+                let sb = b["up"].as_u64().unwrap_or(0) + b["down"].as_u64().unwrap_or(0);
+                sb.cmp(&sa)
+            });
+            let total = conns.len();
+            conns.truncate(500);
+            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "note": ""}))
+        }
+        Some(TrafficSource::Xray) => {
+            // 过滤 api 入站的噪音行：守护每 3 秒 statsquery 一次，access 日志里全是 api->api，
+            // 不滤掉的话真实连接事件会被淹没（尾部 200 条全是统计查询）
+            let entries: Vec<_> = hapfq_core::traffic::parse_xray_access_tail(&read_core_log_tail(), 2000)
+                .into_iter()
+                .filter(|e| e.inbound != "api")
+                .take(200)
+                .collect();
+            let hist = app.hist.lock().await;
+            let conns: Vec<Value> = entries
+                .into_iter()
+                .map(|e| {
+                    let (_, node_name) = hist.node_of(&e.outbound);
+                    json!({
+                        "id": format!("{}-{}-{}", e.time, e.source, e.target),
+                        "source": e.source, "target": format!("{}:{}", e.network, e.target),
+                        "node": node_name, "outbound": e.outbound,
+                        "up": Value::Null, "down": Value::Null, "start": e.time, "status": e.status,
+                    })
+                })
+                .collect();
+            let (up_rate, down_rate) = {
+                let t = app.traffic.lock().await;
+                (t.up_rate, t.down_rate)
+            };
+            let total = conns.len();
+            ok(json!({"mode": "xray", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate,
+                "note": "Xray 模式显示最近的连接事件（access 日志），无逐连接字节数"}))
+        }
+        None => ok(json!({"mode": "none", "connections": [], "total": 0, "upRate": 0, "downRate": 0, "note": "核心未运行"})),
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    range: String,
+    /// 浏览器时区偏移（分钟，UTC+8 传 480）：日界与小时桶按本地时间切
+    #[serde(default, rename = "utcOffsetMin")]
+    utc_offset_min: i64,
+}
+
+/// GET /api/traffic/history?range=today|7d|30d&utcOffsetMin=480：流量历史聚合
+async fn get_traffic_history(AxState(_app): AxState<Shared>, Query(q): Query<HistoryQuery>) -> Response {
+    let range = hapfq_core::traffic::HistoryRange::parse(&q.range);
+    let offset = q.utc_offset_min.clamp(-720, 840) * 60;
+    let now = now_secs();
+    let start = hapfq_core::traffic::range_start(range, now, offset);
+    let samples = hapfq_core::state::traffic_load_samples(start);
+    let agg = hapfq_core::traffic::aggregate(&samples, range, now, offset);
+    ok(json!({
+        "range": q.range,
+        "totalUp": agg.total_up,
+        "totalDown": agg.total_down,
+        "byNode": agg.by_node.iter().map(|(k, n, u, d)| json!({"node": k, "name": n, "up": u, "down": d})).collect::<Vec<_>>(),
+        "series": agg.series.iter().map(|(t, u, d)| json!({"t": t, "up": u, "down": d})).collect::<Vec<_>>(),
     }))
 }
 
@@ -321,6 +1066,7 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
     }
     let setting: Setting = serde_json::from_value(v["setting"].clone()).map_err(|e| format!("setting 格式错误: {e}"))?;
     setting.dns_hosts_entries().map_err(|e| format!("备份里的 DNS hosts 不合法: {e}"))?;
+    setting.validate_auto_speedtest_interval().map_err(|e| format!("备份里的定时测速间隔不合法: {e}"))?;
     let ports: Ports = serde_json::from_value(v["ports"].clone()).map_err(|e| format!("ports 格式错误: {e}"))?;
     ports.validate().map_err(|e| format!("备份里的端口不合法: {e}"))?;
     let outbounds: Vec<OutboundGroup> =
@@ -473,6 +1219,44 @@ fn random_hex(bytes: usize) -> String {
     hex::encode(buf)
 }
 
+/// 登录锁定剩余秒数（未锁定返回 None）
+fn login_locked_remaining(map: &HashMap<IpAddr, (u32, i64)>, ip: IpAddr, now: i64) -> Option<i64> {
+    map.get(&ip).and_then(|(_, until)| if *until > now { Some(*until - now) } else { None })
+}
+
+/// 记录一次登录失败：连续 5 次锁定 60 秒；返回锁定剩余秒数（本次触发或已在锁定中）
+fn register_login_failure(map: &mut HashMap<IpAddr, (u32, i64)>, ip: IpAddr, now: i64) -> Option<i64> {
+    if map.len() > 1024 {
+        map.retain(|_, (_, until)| *until > now);
+    }
+    let e = map.entry(ip).or_insert((0, 0));
+    if e.1 > now {
+        return Some(e.1 - now);
+    }
+    e.0 += 1;
+    if e.0 >= 5 {
+        e.1 = now + 60;
+        e.0 = 0;
+        Some(60)
+    } else {
+        None
+    }
+}
+
+/// 同源校验：请求带 Origin 时其 authority 必须与 Host 一致（防跨站表单打登录/注册接口）；
+/// 无 Origin（非浏览器客户端）放行。Origin 为 "null" 等异常值一律不通过。
+fn origin_host_ok(headers: &axum::http::HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let auth = origin.split("://").nth(1).unwrap_or(origin);
+    let auth = auth.split('/').next().unwrap_or("");
+    !auth.is_empty() && auth.eq_ignore_ascii_case(host.trim())
+}
+
 async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let public = path == "/" || path.starts_with("/api/version") || path.starts_with("/api/account") || path.starts_with("/api/login");
@@ -506,7 +1290,14 @@ async fn get_account(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"hasAccounts": st.account.is_some()}))
 }
 
-async fn post_account(AxState(app): AxState<Shared>, Json(c): Json<Cred>) -> Response {
+async fn post_account(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, Json(c): Json<Cred>) -> Response {
+    if !origin_host_ok(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请求来源与页面不一致，已拒绝"}))).into_response();
+    }
+    // 首次注册只许本机：局域网开关打开时也一样，防别人抢注第一个账号
+    if !registration_allowed(peer.ip()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "首次注册只能在本机页面完成（局域网来源已拒绝）"}))).into_response();
+    }
     if c.password.len() < 6 {
         return fail("password must be at least 6 characters");
     }
@@ -526,15 +1317,28 @@ async fn post_account(AxState(app): AxState<Shared>, Json(c): Json<Cred>) -> Res
     ok(json!({}))
 }
 
-async fn post_login(AxState(app): AxState<Shared>, Json(c): Json<Cred>) -> Response {
+async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: axum::http::HeaderMap, Json(c): Json<Cred>) -> Response {
+    if !origin_host_ok(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请求来源与页面不一致，已拒绝"}))).into_response();
+    }
+    let ip = peer.ip();
+    let now = now_secs();
+    if let Some(remain) = login_locked_remaining(&*app.login_attempts.lock().await, ip, now) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response();
+    }
     let mut st = app.state.lock().await;
     let Some(acc) = &st.account else {
+        register_login_failure(&mut *app.login_attempts.lock().await, ip, now);
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "no account yet; register first"}))).into_response();
     };
     let (pw_ok, needs_upgrade) = verify_password(acc, &c.password);
     if acc.username != c.username || !pw_ok {
-        return fail("wrong username or password");
+        return match register_login_failure(&mut *app.login_attempts.lock().await, ip, now) {
+            Some(remain) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response(),
+            None => fail("wrong username or password"),
+        };
     }
+    app.login_attempts.lock().await.remove(&ip);
     // 旧 SHA-256 账号：登录成功后透明升级为 Argon2id 并清空旧哈希
     if needs_upgrade {
         if let Some(a) = st.account.as_mut() {
@@ -556,11 +1360,23 @@ async fn post_login(AxState(app): AxState<Shared>, Json(c): Json<Cred>) -> Respo
 }
 
 async fn get_version(AxState(app): AxState<Shared>) -> Response {
-    let st = app.state.lock().await;
+    let (has_accounts, allow_lan_ui) = {
+        let st = app.state.lock().await;
+        (st.account.is_some(), st.setting.allow_lan_ui)
+    };
     let running = core_running(&app).await;
+    let env_override = app.env_override;
+    let lan_ui = bind_is_lan(&app.bind_addr);
+    let upd = app.update_check.lock().await.clone();
+    let update_available = upd.latest.as_deref().map(|l| version_newer(l, VERSION)).unwrap_or(false);
     ok(json!({
         "version": VERSION, "os": std::env::consts::OS,
-        "hasAccounts": st.account.is_some(), "running": running
+        "hasAccounts": has_accounts, "running": running,
+        "bindAddr": app.bind_addr, "lanUi": lan_ui, "allowLanUi": allow_lan_ui,
+        "bootId": app.boot_id, "envOverride": env_override,
+        "restartNeeded": !env_override && allow_lan_ui != lan_ui,
+        "latestVersion": upd.latest, "updateAvailable": update_available,
+        "releaseUrl": APP_RELEASE_URL, "updateCheckedAt": upd.checked_at
     }))
 }
 
@@ -797,6 +1613,11 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
     // 删除一个节点或订阅：locator = server:N | sub:M:N | sub:M（整条订阅）
     let loc = w.locator;
     let mut st = app.state.lock().await;
+    // 删除会引起 locator 编号移位：先按身份快照延迟与引用，删后按身份重建，
+    // 避免延迟/连接串到编号移位后的别的节点
+    let lat_snap = st.latency_snapshot_by_identity();
+    let loc_snap = st.locator_identity_snapshot();
+    let sub_addrs: Vec<String> = st.subscriptions.iter().map(|s| s.address.clone()).collect();
     let parts: Vec<&str> = loc.split(':').collect();
     match parts.as_slice() {
         ["server", id] => {
@@ -821,9 +1642,8 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
         }
         _ => return fail(format!("bad locator {loc}")),
     }
-    if st.connected.as_deref() == Some(loc.as_str()) || st.connected.as_deref() == Some(format!("auto:{loc}").as_str()) {
-        st.connected = None;
-    }
+    st.remap_locators_by_identity(&loc_snap, &sub_addrs);
+    st.apply_latency_snapshot(&lat_snap);
     let _ = save_state(&st);
     ok(state_value(&st, false))
 }
@@ -1447,6 +2267,16 @@ async fn ensure_singbox(app: &Shared) -> Result<PathBuf, String> {
         strip_quarantine(&p).await;
         return Ok(p);
     }
+    // 全局串行：核心启动与测速并发 ensure 时只下载一次，后来者等锁后复查
+    let _guard = app.singbox_lock.lock().await;
+    if let Some(p) = find_singbox() {
+        strip_quarantine(&p).await;
+        return Ok(p);
+    }
+    ensure_singbox_download(app).await
+}
+
+async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
     let target = data_dir().join(core_bin_name("sing-box"));
     let platform = singbox_platform().ok_or_else(|| {
         format!("当前平台（{}/{}）没有预置的 sing-box 自动下载资产，请手动下载 sing-box 放到 {} 后重试", std::env::consts::OS, std::env::consts::ARCH, target.display())
@@ -1590,6 +2420,179 @@ async fn ensure_singbox(app: &Shared) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+// ---------- Juicity 客户端（官方 juicity-client，固定版本）----------
+
+/// 固定 Juicity 版本（juicity/juicity 最新稳定版，2025-06-30 发布）
+const JUICITY_TAG: &str = "v0.5.0";
+
+/// juicity 资产平台名（juicity/juicity release 命名：juicity-{platform}.zip）
+fn juicity_platform() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("macos", "x86_64") => Some("macos-x86_64"),
+        ("linux", "x86_64") => Some("linux-x86_64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        _ => None,
+    }
+}
+
+fn find_juicity() -> Option<PathBuf> {
+    find_in_path(&core_bin_name("juicity-client"))
+}
+
+/// 从 juicity zip 安装客户端二进制到 target（zip 内 juicity-client 在根目录）
+async fn install_juicity_from_zip(zip_path: &std::path::Path, target: &std::path::Path, manual: &str) -> Result<(), String> {
+    let tmp_dir = data_dir().join(".juicity-dl").join("x");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建解压目录失败: {e}。{manual}"))?;
+    run_tool(&["tar", "-xf", &zip_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(120)).await
+        .map_err(|e| format!("解压 juicity 包失败: {e}。{manual}"))?;
+    let src = tmp_dir.join(core_bin_name("juicity-client"));
+    if !src.exists() {
+        return Err(format!("juicity 包内未找到 {}。{manual}", core_bin_name("juicity-client")));
+    }
+    replace_with_backup(&src, target).map_err(|e| format!("安装 juicity-client 失败: {e}。{manual}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
+    }
+    strip_quarantine(target).await;
+    Ok(())
+}
+
+/// 确保 juicity-client 就绪：本地包优先，否则经 download_file 的多路线下载固定版本。
+/// 失败时给出含手动放置路径的中文错误（与 sing-box 同风格）。
+async fn ensure_juicity(app: &Shared) -> Result<PathBuf, String> {
+    if let Some(p) = find_juicity() {
+        strip_quarantine(&p).await;
+        return Ok(p);
+    }
+    let target = data_dir().join(core_bin_name("juicity-client"));
+    let platform = juicity_platform().ok_or_else(|| {
+        format!("当前平台（{}/{}）没有预置的 juicity 自动下载资产，请手动下载 juicity-client 放到 {} 后重试", std::env::consts::OS, std::env::consts::ARCH, target.display())
+    })?;
+    let asset = format!("juicity-{platform}.zip");
+    let url = format!("https://github.com/juicity/juicity/releases/download/{JUICITY_TAG}/{asset}");
+    let manual = format!("可手动下载 {url}，把 {asset} 放到 ~/Downloads/HapFQ 后重试（会自动用本地包），或解压后把 {} 放到 {}", core_bin_name("juicity-client"), target.display());
+    let home = home_dir();
+    let tmp_dir = data_dir().join(".juicity-dl");
+    let zip_path = tmp_dir.join(&asset);
+    let local_candidates = [
+        data_dir().join(&asset),
+        PathBuf::from(format!("{home}/Downloads/HapFQ/{asset}")),
+        PathBuf::from(format!("{home}/Downloads/{asset}")),
+        zip_path.clone(),
+    ];
+    for cand in &local_candidates {
+        if file_size(cand) > 1_000_000 {
+            log(app, format!("发现本地 juicity 安装包 {}，直接安装", cand.display())).await;
+            match install_juicity_from_zip(cand, &target, &manual).await {
+                Ok(()) => return Ok(target),
+                Err(e) => log(app, format!("本地 juicity 包安装失败，改走网络下载: {e}")).await,
+            }
+        }
+    }
+    log(app, format!("juicity-client 未找到，自动下载 {JUICITY_TAG}（{platform}）…")).await;
+    set_install_step(app, "下载 juicity-client…").await;
+    let dl = download_file(app, &url, &zip_path, 300).await;
+    set_install_step(app, "").await;
+    dl.map_err(|e| format!("juicity-client 下载失败: {e}。{manual}"))?;
+    install_juicity_from_zip(&zip_path, &target, &manual).await?;
+    Ok(target)
+}
+
+/// 解析节点服务器地址为 IP（TUN 下 juicity-client 若自己解析节点域名，
+/// DNS 会被 TUN 劫持经自身链式出口成环；预解析成 IP 后客户端只拨 IP、SNI 仍用域名）。
+/// 解析失败回退原域名（非 TUN 场景客户端自解析可用）。
+async fn resolve_server_addr(node: &Node) -> String {
+    if node.address.parse::<std::net::IpAddr>().is_ok() {
+        return node.address.clone();
+    }
+    match tokio::net::lookup_host((node.address.as_str(), node.port)).await {
+        Ok(addrs) => {
+            let ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+            ips.iter().find(|ip| ip.is_ipv4()).or_else(|| ips.first()).map(|ip| ip.to_string()).unwrap_or_else(|| node.address.clone())
+        }
+        Err(_) => node.address.clone(),
+    }
+}
+
+/// 拉起 juicity 链式客户端组（先停旧的）：逐个写配置、spawn、等本地 socks 就绪。
+/// 任一失败则全组回滚并报错（带 juicity 日志尾巴）。
+async fn start_juicity_clients(app: &Shared, pairs: &[(Node, u16)]) -> Result<(), String> {
+    stop_juicity_clients(app).await;
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let bin = ensure_juicity(app).await?;
+    let mut procs: Vec<JuicityProc> = Vec::new();
+    for (i, (node, port)) in pairs.iter().enumerate() {
+        let server_addr = resolve_server_addr(node).await;
+        let cfg = hapfq_core::juicity::juicity_client_config(node, *port, &server_addr);
+        let cfg_path = data_dir().join(format!("juicity-{i}.json"));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+        let log_path = data_dir().join(format!("juicity-{i}.log"));
+        let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+        let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+        let child = tokio::process::Command::new(&bin)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log_file))
+            .stderr(std::process::Stdio::from(log_err))
+            .spawn()
+            .map_err(|e| format!("拉起 juicity-client（{}）失败: {e}", node.name))?;
+        procs.push(JuicityProc { child, port: *port, name: node.name.clone() });
+    }
+    // 等全部链式口就绪；客户端提前退出立刻带日志报错
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut fail: Option<String> = None;
+    loop {
+        let mut all_ready = true;
+        for (idx, p) in procs.iter_mut().enumerate() {
+            if !p.running() {
+                let tail = std::fs::read_to_string(data_dir().join(format!("juicity-{idx}.log"))).unwrap_or_default();
+                let tail: Vec<&str> = tail.lines().rev().take(5).collect();
+                let tail: Vec<&str> = tail.into_iter().rev().collect();
+                fail = Some(format!("juicity-client（{}）启动后退出。juicity 日志尾巴: {}", p.name, tail.join(" / ")));
+                break;
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", p.port)).await.is_err() {
+                all_ready = false;
+            }
+        }
+        if fail.is_some() || all_ready {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            fail = Some("juicity 链式端口 8 秒内未就绪".into());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Some(e) = fail {
+        for mut p in procs {
+            let _ = p.child.kill().await;
+            let _ = p.child.wait().await;
+        }
+        return Err(e);
+    }
+    log(app, format!("juicity 链式客户端已启动: {} 个（本地 socks {}）", procs.len(), procs.iter().map(|p| p.port.to_string()).collect::<Vec<_>>().join(", "))).await;
+    *app.juicity.lock().await = procs;
+    Ok(())
+}
+
+async fn stop_juicity_clients(app: &Shared) {
+    let procs = std::mem::take(&mut *app.juicity.lock().await);
+    for mut p in procs {
+        let _ = p.child.kill().await;
+        let _ = p.child.wait().await;
+    }
+}
+
 /// 规则集 .srs 自动下载（缺哪个下哪个，失败只警告：生成器会降级，不引用缺失文件）。
 /// geosite-gfw 上游无此文件，用 SagerNet 的 geosite-geolocation-!cn（境外域名集，语义等价）落地为 geosite-gfw.srs。
 async fn ensure_rulesets(app: &Shared) {
@@ -1689,26 +2692,32 @@ async fn ensure_pin(app: &Shared, locator: &str, node: &mut hapfq_core::Node) {
     if !(node.allow_insecure && node.tls && node.security != "reality" && node.cert_pin.is_empty()) {
         return;
     }
+    let expected_identity = node.identity_key();
     match fetch_cert_pin(node).await {
         Some(pin) => {
             node.cert_pin = pin.clone();
             let mut st = app.state.lock().await;
-            let parts: Vec<&str> = locator.split(':').collect();
-            match parts.as_slice() {
-                ["server", id] => {
-                    if let Ok(i) = id.parse::<usize>() {
-                        if let Some(n) = st.servers.get_mut(i.wrapping_sub(1)) { n.cert_pin = pin; }
+            // 身份复核：抓指纹期间节点被替换/删除时 locator 可能已指向别的节点，不回写
+            if st.identity_at(locator).as_deref() == Some(expected_identity.as_str()) {
+                let parts: Vec<&str> = locator.split(':').collect();
+                match parts.as_slice() {
+                    ["server", id] => {
+                        if let Ok(i) = id.parse::<usize>() {
+                            if let Some(n) = st.servers.get_mut(i.wrapping_sub(1)) { n.cert_pin = pin; }
+                        }
                     }
-                }
-                ["sub", sid, id] => {
-                    if let (Ok(si), Ok(i)) = (sid.parse::<usize>(), id.parse::<usize>()) {
-                        if let Some(n) = st.subscriptions.get_mut(si.wrapping_sub(1)).and_then(|s| s.servers.get_mut(i.wrapping_sub(1))) { n.cert_pin = pin; }
+                    ["sub", sid, id] => {
+                        if let (Ok(si), Ok(i)) = (sid.parse::<usize>(), id.parse::<usize>()) {
+                            if let Some(n) = st.subscriptions.get_mut(si.wrapping_sub(1)).and_then(|s| s.servers.get_mut(i.wrapping_sub(1))) { n.cert_pin = pin; }
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                let _ = save_state(&st);
+                log(app, format!("cert pinned for {} (skip-cert-verify node)", node.name)).await;
+            } else {
+                log(app, format!("cert pin 未回写：{} 在抓取期间已被替换或删除", node.name)).await;
             }
-            let _ = save_state(&st);
-            log(app, format!("cert pinned for {} (skip-cert-verify node)", node.name)).await;
         }
         None => {
             log(app, format!("warning: {} 需要 skip-cert-verify 但证书指纹抓取失败，将按正常校验连接，自签证书节点可能握手失败", node.name)).await;
@@ -1760,8 +2769,11 @@ async fn tun_rollback(app: &Shared, reason: &str) {
     {
         let mut st = app.state.lock().await;
         st.tun_enabled = false;
+        // 网关随 TUN 回滚一并关并清偏好（helper stop 已恢复转发/DNS，这里同步记账）
+        st.gateway_enabled = false;
         let _ = save_state(&st);
     }
+    app.gateway.lock().await.active = false;
     log(app, format!("warning: TUN 已回滚关闭（{reason}），核心保持 socks 模式可用")).await;
 }
 
@@ -1772,6 +2784,9 @@ async fn start_core(app: &Shared) -> Result<(), String> {
     let result = start_core_inner(app).await;
     *app.starting.lock().await -= 1;
     if result.is_err() {
+        // 启动失败不留 juicity 链式客户端占端口（TUN 回滚递归的内层失败同理，
+        // 外层成功路径会在 start_core_inner 里重新拉起）
+        stop_juicity_clients(app).await;
         rollback_sysproxy_if_down(app).await;
     }
     result
@@ -1804,9 +2819,14 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
     if auto {
         log(app, format!("auto group {locator}: {} candidates, fastest {}", candidates.len(), node.name)).await;
     }
-    if node.protocol == Protocol::Juicity {
-        return Err("juicity 协议暂不支持（Xray 与 sing-box 均未接入），请换其他节点".into());
-    }
+    // Juicity 链式转换：juicity 节点替换为本地 socks 节点并拉起 juicity-client 组；
+    // 候选原列表保留给 TUN 节点 IP 快照（快照须用真实节点地址）
+    let cand_nodes: Vec<Node> = candidates.iter().map(|(_, n)| n.clone()).collect();
+    // 流量历史归因映射（用转换前的真实节点：juicity 流量记 juicity 节点名下）
+    let node_tags = build_node_tags(&candidates, auto);
+    let (gen_nodes, juicity_pairs) = hapfq_core::juicity::chain_transform(&cand_nodes, &ports);
+    let node = gen_nodes[0].clone();
+    start_juicity_clients(app, &juicity_pairs).await?;
     if tun_enabled && !helper_call(helper::installed).await.unwrap_or(false) {
         return Err("TUN 辅助服务未安装：点页面「安装 TUN 辅助服务」后重试".into());
     }
@@ -1819,8 +2839,7 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
         ensure_rulesets(app).await;
         // sing-box 路径不做证书钉扎：tls.insecure 原生支持 skip-cert-verify
         let cfg = if auto {
-            let nodes: Vec<Node> = candidates.iter().map(|(_, n)| n.clone()).collect();
-            generate_singbox_auto(&nodes, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
+            generate_singbox_auto(&gen_nodes, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
         } else {
             generate_singbox(&node, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
         };
@@ -1863,7 +2882,8 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
             }
             log(app, "TUN self-check passed (traffic captured)".into()).await;
             log(app, format!("core started (TUN native): {} via sing-box helper (socks {})", node_name, ports.socks5)).await;
-            traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT).await;
+            traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT, node_tags).await;
+            gateway_on_tun_up(app).await;
             return Ok(());
         }
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
@@ -1871,8 +2891,8 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
     } else {
         let cfg = if auto {
             let mut nodes: Vec<Node> = Vec::new();
-            for (cloc, n) in &candidates {
-                let mut n = n.clone();
+            for ((cloc, _), gn) in candidates.iter().zip(gen_nodes.iter()) {
+                let mut n = gn.clone();
                 ensure_pin(app, cloc, &mut n).await;
                 nodes.push(n);
             }
@@ -1914,9 +2934,9 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
     *app.core.lock().await = Some(mgr);
     // 流量采集源：Xray 家族（含 TUN 链式，流量经 Xray socks 入站）走 StatsService；sing-box 家族走 clash_api
     if singbox_family {
-        traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT).await;
+        traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT, node_tags.clone()).await;
     } else {
-        traffic_set_source(app, TrafficSource::Xray, Some(core_path.clone()), stats_api_port(&ports)).await;
+        traffic_set_source(app, TrafficSource::Xray, Some(core_path.clone()), stats_api_port(&ports), node_tags.clone()).await;
     }
     if tun_enabled {
         // 先经 socks 确认节点本身通：节点不通时开 TUN 只会把全机流量送进死路，
@@ -1967,6 +2987,7 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
                 let tun_ok = hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await;
                 if tun_ok {
                     log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
+                    gateway_on_tun_up(app).await;
                 } else {
                     tun_rollback(app, "TUN 流量自检未通过").await;
                 }
@@ -2028,7 +3049,9 @@ async fn rollback_sysproxy_if_down(app: &Shared) {
 /// 停核心。clear_tun_pref=true 时连 TUN 开关一并关掉（用户点「停止」的语义：
 /// 全关，与系统代理停核自动关一致）；TUN 开关切换引起的内部重启传 false 保留新值。
 async fn stop_core(app: &Shared, clear_tun_pref: bool) {
-    // TUN 先停（sing-box 退出时恢复路由），再停核心
+    // 停核前冲刷最后一截流量增量进历史（核心还活着时采样才有数）
+    sample_traffic_inner(app, true).await;
+    // TUN 先停（sing-box 退出时恢复路由），再停核心；helper stop 内含网关恢复
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
         match helper_call(helper::stop).await {
             Some(Ok(())) => log(app, "TUN stopped (routes restored)".into()).await,
@@ -2037,10 +3060,12 @@ async fn stop_core(app: &Shared, clear_tun_pref: bool) {
         }
     }
     *app.tun_native.lock().await = false;
+    app.gateway.lock().await.active = false;
     if clear_tun_pref {
         let mut st = app.state.lock().await;
-        if st.tun_enabled {
+        if st.tun_enabled || st.gateway_enabled {
             st.tun_enabled = false;
+            st.gateway_enabled = false;
             let _ = save_state(&st);
             drop(st);
             log(app, "TUN 开关已随核心停止关闭".into()).await;
@@ -2049,6 +3074,7 @@ async fn stop_core(app: &Shared, clear_tun_pref: bool) {
     if let Some(mut c) = app.core.lock().await.take() {
         c.stop().await;
     }
+    stop_juicity_clients(app).await;
     // 流量：本次运行量并入历史总量落盘
     app.traffic.lock().await.merge_and_clear();
     log(app, "core stopped".into()).await;
@@ -2082,6 +3108,251 @@ struct LatencyQuery {
     sub: String,
 }
 
+/// 真测速执行体（手动与定时自动共用）：并发 4 个临时核心实例（与既有全部真测速一致，
+/// 串行限速避免打爆机场），经节点发 HTTP 请求计时；临时核心与在跑核心互不影响。
+/// 进度写 app.speedtest 供页面轮询；结果落 http_latencies 并保存。
+/// 真测速 running 标志的 Drop 守卫：任务被取消或 panic 时也把 running 复位，
+/// 不让状态永远卡在「测速中」。started_at 对得上才复位，不误伤新一轮。
+struct SpeedtestGuard {
+    app: Shared,
+    started_at: i64,
+}
+
+impl Drop for SpeedtestGuard {
+    fn drop(&mut self) {
+        let app = self.app.clone();
+        let started = self.started_at;
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                let mut sp = app.speedtest.lock().await;
+                if sp.running && sp.started_at == started {
+                    sp.running = false;
+                    sp.finished_at = now_secs();
+                    if sp.last_error.is_empty() {
+                        sp.last_error = "测速被取消或异常终止".into();
+                    }
+                }
+            });
+        }
+    }
+}
+
+async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node)>, setting: &Setting, source: &str) -> Result<Vec<(String, String)>, String> {
+    let total_targets = targets.len();
+    let started_at = now_secs();
+    {
+        let mut sp = app.speedtest.lock().await;
+        if sp.running {
+            return Err("真测速正在进行中，请等本轮完成".into());
+        }
+        *sp = SpeedtestStatus { running: true, done: 0, total: total_targets, started_at, finished_at: sp.finished_at, source: source.to_string(), last_error: String::new() };
+    }
+    let _guard = SpeedtestGuard { app: app.clone(), started_at };
+    let finish = |app: Shared, err: String| async move {
+        let mut sp = app.speedtest.lock().await;
+        sp.running = false;
+        sp.finished_at = now_secs();
+        sp.last_error = err;
+    };
+    let xray_path = find_xray(setting);
+    let singbox_path = if targets.iter().any(|(_, n)| n.uses_singbox()) {
+        match ensure_singbox(app).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log(app, format!("warning: 真测速需要 sing-box 但就绪失败: {e}")).await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let juicity_path = if targets.iter().any(|(_, n)| n.protocol == Protocol::Juicity) {
+        match ensure_juicity(app).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log(app, format!("warning: 真测速需要 juicity-client 但就绪失败: {e}")).await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // 家族可用性：某家族核心缺失时该家族节点跳过（保留旧延迟），不写 timeout——
+    // 基础设施错误与节点超时分开；全部家族都不可用才整轮报错
+    let can_run = |n: &hapfq_core::Node| -> bool {
+        if n.protocol == Protocol::Juicity {
+            return juicity_path.is_some() && xray_path.is_some();
+        }
+        if n.uses_singbox() { singbox_path.is_some() } else { xray_path.is_some() }
+    };
+    if !targets.iter().any(|(_, n)| can_run(n)) {
+        finish(app.clone(), "测速核心未就绪（xray/sing-box 缺失或下载失败）".into()).await;
+        return Err("测速核心未就绪（xray/sing-box 缺失或下载失败），本轮未写入延迟".into());
+    }
+    let test_url = if setting.node_probe_url.is_empty() { "https://www.google.com/generate_204".to_string() } else { setting.node_probe_url.clone() };
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (loc, node) in targets {
+        let sem = sem.clone();
+        let xray_path = xray_path.clone();
+        let singbox_path = singbox_path.clone();
+        let juicity_path = juicity_path.clone();
+        let test_url = test_url.clone();
+        let app2 = app.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await.ok();
+            let mut node = node;
+            let identity = node.identity_key();
+            let lat: Option<String> = if node.protocol == Protocol::Juicity {
+                match (&juicity_path, &xray_path) {
+                    (Some(j), Some(x)) => {
+                        let server_addr = resolve_server_addr(&node).await;
+                        Some(match hapfq_core::speedtest::http_ping_juicity(&node, j, x, &server_addr, &test_url, Duration::from_secs(8)).await {
+                            Ok(d) => format!("{}ms", d.as_millis()),
+                            Err(e) => { log(&app2, format!("http ping {loc} ({}) failed: {e}", node.name)).await; "timeout".to_string() }
+                        })
+                    }
+                    _ => None,
+                }
+            } else if node.uses_singbox() {
+                match &singbox_path {
+                    Some(p) => Some(match hapfq_core::speedtest::http_ping_singbox(&node, p, &test_url, Duration::from_secs(8)).await {
+                        Ok(d) => format!("{}ms", d.as_millis()),
+                        Err(e) => { log(&app2, format!("http ping {loc} ({}) failed: {e}", node.name)).await; "timeout".to_string() }
+                    }),
+                    None => None,
+                }
+            } else {
+                ensure_pin(&app2, &loc, &mut node).await;
+                match &xray_path {
+                    Some(p) => Some(match hapfq_core::speedtest::http_ping(&node, p, &test_url, Duration::from_secs(8)).await {
+                        Ok(d) => format!("{}ms", d.as_millis()),
+                        Err(e) => { log(&app2, format!("http ping {loc} ({}) failed: {e}", node.name)).await; "timeout".to_string() }
+                    }),
+                    None => None,
+                }
+            };
+            (loc, identity, lat)
+        });
+    }
+    let mut results: Vec<(String, String, String)> = Vec::new();
+    let mut completed = 0usize;
+    let mut skipped_infra = 0usize;
+    while let Some(joined) = set.join_next().await {
+        completed += 1;
+        if let Ok((loc, identity, lat)) = joined {
+            match lat {
+                Some(lat) => results.push((loc, identity, lat)),
+                None => skipped_infra += 1,
+            }
+        }
+        let mut sp = app.speedtest.lock().await;
+        sp.done = completed;
+    }
+    if skipped_infra > 0 {
+        log(app, format!("真测速跳过 {skipped_infra} 个节点（对应家族核心未就绪，保留旧延迟）")).await;
+    }
+    // 回写前按身份复核：测速期间节点被订阅更新替换/删除时，旧结果不能写到新节点头上
+    let mut written: Vec<(String, String)> = Vec::new();
+    let mut discarded = 0usize;
+    {
+        let mut st = app.state.lock().await;
+        for (loc, identity, lat) in results {
+            if st.identity_at(&loc).as_deref() == Some(identity.as_str()) {
+                st.http_latencies.insert(loc.clone(), lat.clone());
+                written.push((loc, lat));
+            } else {
+                discarded += 1;
+            }
+        }
+        let _ = save_state(&st);
+    }
+    if discarded > 0 {
+        log(app, format!("真测速丢弃 {discarded} 条结果（节点在测速期间已被替换或删除）")).await;
+    }
+    let ok_count = written.iter().filter(|(_, l)| l != "timeout").count();
+    write_meta("auto-speedtest.json", &json!({"finishedAt": now_secs(), "attemptedAt": now_secs(), "total": total_targets, "ok": ok_count, "source": source}));
+    finish(app.clone(), String::new()).await;
+    Ok(written)
+}
+
+
+async fn get_speedtest_status(AxState(app): AxState<Shared>) -> Response {
+    let (sp, reset) = {
+        let mut sp = app.speedtest.lock().await;
+        // 看门狗：running 超过 30 分钟预算视为卡死，自动复位（Drop 守卫之外的兜底）
+        let reset = sp.running && sp.started_at > 0 && now_secs() - sp.started_at > 1800;
+        if reset {
+            sp.running = false;
+            sp.finished_at = now_secs();
+            sp.last_error = "测速超过 30 分钟未结束，已自动复位".into();
+        }
+        (sp.clone(), reset)
+    };
+    if reset {
+        log(&app, "真测速状态看门狗：running 超过 30 分钟，已自动复位".into()).await;
+    }
+    ok(json!({
+        "running": sp.running, "done": sp.done, "total": sp.total,
+        "startedAt": sp.started_at, "finishedAt": sp.finished_at,
+        "source": sp.source, "lastError": sp.last_error
+    }))
+}
+
+/// 定时自动真测速：每分钟检查，间隔到期则对全部订阅节点跑一轮真测速（只更新延迟标记，不删节点）。
+async fn auto_speedtest_loop(app: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let (interval, targets, setting) = {
+            let st = app.state.lock().await;
+            let interval = st.setting.auto_speedtest_interval_hours;
+            if interval <= 0 {
+                continue;
+            }
+            let meta = read_meta("auto-speedtest.json");
+            let last_finished = meta.get("finishedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let last_attempt = meta.get("attemptedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            if !speedtest_due(interval, last_finished, now_secs()) {
+                continue;
+            }
+            // 基础设施失败退避：上次尝试失败后 1 小时内不重试（防每分钟重复完整下载核心）
+            if last_attempt > last_finished && now_secs() - last_attempt < 3600 {
+                continue;
+            }
+            let mut locs: Vec<String> = Vec::new();
+            for (si, s) in st.subscriptions.iter().enumerate() {
+                locs.extend((1..=s.servers.len()).map(|i| format!("sub:{}:{}", si + 1, i)));
+            }
+            let targets: Vec<(String, hapfq_core::Node)> = locs.into_iter().filter_map(|l| st.resolve(&l).ok().map(|n| (l, n))).collect();
+            (interval, targets, st.setting.clone())
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        log(&app, format!("定时自动真测速开始：{} 个订阅节点（间隔 {interval} 小时）", targets.len())).await;
+        match run_http_speedtest(&app, targets, &setting, "auto").await {
+            Ok(results) => {
+                let ok_count = results.iter().filter(|(_, l)| l != "timeout").count();
+                log(&app, format!("定时自动真测速完成：{} 个节点，{} 个可用", results.len(), ok_count)).await;
+            }
+            Err(e) => {
+                if e.contains("正在进行中") {
+                    log(&app, format!("定时自动真测速跳过: {e}")).await;
+                } else {
+                    // 基础设施失败：记 attemptedAt 退避 1 小时，保留上次成功时间
+                    let mut meta = read_meta("auto-speedtest.json");
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("attemptedAt".into(), json!(now_secs()));
+                        obj.insert("lastError".into(), json!(e));
+                    }
+                    write_meta("auto-speedtest.json", &meta);
+                    log(&app, format!("定时自动真测速失败: {e}（1 小时后重试）")).await;
+                }
+            }
+        }
+    }
+}
+
 async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery>) -> Response {
     let method = if q.method == "http" { "http" } else { "tcp" };
     // 先收集目标并释放锁，测速期间不阻塞其他请求
@@ -2108,75 +3379,37 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
     };
     let mut results = Vec::new();
     if method == "tcp" {
-        let mut st = app.state.lock().await;
+        // 先测后写：测速期间不占状态锁；回写前按身份复核，节点被换掉的结果丢弃
+        let mut raw: Vec<(String, String, String)> = Vec::new();
         for (loc, node) in &targets {
-            let lat = match hapfq_core::speedtest::tcping(node, Duration::from_secs(5)).await {
-                Ok(d) => format!("{}ms", d.as_millis()),
-                Err(_) => "timeout".to_string(),
-            };
-            st.latencies.insert(loc.clone(), lat.clone());
-            results.push(json!({"locator": loc, "latency": lat}));
-        }
-        let _ = save_state(&st);
-    } else {
-        // 真测速：并发 4 个临时核心实例，经节点发 HTTP 请求计时；按协议选核心（sing-box 节点走 sing-box）
-        let xray_path = find_xray(&setting);
-        let singbox_path = if targets.iter().any(|(_, n)| n.uses_singbox()) {
-            match ensure_singbox(&app).await {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    log(&app, format!("warning: 真测速需要 sing-box 但就绪失败: {e}")).await;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if xray_path.is_none() && singbox_path.is_none() {
-            return fail("core binary not found (looked for xray/sing-box)");
-        }
-        let test_url = if setting.node_probe_url.is_empty() { "https://www.google.com/generate_204".to_string() } else { setting.node_probe_url.clone() };
-        let sem = Arc::new(tokio::sync::Semaphore::new(4));
-        let mut handles = Vec::new();
-        for (loc, node) in targets {
-            let sem = sem.clone();
-            let xray_path = xray_path.clone();
-            let singbox_path = singbox_path.clone();
-            let test_url = test_url.clone();
-            let app2 = app.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire().await.ok();
-                let mut node = node;
-                let ping = if node.uses_singbox() {
-                    match &singbox_path {
-                        Some(p) => hapfq_core::speedtest::http_ping_singbox(&node, p, &test_url, Duration::from_secs(8)).await,
-                        None => Err(anyhow::anyhow!("sing-box 未就绪")),
-                    }
-                } else {
-                    ensure_pin(&app2, &loc, &mut node).await;
-                    match &xray_path {
-                        Some(p) => hapfq_core::speedtest::http_ping(&node, p, &test_url, Duration::from_secs(8)).await,
-                        None => Err(anyhow::anyhow!("xray 未就绪")),
-                    }
-                };
-                let lat = match ping {
+            // Juicity 是 QUIC/UDP 协议，TCP 握手测不出连通性：标记 udp，以真测速为准
+            let lat = if node.protocol == Protocol::Juicity {
+                "udp".to_string()
+            } else {
+                match hapfq_core::speedtest::tcping(node, Duration::from_secs(5)).await {
                     Ok(d) => format!("{}ms", d.as_millis()),
-                    Err(e) => {
-                        log(&app2, format!("http ping {loc} ({}) failed: {e}", node.name)).await;
-                        "timeout".to_string()
-                    }
-                };
-                (loc, lat)
-            }));
+                    Err(_) => "timeout".to_string(),
+                }
+            };
+            raw.push((loc.clone(), node.identity_key(), lat));
         }
         let mut st = app.state.lock().await;
-        for h in handles {
-            if let Ok((loc, lat)) = h.await {
-                st.http_latencies.insert(loc.clone(), lat.clone());
+        for (loc, identity, lat) in raw {
+            if st.identity_at(&loc).as_deref() == Some(identity.as_str()) {
+                st.latencies.insert(loc.clone(), lat.clone());
                 results.push(json!({"locator": loc, "latency": lat}));
             }
         }
         let _ = save_state(&st);
+    } else {
+        match run_http_speedtest(&app, targets, &setting, "manual").await {
+            Ok(rs) => {
+                for (loc, lat) in rs {
+                    results.push(json!({"locator": loc, "latency": lat}));
+                }
+            }
+            Err(e) => return fail(e),
+        }
     }
     ok(json!({"results": results, "method": method}))
 }
@@ -2188,6 +3421,9 @@ async fn get_settings(AxState(app): AxState<Shared>) -> Response {
 async fn put_settings(AxState(app): AxState<Shared>, Json(s): Json<Setting>) -> Response {
     // DNS hosts 保存前校验：写错的行号直接报给页面，不落盘坏数据
     if let Err(e) = s.dns_hosts_entries() {
+        return fail(e);
+    }
+    if let Err(e) = s.validate_auto_speedtest_interval() {
         return fail(e);
     }
     let mut st = app.state.lock().await;
@@ -2752,6 +3988,295 @@ async fn latest_github_tag(app: &Shared, repo: &str) -> Option<String> {
     v.get("tag_name")?.as_str().map(|s| s.to_string())
 }
 
+/// HapFQ 本体版本检查：查 GitHub Releases 最新版（复用 latest_github_tag 的路线：
+/// 核心在跑先经 HapFQ SOCKS、失败回退系统代理/直连）。结果记内存 + meta 落盘。
+async fn check_app_update(app: &Shared) -> Result<String, String> {
+    {
+        let mut u = app.update_check.lock().await;
+        if u.checking {
+            // 已有检查在进行（后台或手动）：返回当前已知结果，调用方展示「检查中」状态，不报错
+            return Ok(u.latest.clone().unwrap_or_default());
+        }
+        u.checking = true;
+        u.last_attempt_at = now_secs();
+    }
+    let result = latest_github_tag(app, APP_REPO).await;
+    let mut u = app.update_check.lock().await;
+    u.checking = false;
+    match result {
+        Some(tag) => {
+            // tag 前缀剥离大小写不敏感（v1.8.1 / V1.8.1 都认）
+            let ver = tag.trim_start_matches(['v', 'V']).to_string();
+            u.latest = Some(ver.clone());
+            u.checked_at = now_secs();
+            u.last_success_at = u.checked_at;
+            u.last_error = String::new();
+            write_meta("update-check.json", &json!({"latest": ver, "checkedAt": u.checked_at, "lastAttempt": u.last_attempt_at, "lastSuccess": u.last_success_at}));
+            Ok(ver)
+        }
+        None => {
+            // 失败只记 last_error 与尝试时间：成功时间不动，1 小时后即可重试（不推迟整天）
+            u.last_error = "GitHub API 不可达".into();
+            write_meta("update-check.json", &json!({"latest": u.latest, "checkedAt": u.checked_at, "lastAttempt": u.last_attempt_at, "lastSuccess": u.last_success_at}));
+            Err("查不到 HapFQ 最新版（GitHub API 不可达）".into())
+        }
+    }
+}
+
+fn update_status_value(u: &UpdateCheckState) -> Value {
+    json!({
+        "current": VERSION,
+        "latest": u.latest,
+        "updateAvailable": u.latest.as_deref().map(|l| version_newer(l, VERSION)).unwrap_or(false),
+        "releaseUrl": APP_RELEASE_URL,
+        "checkedAt": u.checked_at,
+        "lastAttemptAt": u.last_attempt_at,
+        "lastSuccessAt": u.last_success_at,
+        "checking": u.checking,
+        "lastError": u.last_error
+    })
+}
+
+async fn get_update_status(AxState(app): AxState<Shared>) -> Response {
+    ok(update_status_value(&app.update_check.lock().await.clone()))
+}
+
+async fn post_update_check(AxState(app): AxState<Shared>) -> Response {
+    match check_app_update(&app).await {
+        Ok(_) => get_update_status(AxState(app)).await,
+        Err(e) => fail(e),
+    }
+}
+
+/// 本体版本检查后台循环：启动后稍候先查一次（到期才查），之后每小时看一次到期与否；
+/// 成功 24 小时一次、失败 1 小时退避（update_check_due）；失败静默。
+async fn app_update_loop(app: Shared) {
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        let (last_success, last_attempt) = {
+            let u = app.update_check.lock().await;
+            (u.last_success_at, u.last_attempt_at)
+        };
+        if update_check_due(last_success, last_attempt, now_secs()) {
+            match check_app_update(&app).await {
+                Ok(ver) => {
+                    if version_newer(&ver, VERSION) {
+                        log(&app, format!("HapFQ 有新版本 v{ver}（当前 v{VERSION}）：{APP_RELEASE_URL}")).await;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// 一键重启守护：先优雅停核心/关系统代理，再拉起新守护进程后退出。
+/// Mac：launchd KeepAlive 会自动拉起，兜底脚本再 kickstart/bootstrap/直跑；
+/// Windows：隐藏脚本等 1 秒后经 run-hidden.vbs 拉起。改监听地址后用它生效。
+async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
+    // 与核心启动/真测速互斥：进行中重启会把半成品状态带进恢复快照
+    if *app.starting.lock().await > 0 {
+        return fail("核心正在启动中，请等启动完成后再重启守护");
+    }
+    if app.speedtest.lock().await.running {
+        return fail("真测速正在进行中，请等本轮完成后再重启守护");
+    }
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // 重启前快照运行状态落盘：新守护 bind 成功后按它自动恢复核心/TUN/系统代理
+        let running = core_running(&app2).await;
+        let (tun_enabled, sys_on, sys_mode) = {
+            let st = app2.state.lock().await;
+            (st.tun_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+        };
+        write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+        log(&app2, format!("守护重启：停核心、关系统代理后重启守护进程（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
+        // 保留 TUN 偏好停核心（不像用户点「停止」那样清掉开关），新守护起核心时 TUN 随之恢复
+        stop_core(&app2, false).await;
+        turn_off_sysproxy_now(&app2).await;
+        spawn_daemon_restarter(&app2.bind_addr);
+        std::process::exit(0);
+    });
+    ok(json!({"restarting": true}))
+}
+
+/// 新守护启动后的重启恢复：按重启前快照自动起核心并恢复系统代理模式，完成后清意图。
+/// 意图超过 10 分钟视为过期（守护长时间没起来时不擅自恢复旧状态）。
+async fn restore_after_restart(app: &Shared) {
+    let intent = read_meta("restart-intent.json");
+    let at = intent.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
+    if at <= 0 {
+        return;
+    }
+    let clear = || {
+        let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
+    };
+    if now_secs() - at > 600 {
+        log(app, "守护重启恢复意图已过期（超过 10 分钟），丢弃不恢复".into()).await;
+        clear();
+        return;
+    }
+    if !intent.get("coreRunning").and_then(|v| v.as_bool()).unwrap_or(false) {
+        clear();
+        return;
+    }
+    let sys_on = intent.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sys_mode = intent.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
+    log(app, "守护重启恢复：自动启动核心…".into()).await;
+    match start_core(app).await {
+        Ok(()) => {
+            if sys_on {
+                if helper_call(helper::status).await.flatten().unwrap_or(false) {
+                    log(app, "守护重启恢复：TUN 已恢复，系统代理不重复开启".into()).await;
+                } else {
+                    let mode = if sys_mode == "rule" { "rule" } else { "global" };
+                    let ports = app.state.lock().await.ports.clone();
+                    match set_system_proxy(true, mode, &ports).await {
+                        Ok(()) => {
+                            let mut st = app.state.lock().await;
+                            st.sys_proxy_on = true;
+                            st.sys_proxy_mode = mode.to_string();
+                            let _ = save_state(&st);
+                            drop(st);
+                            log(app, format!("守护重启恢复：系统代理已恢复（{mode}）")).await;
+                        }
+                        Err(e) => log(app, format!("守护重启恢复：系统代理恢复失败: {e}")).await,
+                    }
+                }
+            }
+            log(app, "守护重启恢复完成".into()).await;
+        }
+        Err(e) => log(app, format!("守护重启恢复：核心自动启动失败: {e}（可点页面核心开关手动启动）")).await,
+    }
+    clear();
+}
+
+fn spawn_daemon_restarter(bind_addr: &str) {
+    let port = bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(2017);
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                // PowerShell 单引号字符串转义：' 双写为 ''
+                let dir_s = dir.display().to_string().replace('\'', "''");
+                let exe_s = exe.display().to_string().replace('\'', "''");
+                // 三段兜底（对齐 Mac）：先探活等守护自起 -> 拉起 -> 探活重试 -> 再拉起 -> 探活重试；
+                // 探活校验响应含 version 字段，防把别的服务误判为守护已起
+                let script = format!(
+                    "$port={port}; function Probe {{ try {{ $r=Invoke-RestMethod -Uri \"http://127.0.0.1:$port/api/version\" -TimeoutSec 2; return ($null -ne $r.data.version) }} catch {{ return $false }} }}; function Launch {{ $vbs=Join-Path '{dir_s}' 'run-hidden.vbs'; if (Test-Path $vbs) {{ Start-Process wscript.exe -ArgumentList $vbs }} else {{ Start-Process '{exe_s}' }} }}; Start-Sleep -Seconds 1; for($i=0;$i -lt 10;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}"
+                );
+                let _ = std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]).spawn();
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            // sh 单引号转义：' -> '\''
+            let exe_s = exe.display().to_string().replace('\'', "'\\''");
+            // 按实际监听端口探活并校验响应含 version；三段兜底：等 KeepAlive -> kickstart/bootstrap/直跑 -> 复探
+            let script = format!(
+                "sleep 1; for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf --max-time 2 http://127.0.0.1:{port}/api/version 2>/dev/null | grep -q '\"version\"' && exit 0; sleep 0.5; done; launchctl kickstart -k gui/$(id -u)/com.hapfq 2>/dev/null || launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist 2>/dev/null || nohup '{exe_s}' >>/tmp/hapfq-daemon.log 2>&1 & sleep 2; for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf --max-time 2 http://127.0.0.1:{port}/api/version 2>/dev/null | grep -q '\"version\"' && exit 0; sleep 0.5; done"
+            );
+            let _ = std::process::Command::new("/bin/sh").args(["-c", &script]).spawn();
+        }
+    }
+}
+
+/// 一键诊断报告：守护端生成脱敏文本（不含订阅链接与节点凭据），浏览器下载。
+async fn get_diagnostics(AxState(app): AxState<Shared>) -> Response {
+    let (ports, setting, counts, connected, tun_enabled, sys_on, sys_mode, sub_addresses) = {
+        let st = app.state.lock().await;
+        let sub_nodes: usize = st.subscriptions.iter().map(|s| s.servers.len()).sum();
+        (
+            st.ports.clone(),
+            st.setting.clone(),
+            (st.servers.len(), st.subscriptions.len(), sub_nodes),
+            st.connected.clone().unwrap_or_else(|| "未连接".into()),
+            st.tun_enabled,
+            st.sys_proxy_on,
+            st.sys_proxy_mode.clone(),
+            st.subscriptions.iter().map(|s| s.address.clone()).collect::<Vec<String>>(),
+        )
+    };
+    let running = core_running(&app).await;
+    let sp = system_proxy_status(&app).await;
+    let tun_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+    let xray_ver = match find_xray(&setting) {
+        Some(p) => binary_version(&p, &["version"], parse_xray_version).await,
+        None => "未找到".into(),
+    };
+    let sb_ver = match find_singbox() {
+        Some(p) => binary_version(&p, &["version"], parse_singbox_version).await,
+        None => "未找到".into(),
+    };
+    let sp_status = app.speedtest.lock().await.clone();
+    let upd = app.update_check.lock().await.clone();
+    // rescue 自检项（只读版）：守护响应、直连连通、系统代理读回
+    let direct_code = {
+        let mut args: Vec<String> = vec!["curl".into(), "-s".into(), "--max-time".into(), "5".into()];
+        args.extend(win_curl_extra());
+        args.extend(["https://www.baidu.com".into(), "-o".into(), if cfg!(target_os = "windows") { "NUL".into() } else { "/dev/null".into() }, "-w".into(), "%{http_code}".into()]);
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        run_tool(&refs, Duration::from_secs(8)).await.map(|s| s.trim().to_string()).unwrap_or_else(|_| "失败".into())
+    };
+    let daemon_lines: Vec<String> = app.logs.lock().await.iter().cloned().collect();
+    let daemon_tail: Vec<&String> = daemon_lines.iter().rev().take(200).collect();
+    let core_text = read_core_log_tail();
+    let core_lines: Vec<&str> = core_text.lines().collect();
+    let core_tail: Vec<&&str> = core_lines.iter().rev().take(200).collect();
+    let mut report = String::new();
+    report.push_str("# HapFQ 诊断报告\n\n");
+    report.push_str("> 提示：本报告含日志段落（已自动脱敏），分享前请再看一眼，确认没有不想公开的内容。\n\n");
+    report.push_str(&format!("- 生成时间（Unix 秒）：{}\n", now_secs()));
+    report.push_str(&format!("- HapFQ 版本：{VERSION}\n"));
+    report.push_str(&format!("- 操作系统：{} {}\n", std::env::consts::OS, std::env::consts::ARCH));
+    report.push_str(&format!("- 守护监听：{}（局域网访问管理页面：{}）\n", app.bind_addr, if bind_is_lan(&app.bind_addr) { "开" } else { "关" }));
+    report.push_str(&format!("- 核心版本：Xray {xray_ver} / sing-box {sb_ver}\n"));
+    report.push_str(&format!("- 本体最新版：{}（检查于 {}）\n", upd.latest.as_deref().unwrap_or("未查到"), upd.checked_at));
+    report.push_str(&format!("- 端口：SOCKS {} / HTTP {} / 规则 {} / 页面 2017\n", ports.socks5, ports.http, ports.http_with_pac));
+    report.push_str(&format!("- 核心运行：{}；当前连接：{}\n", if running { "运行中" } else { "未运行" }, connected));
+    report.push_str(&format!("- TUN：开关 {} / 实际运行 {}\n", if tun_enabled { "开" } else { "关" }, if tun_running { "是" } else { "否" }));
+    {
+        let gw = app.gateway.lock().await;
+        let gw_pref = app.state.lock().await.gateway_enabled;
+        report.push_str(&format!("- 网关模式：偏好 {} / 实际激活 {}{}\n",
+            if gw_pref { "开" } else { "关" },
+            if gw.active { "是" } else { "否" },
+            if gw.last_error.is_empty() { String::new() } else { format!("（最近错误：{}）", gw.last_error) }));
+    }
+    report.push_str(&format!("- 系统代理（状态记录）：{} {}\n", if sys_on { "开" } else { "关" }, sys_mode));
+    report.push_str(&format!("- 系统代理（读回）：{}\n", sp));
+    report.push_str(&format!("- 节点计数：手动 {} 个，订阅 {} 条共 {} 个节点（不含链接与凭据）\n", counts.0, counts.1, counts.2));
+    report.push_str(&format!("- 定时自动测速：间隔 {} 小时；最近一轮 {}（{}/{}，来源 {}）\n", setting.auto_speedtest_interval_hours, sp_status.finished_at, sp_status.done, sp_status.total, if sp_status.source.is_empty() { "无" } else { &sp_status.source }));
+    report.push_str(&format!("- 分流模式：{}；DNS 模式：{}；局域网共享代理：{}\n", setting.pac_mode, setting.dns_mode, if setting.port_sharing { "开" } else { "关" }));
+    report.push_str("\n## rescue 自检项（只读）\n\n");
+    report.push_str("- 守护响应：✓（本报告由守护生成）\n");
+    report.push_str(&format!("- 直连自检（百度）：{}\n", if direct_code == "200" { "✓ 200".to_string() } else { format!("✗ 返回 {direct_code}") }));
+    report.push_str(&format!("- TUN 进程状态：{}\n", if tun_running { "运行中" } else { "未运行" }));
+    report.push_str("\n## 守护日志（最近 200 行，已脱敏）\n\n```\n");
+    for l in daemon_tail.iter().rev() {
+        report.push_str(&redact_sensitive_with(l, &sub_addresses));
+    }
+    report.push_str("```\n\n## 核心日志（最近 200 行，已脱敏）\n\n```\n");
+    for l in core_tail.iter().rev() {
+        report.push_str(&redact_core_line_with(l, &sub_addresses));
+        report.push('\n');
+    }
+    report.push_str("```\n");
+    let filename = format!("hapfq-diagnostics-{}.md", yyyymmdd(now_secs()));
+    (
+        [
+            (header::CONTENT_TYPE, "text/markdown; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+        ],
+        report,
+    )
+        .into_response()
+}
+
 /// TUN 特权 helper 内的 sing-box 固定副本：安装脚本把它复制到
 /// /Library/PrivilegedHelperTools/hapfq-sing-box，helper 以同目录副本运行 TUN 核心。
 /// 在线更新只换数据目录副本，这份不跟着变——重装辅助服务时才刷新。
@@ -3089,7 +4614,8 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
             }
             None
         });
-        st.subscriptions[si].servers = nodes;
+        // 按身份键重映射延迟/连接/outbound 引用（同身份继承旧延迟，消失的清除）
+        st.replace_subscription_by_identity(si, nodes);
         st.subscriptions[si].status = "updated".into();
         st.subscriptions[si].updated_at = now_secs();
         if !userinfo.is_empty() {
@@ -3264,15 +4790,43 @@ async fn core_watchdog_loop(app: Shared) {
                 None => (false, false),
             }
         };
+        // Juicity 链式客户端死亡：链式出口已断，按核心死亡同等语义清理
+        let juicity_dead = {
+            let mut js = app.juicity.lock().await;
+            !js.is_empty() && js.iter_mut().any(|p| !p.running())
+        };
+        if juicity_dead && (core_present || *app.tun_native.lock().await) {
+            log(&app, "juicity 链式客户端已退出（异常）：自动停核心、停 TUN、关系统代理".into()).await;
+            if let Some(mut c) = app.core.lock().await.take() {
+                c.stop().await;
+            }
+            stop_juicity_clients(&app).await;
+            let _ = helper_call(helper::stop).await;
+            *app.tun_native.lock().await = false;
+            app.gateway.lock().await.active = false;
+            {
+                let mut st = app.state.lock().await;
+                if st.tun_enabled || st.gateway_enabled {
+                    st.tun_enabled = false;
+                    st.gateway_enabled = false;
+                    let _ = save_state(&st);
+                }
+            }
+            rollback_sysproxy_if_down(&app).await;
+            continue;
+        }
         if should_cleanup_dead_core(core_present, core_alive, false) {
             let _ = app.core.lock().await.take();
+            stop_juicity_clients(&app).await;
             log(&app, "核心进程已退出（异常）：自动停 TUN、关系统代理".into()).await;
             let _ = helper_call(helper::stop).await;
             *app.tun_native.lock().await = false;
+            app.gateway.lock().await.active = false;
             {
                 let mut st = app.state.lock().await;
-                if st.tun_enabled {
+                if st.tun_enabled || st.gateway_enabled {
                     st.tun_enabled = false;
+                    st.gateway_enabled = false;
                     let _ = save_state(&st);
                 }
             }
@@ -3290,11 +4844,30 @@ async fn core_watchdog_loop(app: Shared) {
             }
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;
+            app.gateway.lock().await.active = false;
             log(&app, "TUN sing-box 已退出（异常）：TUN 开关已关闭".into()).await;
             let mut st = app.state.lock().await;
-            if st.tun_enabled {
+            if st.tun_enabled || st.gateway_enabled {
                 st.tun_enabled = false;
+                st.gateway_enabled = false;
                 let _ = save_state(&st);
+            }
+        }
+        // 网关对账：偏好开、TUN 在跑、网关却没激活（helper 重启/恢复失败）时重试，
+        // 60 秒节流防失败刷屏；helper 说网关已不在时同步记账
+        {
+            let (pref, active, last_attempt) = {
+                let pref = app.state.lock().await.gateway_enabled;
+                let rt = app.gateway.lock().await;
+                (pref, rt.active, rt.last_attempt)
+            };
+            let native = *app.tun_native.lock().await;
+            let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false);
+            let tun_running = tun_display_running(helper_running, native, core_alive);
+            if pref && tun_running && !active && now_secs() - last_attempt >= 60 {
+                gateway_on_tun_up(&app).await;
+            } else if active && !tun_running {
+                app.gateway.lock().await.active = false;
             }
         }
     }
@@ -3306,6 +4879,25 @@ async fn startup_reconcile(app: &Shared) {
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
         let _ = helper_call(helper::stop).await;
         log(app, "启动对账：已停止残留 TUN".into()).await;
+    }
+    // juicity 链式客户端孤儿：按配置路径模式清（上一守护被 kill -9 时子进程可能残留占链式口）
+    {
+        let pat = format!("{}/juicity-", data_dir().display());
+        #[cfg(target_os = "windows")]
+        {
+            let script = format!(
+                "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{pat}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+            );
+            if run_tool(&["powershell", "-NoProfile", "-NonInteractive", "-Command", &script], Duration::from_secs(10)).await.is_ok() {
+                log(app, "启动对账：已终止孤儿 juicity 客户端".into()).await;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if run_tool(&["pkill", "-f", &pat], Duration::from_secs(5)).await.is_ok() {
+                log(app, "启动对账：已终止孤儿 juicity 客户端".into()).await;
+            }
+        }
     }
     for cfg in ["core.json", "singbox.json"] {
         let path = data_dir().join(cfg).display().to_string();
@@ -3372,6 +4964,312 @@ async fn subscription_auto_update_loop(app: Shared) {
     }
 }
 
+// ---------- IP 转发网关模式 ----------
+
+/// 网关运行时状态（守护侧记账；真相以 helper 读回为准，页面读 /api/gateway 时再对账）
+#[derive(Default)]
+struct GatewayRuntimeState {
+    active: bool,
+    lan_ip: String,
+    last_error: String,
+    last_attempt: i64,
+}
+
+/// TUN 接口地址段（172.19.0.0/30）：局域网 IP 探测要排除它（TUN 开着时默认路由走 TUN，
+/// 朴素探测会把 TUN 地址当成局域网 IP）
+fn is_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 172 && o[1] == 19 && o[2] == 0 && o[3] < 4
+}
+
+/// 解析 macOS `scutil --nwi`：按接口块收集 IPv4 地址，跳过 utun*（TUN 接口）
+fn parse_scutil_nwi(out: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut v = Vec::new();
+    let mut skip = false;
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some((name, _)) = t.split_once(" : flags") {
+            skip = name.trim().starts_with("utun");
+            continue;
+        }
+        if skip {
+            continue;
+        }
+        if let Some(addr) = t.strip_prefix("address    :").or_else(|| t.strip_prefix("address :")) {
+            if let Ok(ip) = addr.trim().parse::<std::net::Ipv4Addr>() {
+                v.push(ip);
+            }
+        }
+    }
+    v
+}
+
+/// 解析 macOS `ifconfig`：只收 en* 物理接口（Wi-Fi/有线）的 inet 地址
+fn parse_ifconfig_en(out: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut v = Vec::new();
+    let mut in_en = false;
+    for line in out.lines() {
+        if !line.starts_with(|c: char| c.is_whitespace()) {
+            let name = line.split(':').next().unwrap_or("");
+            in_en = name.starts_with("en");
+            continue;
+        }
+        if in_en {
+            let t = line.trim_start();
+            if let Some(rest) = t.strip_prefix("inet ") {
+                if let Some(ip) = rest.split_whitespace().next().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+                    v.push(ip);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// 解析 Windows Get-NetIPAddress 的 JSON：排除 wintun/sing-box/HapFQ TUN 网卡
+fn parse_win_netip_json(out: &str) -> Vec<std::net::Ipv4Addr> {
+    let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return Vec::new() };
+    let items: Vec<&Value> = match &v {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(_) => vec![&v],
+        _ => Vec::new(),
+    };
+    let mut out_v = Vec::new();
+    for it in items {
+        let alias = it.get("InterfaceAlias").and_then(|x| x.as_str()).unwrap_or("").to_lowercase();
+        if alias.contains("wintun") || alias.contains("singbox") || alias.contains("sing-box") || alias == "hapfq" {
+            continue;
+        }
+        if let Some(ip) = it.get("IPAddress").and_then(|x| x.as_str()).and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+            out_v.push(ip);
+        }
+    }
+    out_v
+}
+
+/// 解析 Linux `ip -o -4 addr show scope global`：跳过 tun 接口
+fn parse_linux_ip_addr(out: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut v = Vec::new();
+    for line in out.lines() {
+        let mut parts = line.split_whitespace();
+        let _idx = parts.next();
+        let Some(iface) = parts.next() else { continue };
+        if iface.starts_with("tun") || iface.starts_with("utun") {
+            continue;
+        }
+        let rest: Vec<&str> = parts.collect();
+        if let Some(pos) = rest.iter().position(|s| *s == "inet") {
+            if let Some(ip) = rest.get(pos + 1).and_then(|s| s.split('/').next()).and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+                v.push(ip);
+            }
+        }
+    }
+    v
+}
+
+/// 探测本机局域网 IPv4（物理接口，排除 TUN）：网关地址与 DNS 绑定都用它
+async fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
+    let mut candidates: Vec<std::net::Ipv4Addr> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = run_tool(&["scutil", "--nwi"], Duration::from_secs(5)).await {
+            candidates = parse_scutil_nwi(&out);
+        }
+        if candidates.is_empty() {
+            if let Ok(out) = run_tool(&["ifconfig"], Duration::from_secs(5)).await {
+                candidates = parse_ifconfig_en(&out);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Get-NetIPAddress -AddressFamily IPv4 | Select-Object IPAddress,InterfaceAlias | ConvertTo-Json -Compress";
+        if let Ok(out) = run_tool(&["powershell", "-NoProfile", "-NonInteractive", "-Command", script], Duration::from_secs(10)).await {
+            candidates = parse_win_netip_json(&out);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(out) = run_tool(&["ip", "-o", "-4", "addr", "show", "scope", "global"], Duration::from_secs(5)).await {
+            candidates = parse_linux_ip_addr(&out);
+        }
+    }
+    candidates.retain(|ip| !is_tun_ipv4(*ip));
+    if let Some(ip) = hapfq_core::gateway::pick_lan_ipv4(&candidates) {
+        return Some(ip);
+    }
+    // 兜底：UDP connect 技巧（TUN 关着时有效；TUN 开着时会拿到 TUN 地址，已在上面排除）
+    let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !is_tun_ipv4(ip) && hapfq_core::gateway::is_usable_lan_ipv4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+/// 调 helper 开网关并核对读回：转发读回开 + DNS 在跑才算成功，否则明说哪项没成
+async fn gateway_apply_on(app: &Shared) -> Result<Value, String> {
+    let ip = detect_lan_ipv4().await.ok_or("未检测到本机局域网 IP：请确认已连接 Wi-Fi/网线")?;
+    let ip_str = ip.to_string();
+    let g = helper_call(move || helper::gateway(true, &ip_str))
+        .await
+        .ok_or("TUN 辅助服务无响应")??;
+    let forwarding = g.get("forwarding").and_then(|v| v.as_bool());
+    let dns = g.get("dnsRunning").and_then(|v| v.as_bool()).unwrap_or(false);
+    let active = g.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+    if active && forwarding == Some(true) && dns {
+        let mut rt = app.gateway.lock().await;
+        rt.active = true;
+        rt.lan_ip = ip.to_string();
+        rt.last_error.clear();
+        rt.last_attempt = now_secs();
+        log(app, format!("网关模式已开启：局域网设备把网关与 DNS 填 {ip} 即可经 HapFQ 分流出网")).await;
+        Ok(g)
+    } else {
+        let _ = helper_call(|| helper::gateway(false, "")).await;
+        Err(format!(
+            "网关未完全生效（转发读回={} DNS={}），已回滚",
+            match forwarding {
+                Some(true) => "开",
+                Some(false) => "关",
+                None => "无法读取",
+            },
+            if dns { "运行" } else { "未运行" }
+        ))
+    }
+}
+
+/// TUN 启动成功后按偏好恢复网关（状态机 TunUp）
+async fn gateway_on_tun_up(app: &Shared) {
+    let (pref, active) = {
+        let pref = app.state.lock().await.gateway_enabled;
+        let active = app.gateway.lock().await.active;
+        (pref, active)
+    };
+    let (_, _, action) = hapfq_core::gateway::gateway_transition(pref, active, hapfq_core::gateway::GatewayEvent::TunUp);
+    if action != hapfq_core::gateway::GatewayAction::Start {
+        return;
+    }
+    {
+        let mut rt = app.gateway.lock().await;
+        rt.last_attempt = now_secs();
+    }
+    if let Err(e) = gateway_apply_on(app).await {
+        let mut rt = app.gateway.lock().await;
+        rt.active = false;
+        rt.last_error = e.clone();
+        drop(rt);
+        log(app, format!("warning: 网关模式恢复失败: {e}（TUN 本身正常，可在设置页重试开网关）")).await;
+    }
+}
+
+/// 关网关：clear_pref=true 时连偏好一起清（用户关 TUN/停核心/异常清理语义）
+async fn gateway_off(app: &Shared, clear_pref: bool) {
+    if clear_pref {
+        let mut st = app.state.lock().await;
+        if st.gateway_enabled {
+            st.gateway_enabled = false;
+            let _ = save_state(&st);
+        }
+    }
+    let was_active = {
+        let mut rt = app.gateway.lock().await;
+        let was = rt.active;
+        rt.active = false;
+        was
+    };
+    if was_active {
+        match helper_call(|| helper::gateway(false, "")).await {
+            Some(Ok(_)) => log(app, "网关模式已关闭（IP 转发与 DNS 转发已恢复）".into()).await,
+            Some(Err(e)) => log(app, format!("warning: 网关关闭未完全恢复: {e}")).await,
+            None => log(app, "warning: 网关关闭无响应（辅助服务未运行）".into()).await,
+        }
+    }
+}
+
+async fn get_gateway(AxState(app): AxState<Shared>) -> Response {
+    let pref = app.state.lock().await.gateway_enabled;
+    let running = core_running(&app).await;
+    let helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+    let native = *app.tun_native.lock().await;
+    let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false);
+    let tun_running = tun_display_running(helper_running, native, core_alive);
+    let can = hapfq_core::gateway::gateway_can_enable(running, tun_running);
+    // 与 helper 对账：helper 说网关没激活时守护记账同步清掉（helper 重启等场景）
+    let helper_gw = helper_call(helper::status_full).await.flatten().and_then(|v| v.get("gateway").cloned());
+    let (mut active, mut lan_ip, last_error) = {
+        let rt = app.gateway.lock().await;
+        (rt.active, rt.lan_ip.clone(), rt.last_error.clone())
+    };
+    if let Some(hg) = &helper_gw {
+        let h_active = hg.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        if active && !h_active {
+            active = false;
+            app.gateway.lock().await.active = false;
+        }
+        if h_active {
+            if let Some(ip) = hg.get("lanIp").and_then(|v| v.as_str()) {
+                lan_ip = ip.to_string();
+            }
+        }
+    }
+    if lan_ip.is_empty() {
+        if let Some(ip) = detect_lan_ipv4().await {
+            lan_ip = ip.to_string();
+        }
+    }
+    ok(json!({
+        "enabled": pref,
+        "active": active,
+        "forwarding": helper_gw.as_ref().and_then(|g| g.get("forwarding").cloned()).unwrap_or(Value::Null),
+        "dnsRunning": helper_gw.as_ref().and_then(|g| g.get("dnsRunning").and_then(|v| v.as_bool())).unwrap_or(false),
+        "lanIp": if lan_ip.is_empty() { Value::Null } else { json!(lan_ip) },
+        "canEnable": can.is_ok(),
+        "reason": can.err().unwrap_or(""),
+        "lastError": last_error,
+    }))
+}
+
+#[derive(Deserialize)]
+struct GatewayReq {
+    on: bool,
+}
+
+async fn post_gateway(AxState(app): AxState<Shared>, Json(req): Json<GatewayReq>) -> Response {
+    if !req.on {
+        gateway_off(&app, true).await;
+        return get_gateway(AxState(app)).await;
+    }
+    let running = core_running(&app).await;
+    let helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+    let native = *app.tun_native.lock().await;
+    let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false);
+    let tun_running = tun_display_running(helper_running, native, core_alive);
+    if let Err(reason) = hapfq_core::gateway::gateway_can_enable(running, tun_running) {
+        return fail(reason);
+    }
+    // 旧 helper 没有 gateway 命令：先查版本，旧版直接提示重装，不撞含糊错误
+    let hv = helper_call(helper::version).await.flatten();
+    if helper_outdated(true, hv.as_deref(), env!("CARGO_PKG_VERSION")) {
+        return fail("TUN 辅助服务是旧版本（不支持网关模式）：先点「重新安装 TUN 辅助服务」更新");
+    }
+    match gateway_apply_on(&app).await {
+        Ok(_) => {
+            {
+                let mut st = app.state.lock().await;
+                st.gateway_enabled = true;
+                let _ = save_state(&st);
+            }
+            get_gateway(AxState(app)).await
+        }
+        Err(e) => {
+            let mut rt = app.gateway.lock().await;
+            rt.last_error = e.clone();
+            fail(e)
+        }
+    }
+}
+
 // ---------- TUN 透明代理 ----------
 
 /// TUN 辅助服务是否旧于守护版本：已安装但自报版本与守护不一致（旧 helper 无版本字段也算旧）
@@ -3397,9 +5295,14 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
     let sp = system_proxy_status(&app).await;
     let external_on = sp.get("externalOn").and_then(|v| v.as_bool()).unwrap_or(false);
     let external_server = sp.get("externalServer").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (gw_active, gw_lan_ip) = {
+        let rt = app.gateway.lock().await;
+        (rt.active, rt.lan_ip.clone())
+    };
     ok(json!({"enabled": enabled, "installed": installed, "running": running, "installStep": install_step,
         "helperVersion": helper_version, "helperOutdated": outdated,
-        "externalProxyOn": external_on, "externalProxyServer": external_server}))
+        "externalProxyOn": external_on, "externalProxyServer": external_server,
+        "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip}))
 }
 
 #[derive(Deserialize)]
@@ -3422,9 +5325,16 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
     {
         let mut st = app.state.lock().await;
         st.tun_enabled = req.on;
+        // 用户关 TUN：网关偏好一并清（网关随 TUN 生命周期，TUN 再开时不擅自恢复网关）
+        if !req.on {
+            st.gateway_enabled = false;
+        }
         if let Err(e) = save_state(&st) {
             return fail(e.to_string());
         }
+    }
+    if !req.on {
+        app.gateway.lock().await.active = false;
     }
     // TUN 与系统代理互斥：开 TUN 时关系统代理（TUN 已覆盖全机流量）
     if req.on {
@@ -4051,10 +5961,18 @@ fn router(app: Shared) -> Router {
         .route("/api/logs", get(get_logs))
         .route("/api/share", get(get_share))
         .route("/api/traffic", get(get_traffic))
+        .route("/api/traffic/history", get(get_traffic_history))
+        .route("/api/connections", get(get_connections))
+        .route("/api/gateway", get(get_gateway).post(post_gateway))
         .route("/api/backup", get(get_backup))
         .route("/api/backup/restore", post(post_backup_restore))
+        .route("/api/speedtest/status", get(get_speedtest_status))
+        .route("/api/update/status", get(get_update_status))
+        .route("/api/update/check", post(post_update_check))
+        .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/daemon/restart", post(post_daemon_restart))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
-        .layer(tower_http::cors::CorsLayer::permissive())
+        // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
         .with_state(app)
 }
 
@@ -4274,8 +6192,18 @@ async fn main() {
         }
         return;
     }
-    let addr = std::env::var("HAPFQ_ADDR").unwrap_or_else(|_| "0.0.0.0:2017".into());
     let mut initial_state = load_state();
+    let (addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui);
+    // 先 bind 成功再做任何有副作用的事（启动对账会停残留 TUN/杀孤儿核心/关系统代理）：
+    // bind 失败（端口被占等）直接退出，不误伤正在运行的另一守护实例与其核心
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("hapfq 守护监听 {addr} 失败: {e}。请先停掉占用该端口的程序后重试（守护未做任何改动，已退出）");
+            std::process::exit(1);
+        }
+    };
+    let local_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.clone());
     // 0.2 迁移：旧版默认「不自动更新 + 间隔 0」视为未配置，启用自动更新（24h）
     if initial_state.setting.subscription_auto_update_interval_hour == 0 {
         initial_state.setting.subscription_auto_update_mode = "autoUpdate".into();
@@ -4290,22 +6218,56 @@ async fn main() {
     let app = Arc::new(App {
         state: Mutex::new(initial_state),
         core: Mutex::new(None),
+        juicity: Mutex::new(Vec::new()),
         logs: Mutex::new(VecDeque::new()),
         tun_native: Mutex::new(false),
         install_step: Mutex::new(String::new()),
         starting: Mutex::new(0),
         traffic: Mutex::new(TrafficState::load()),
+        hist: Mutex::new(HistState::default()),
+        gateway: Mutex::new(GatewayRuntimeState::default()),
+        conn_prev: Mutex::new(None),
+        bind_addr: local_addr.clone(),
+        boot_id: format!("{}-{}", now_secs(), random_hex(8)),
+        env_override,
+        singbox_lock: Mutex::new(()),
+        login_attempts: Mutex::new(HashMap::new()),
+        speedtest: Mutex::new(SpeedtestStatus::from_meta()),
+        update_check: Mutex::new({
+            let meta = read_meta("update-check.json");
+            // 兼容旧 meta（只有 checkedAt）：成功时间回退到 checkedAt，尝试时间回退到成功时间
+            let last_success = meta.get("lastSuccess").and_then(|v| v.as_i64()).or_else(|| meta.get("checkedAt").and_then(|v| v.as_i64())).unwrap_or(0);
+            let last_attempt = meta.get("lastAttempt").and_then(|v| v.as_i64()).unwrap_or(last_success);
+            UpdateCheckState {
+                latest: meta.get("latest").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                checked_at: last_success,
+                checking: false,
+                last_error: String::new(),
+                last_attempt_at: last_attempt,
+                last_success_at: last_success,
+            }
+        }),
     });
-    log(&app, format!("hapfq {VERSION} listening on {addr}, data {}", data_dir().display())).await;
-    println!("hapfq {VERSION} listening on http://{addr}  data={}", data_dir().display());
+    if let Some(e) = bind_err {
+        eprintln!("hapfq: {e}，已回退默认监听 127.0.0.1:2017");
+        log(&app, format!("{e}，已回退默认监听 127.0.0.1:2017（HAPFQ_ADDR 未生效）")).await;
+    }
+    log(&app, format!("hapfq {VERSION} listening on {local_addr}, data {}", data_dir().display())).await;
+    println!("hapfq {VERSION} listening on http://{local_addr}  data={}", data_dir().display());
     startup_reconcile(&app).await;
     tokio::spawn(subscription_auto_update_loop(app.clone()));
     tokio::spawn(gfwlist_auto_update_loop(app.clone()));
     tokio::spawn(core_watchdog_loop(app.clone()));
     tokio::spawn(traffic_loop(app.clone()));
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
+    tokio::spawn(auto_speedtest_loop(app.clone()));
+    tokio::spawn(app_update_loop(app.clone()));
+    // 守护重启恢复：bind 成功且对账完成后按重启前快照自动恢复（后台执行，不堵页面打开）
+    tokio::spawn({
+        let app2 = app.clone();
+        async move { restore_after_restart(&app2).await; }
+    });
     tokio::select! {
-        r = axum::serve(listener, router(app.clone())) => {
+        r = axum::serve(listener, router(app.clone()).into_make_service_with_connect_info::<SocketAddr>()) => {
             r.expect("serve failed");
         }
         _ = shutdown_signal() => {
@@ -4772,6 +6734,57 @@ mod tests {
     }
 
     #[test]
+    fn xray_outbound_stats_parse() {
+        let text = r#"{"stat":[
+            {"name":"inbound>>>socks>>>traffic>>>uplink","value":"1000"},
+            {"name":"outbound>>>proxy-1>>>traffic>>>uplink","value":"10"},
+            {"name":"outbound>>>proxy-1>>>traffic>>>downlink","value":30},
+            {"name":"outbound>>>direct>>>traffic>>>downlink","value":"999"},
+            {"name":"outbound>>>proxy-2>>>traffic>>>uplink","value":"20"}
+        ]}"#;
+        let out = super::parse_xray_outbound_stats(text);
+        assert_eq!(out.len(), 3);
+        assert!(out.contains(&("proxy-1".to_string(), 10, 30)));
+        assert!(out.contains(&("proxy-2".to_string(), 20, 0)));
+        assert!(out.contains(&("direct".to_string(), 0, 999)));
+        assert!(super::parse_xray_outbound_stats("not json").is_empty());
+    }
+
+    #[test]
+    fn node_tags_mapping() {
+        let n1 = hapfq_core::Node { name: "节点甲".into(), protocol: hapfq_core::Protocol::Vless, address: "a.example.com".into(), port: 443, ..Default::default() };
+        let n2 = hapfq_core::Node { name: "节点乙".into(), protocol: hapfq_core::Protocol::Juicity, address: "b.example.com".into(), port: 443, ..Default::default() };
+        let tags = super::build_node_tags(&[("server:0".into(), n1.clone()), ("server:1".into(), n2.clone())], true);
+        assert_eq!(tags[0].0, "proxy-1");
+        assert_eq!(tags[0].2, "节点甲");
+        assert_eq!(tags[1].0, "proxy-2");
+        assert_eq!(tags[1].2, "节点乙");
+        let tags = super::build_node_tags(&[("server:0".into(), n1)], false);
+        assert_eq!(tags[0].0, "proxy");
+        assert!(tags.iter().any(|(t, _, _)| t == "direct"));
+    }
+
+    #[test]
+    fn lan_ip_parsers() {
+        // scutil --nwi：跳过 utun 块
+        let out = "Network information\n\nIPv4 network interface information\n     en0 : flags      : 0x5 (IPv4,DNS)\n           address    : 192.168.1.5\n           reach      : 0x00000002 (Reachable)\n     utun4 : flags      : 0x5 (IPv4,DNS)\n           address    : 172.19.0.1\n";
+        assert_eq!(super::parse_scutil_nwi(out), vec!["192.168.1.5".parse::<std::net::Ipv4Addr>().unwrap()]);
+        // ifconfig：只收 en*
+        let out = "lo0: flags=8049<UP,LOOPBACK> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST> mtu 1500\n\tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\nutun4: flags=8051<UP,POINTOPOINT> mtu 9000\n\tinet 172.19.0.1 --> 172.19.0.2 netmask 0xfffffffc\n";
+        assert_eq!(super::parse_ifconfig_en(out), vec!["192.168.1.5".parse::<std::net::Ipv4Addr>().unwrap()]);
+        // Windows JSON：排除 HapFQ/wintun 网卡
+        let out = r#"[{"IPAddress":"192.168.1.5","InterfaceAlias":"Ethernet"},{"IPAddress":"172.19.0.1","InterfaceAlias":"HapFQ"},{"IPAddress":"10.0.0.2","InterfaceAlias":"singbox-tun"}]"#;
+        assert_eq!(super::parse_win_netip_json(out), vec!["192.168.1.5".parse::<std::net::Ipv4Addr>().unwrap()]);
+        // Linux ip addr：跳过 tun
+        let out = "2: eth0    inet 172.17.0.2/16 brd 172.17.255.255 scope global eth0\n3: tun0    inet 172.19.0.1/30 scope global tun0\n";
+        assert_eq!(super::parse_linux_ip_addr(out), vec!["172.17.0.2".parse::<std::net::Ipv4Addr>().unwrap()]);
+        // TUN 段识别
+        assert!(super::is_tun_ipv4("172.19.0.1".parse().unwrap()));
+        assert!(!super::is_tun_ipv4("172.19.0.5".parse().unwrap()));
+        assert!(!super::is_tun_ipv4("192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
     fn backup_export_excludes_account_and_restore_validates() {
         let mut st = hapfq_core::state::State::new();
         st.account = Some(hapfq_core::state::Account {
@@ -4858,5 +6871,160 @@ mod tests {
         let st = hapfq_core::state::State::new();
         assert!(super::resolve_share_node(&st, "auto:sub:1").is_err());
         assert!(super::resolve_share_node(&st, "server:1").is_err());
+    }
+
+    #[test]
+    fn ui_bind_addr_selection() {
+        // 默认只监听本机；开局域网开关绑 0.0.0.0；环境变量优先且空串不算覆盖
+        assert_eq!(super::ui_bind_addr(None, false), "127.0.0.1:2017");
+        assert_eq!(super::ui_bind_addr(None, true), "0.0.0.0:2017");
+        assert_eq!(super::ui_bind_addr(Some("127.0.0.1:9999"), true), "127.0.0.1:9999");
+        assert_eq!(super::ui_bind_addr(Some("  "), false), "127.0.0.1:2017");
+        // HAPFQ_ADDR 不合法（无法解析/端口 0）：回退默认 127.0.0.1:2017 并报错误，不 panic
+        let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true);
+        assert_eq!(a, "127.0.0.1:2017");
+        assert!(!ov);
+        assert!(err.is_some());
+        let (a, ov, err) = super::resolve_bind_addr(Some("127.0.0.1:0"), false);
+        assert_eq!(a, "127.0.0.1:2017");
+        assert!(!ov);
+        assert!(err.is_some());
+        let (a, ov, err) = super::resolve_bind_addr(Some("0.0.0.0:9999"), false);
+        assert_eq!(a, "0.0.0.0:9999");
+        assert!(ov);
+        assert!(err.is_none());
+        let (a, ov, _) = super::resolve_bind_addr(None, true);
+        assert_eq!(a, "0.0.0.0:2017");
+        assert!(!ov);
+        assert!(!super::bind_is_lan("127.0.0.1:2017"));
+        assert!(super::bind_is_lan("0.0.0.0:2017"));
+        assert!(super::bind_is_lan("192.168.1.5:2017"));
+    }
+
+    #[test]
+    fn registration_only_from_loopback() {
+        use std::net::IpAddr;
+        assert!(super::registration_allowed("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(super::registration_allowed("::1".parse::<IpAddr>().unwrap()));
+        assert!(super::registration_allowed("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!super::registration_allowed("192.168.1.20".parse::<IpAddr>().unwrap()));
+        assert!(!super::registration_allowed("10.0.0.5".parse::<IpAddr>().unwrap()));
+        assert!(!super::registration_allowed("8.8.8.8".parse::<IpAddr>().unwrap()));
+    }
+
+    #[test]
+    fn speedtest_and_update_due() {
+        assert!(!super::speedtest_due(0, 0, 1_000_000));
+        assert!(super::speedtest_due(6, 0, 1_000_000));
+        assert!(!super::speedtest_due(6, 1_000_000, 1_000_000 + 3600));
+        assert!(super::speedtest_due(6, 1_000_000, 1_000_000 + 6 * 3600));
+        assert!(super::update_check_due(0, 0, 100));
+        assert!(!super::update_check_due(1000, 1000, 1000 + 3600));
+        assert!(super::update_check_due(1000, 1000, 1000 + 24 * 3600));
+        // 失败退避：成功已过期但 1 小时内刚尝试过 -> 不到期；尝试也过期 -> 到期
+        assert!(!super::update_check_due(0, 1000, 1000 + 600));
+        assert!(super::update_check_due(0, 1000, 1000 + 3600));
+        // 时钟回拨（时间戳在未来）-> 到期，不冻结
+        assert!(super::update_check_due(5000, 5000, 1000));
+    }
+
+    #[test]
+    fn version_compare_semver() {
+        assert!(super::version_newer("v1.8.0", "1.7.3"));
+        assert!(super::version_newer("1.8.0", "v1.7.3"));
+        assert!(!super::version_newer("v1.7.3", "1.7.3"));
+        assert!(!super::version_newer("v1.7.2", "1.7.3"));
+        assert!(super::version_newer("v1.10.0", "1.9.9"));
+        // 预发布：正式版大于同号预发布；预发布逐段比较
+        assert!(super::version_newer("v1.8.0", "1.8.0-beta.1"));
+        assert!(!super::version_newer("v1.8.0-beta.1", "1.8.0"));
+        assert!(super::version_newer("v1.8.0-beta.2", "1.8.0-beta.1"));
+        assert!(super::version_newer("v1.8.0-rc.1", "1.8.0-beta.9"));
+        // 构建元数据忽略；非法版本不判新
+        assert!(!super::version_newer("v1.7.3+build5", "1.7.3"));
+        assert!(!super::version_newer("not-a-version", "1.7.3"));
+        assert!(!super::version_newer("v1.8.0", "junk"));
+        // 大写 V 前缀同样剥离
+        assert!(super::version_newer("V1.8.1", "1.8.0"));
+    }
+
+    #[test]
+    fn redact_sensitive_covers_credentials() {
+        let log = concat!(
+            "subscription fetch via proxy: https://panel.example.com/api/sub?token=SECRETTOKEN123&x=1\n",
+            "imported vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.2.3.4:443?security=tls#node\n",
+            "{\"password\":\"hunter2\",\"token\":\"abc123\",\"uuid\":\"b831381d-6324-4d53-ad4f-8cda48b30811\"}\n",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload\n",
+            "node SG-01 connected, latency 120ms\n",
+        );
+        let out = super::redact_sensitive(log);
+        for secret in ["SECRETTOKEN123", "b831381d-6324-4d53-ad4f-8cda48b30811", "hunter2", "abc123", "eyJhbGciOiJIUzI1NiJ9"] {
+            assert!(!out.contains(secret), "泄漏: {secret}\n{out}");
+        }
+        // 非敏感内容保留
+        assert!(out.contains("node SG-01 connected, latency 120ms"));
+        assert!(out.contains("panel.example.com"));
+    }
+
+    #[test]
+    fn redact_audit_cases() {
+        // 路径型订阅 token：已知订阅地址整串抹除
+        let addrs = vec!["https://panel.example.com/SECRETTOKEN123/sub".to_string()];
+        let out = super::redact_sensitive_with("fetch https://panel.example.com/SECRETTOKEN123/sub ok", &addrs);
+        assert!(!out.contains("SECRETTOKEN123"), "{out}");
+        // URL userinfo 抹除、主机保留
+        let out = super::redact_sensitive("GET https://user:p4ssw0rd@panel.example.com/sub?code=ABC123&sign=SIG456&x=1");
+        assert!(!out.contains("p4ssw0rd") && !out.contains("ABC123") && !out.contains("SIG456"), "{out}");
+        assert!(out.contains("panel.example.com"), "{out}");
+        // juicity 链接整段抹除（大小写不敏感 scheme）
+        let out = super::redact_sensitive("node JUICITY://uuid:pw@ju.example.com:8443#n1 and juicity://uuid:pw@ju.example.com:8443");
+        assert!(!out.contains("ju.example.com"), "{out}");
+        // private_key / secretKey 后缀形态 / cookie
+        let out = super::redact_sensitive("{\"private_key\":\"PRIVKEY1\",\"secretKey\":\"SK2\",\"cookie\":\"CK3\"} pre_shared_key=PSK4 shortid=SID5");
+        for secret in ["PRIVKEY1", "SK2", "CK3", "PSK4", "SID5"] {
+            assert!(!out.contains(secret), "泄漏 {secret}: {out}");
+        }
+        // 引号包裹的带空格密码抹到配对引号
+        let out = super::redact_sensitive("{\"password\":\"my pass phrase\",\"name\":\"keepme\"}");
+        assert!(!out.contains("my pass phrase") && !out.contains("pass phrase"), "{out}");
+        assert!(out.contains("keepme"), "{out}");
+        // İ 字符：ASCII 字节扫描不 panic 且正确脱敏
+        let out = super::redact_sensitive("İSTANBUL node password=hunter2 done");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("İSTANBUL"), "{out}");
+        // accepted 行：目标域名与来源 IP 掩码，出站标签与端口保留
+        let out = super::redact_core_line("[Info] proxy/socks: TCP 192.168.1.20:54321 accepted tcp:secret.example.com:443 [proxy]");
+        assert!(!out.contains("secret.example.com") && !out.contains("192.168.1.20"), "{out}");
+        assert!(out.contains("[proxy]") && out.contains(":443"), "{out}");
+        // 非 accepted 行只掩私网 IP，公网 IP 保留
+        let out = super::redact_core_line("dial 8.8.8.8:53 via 10.0.0.5 ok");
+        assert!(out.contains("8.8.8.8") && !out.contains("10.0.0.5"), "{out}");
+        // sing-box connection to 行掩域名保留标签
+        let out = super::redact_core_line("INFO outbound/vless[proxy]: outbound connection to hidden.example.com:443");
+        assert!(!out.contains("hidden.example.com") && out.contains("[proxy]"), "{out}");
+    }
+
+    #[test]
+    fn login_lockout_and_origin_check() {
+        use std::collections::HashMap;
+        use std::net::IpAddr;
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let mut map: HashMap<IpAddr, (u32, i64)> = HashMap::new();
+        for _ in 0..4 {
+            assert!(super::register_login_failure(&mut map, ip, 1000).is_none());
+        }
+        assert_eq!(super::register_login_failure(&mut map, ip, 1000), Some(60));
+        assert_eq!(super::login_locked_remaining(&map, ip, 1030), Some(30));
+        assert_eq!(super::login_locked_remaining(&map, ip, 1061), None);
+        // Origin/Host 一致性
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(axum::http::header::HOST, "127.0.0.1:2017".parse().unwrap());
+        assert!(super::origin_host_ok(&h)); // 无 Origin 放行
+        h.insert(axum::http::header::ORIGIN, "http://127.0.0.1:2017".parse().unwrap());
+        assert!(super::origin_host_ok(&h));
+        h.insert(axum::http::header::ORIGIN, "http://evil.example.com".parse().unwrap());
+        assert!(!super::origin_host_ok(&h));
+        h.insert(axum::http::header::ORIGIN, "null".parse().unwrap());
+        assert!(!super::origin_host_ok(&h));
     }
 }

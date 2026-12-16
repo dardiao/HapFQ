@@ -102,10 +102,68 @@ pub async fn http_ping(node: &Node, core_path: &Path, test_url: &str, timeout: D
     run_temp_core(cfg, core_path, port, test_url, timeout).await
 }
 
+/// Juicity 真测速：先拉临时 juicity-client（本地 socks），再经链式 socks 节点
+/// 用临时 Xray 测完整链路。server_addr 由调用方预解析（域名解析失败时传原域名）。
+pub async fn http_ping_juicity(node: &Node, juicity_path: &Path, xray_path: &Path, server_addr: &str, test_url: &str, timeout: Duration) -> Result<Duration> {
+    let chain_port = free_port()?;
+    let cfg = crate::juicity::juicity_client_config(node, chain_port, server_addr);
+    let cfg_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.json"));
+    let log_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.log"));
+    std::fs::write(&cfg_path, cfg.to_string())?;
+    let log_file = std::fs::File::create(&log_path)?;
+    let mut client = tokio::process::Command::new(juicity_path)
+        .args(["run", "-c"])
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(log_file)
+        .spawn()?;
+    // 等 juicity 本地 socks 就绪（QUIC 握手在首个连接时才发生，这里只等监听）
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", chain_port)).await.is_ok() {
+            ready = true;
+            break;
+        }
+        if let Ok(Some(status)) = client.try_wait() {
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&cfg_path);
+            let _ = std::fs::remove_file(&log_path);
+            return Err(anyhow!("juicity-client 提前退出: {status} | {tail}"));
+        }
+        if Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let result = if ready {
+        let chained = Node {
+            name: node.name.clone(),
+            protocol: crate::node::Protocol::Socks,
+            address: "127.0.0.1".into(),
+            port: chain_port,
+            ..Default::default()
+        };
+        http_ping(&chained, xray_path, test_url, timeout).await
+    } else {
+        Err(anyhow!("juicity-client 本地 socks 5s 未就绪"))
+    };
+    let _ = client.kill().await;
+    let _ = std::fs::remove_file(&cfg_path);
+    let _ = std::fs::remove_file(&log_path);
+    result
+}
+
 /// 拉起临时核心（xray 与 sing-box 都是 `run -c`）测一次延迟，测完杀掉并清临时文件
 async fn run_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16, test_url: &str, timeout: Duration) -> Result<Duration> {
-    let cfg_path = std::env::temp_dir().join(format!("hapfq-ping-{port}.json"));
-    let log_path = std::env::temp_dir().join(format!("hapfq-ping-{port}.log"));
+    // 临时文件名带随机后缀：free_port 释放后可能被并发测速复用同端口，
+    // 只按端口命名会让两个临时核心互相覆盖配置/日志
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let uniq = format!("{}-{}-{}", std::process::id(), nanos, seq);
+    let cfg_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.json"));
+    let log_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.log"));
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
     let mut child = tokio::process::Command::new(core_path)
@@ -113,6 +171,8 @@ async fn run_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16, test
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
+        // 测速任务被取消时临时核心随句柄一起死，不留孤儿占端口
+        .kill_on_drop(true)
         .spawn()?;
     let result = http_ping_inner(&mut child, port, test_url, timeout).await;
     let _ = child.kill().await;

@@ -245,7 +245,8 @@ impl Node {
     /// 核心选择：anytls/hysteria2/tuic 只有 sing-box 支持，走 sing-box；
     /// 其余走 Xray（xhttp 传输只有 Xray 支持，必须走 Xray）。
     /// WireGuard 两边都支持，归 Xray 家族（链式 TUN 可用）。
-    /// juicity 两边都未接入，启动时明确报错。
+    /// juicity 经 juicity-client 链式转换成本地 socks 节点（juicity.rs），
+    /// 家族中立：单节点归 Xray 家族，自动组两家族都可入候选。
     pub fn uses_singbox(&self) -> bool {
         matches!(self.protocol, Protocol::Anytls | Protocol::Hysteria2 | Protocol::Tuic)
     }
