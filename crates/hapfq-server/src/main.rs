@@ -3593,16 +3593,36 @@ fn router(app: Shared) -> Router {
 
 
 /// 紧急恢复（`hapfq rescue`）：页面打不开时命令行一键停 TUN、停核心、关系统代理，恢复直连。
+/// 每步都验证后再报结果，不无条件打 ✓。
 fn rescue() {
-    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
-    match helper::stop() {
-        Ok(()) => println!("✓ TUN 已停（helper 已确认）"),
-        Err(e) => println!("· TUN 停止未确认（{e}）；若仍断网，执行 sudo pkill -f hapfq-sing-box"),
+    fn pgrep(pat: &str) -> bool {
+        std::process::Command::new("pgrep").args(["-f", pat]).stdout(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     }
+    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    // 1) TUN：先经 helper 正规停；复查 root 的 sing-box 还在则 sudo 终止
+    let _ = helper::stop();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if pgrep("hapfq-sing-box") {
+        println!("· TUN sing-box 仍在运行（helper 可能已死），用 sudo 终止…");
+        let _ = std::process::Command::new("sudo").args(["pkill", "-f", "hapfq-sing-box"]).status();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if pgrep("hapfq-sing-box") {
+        println!("✗ TUN sing-box 仍在：请手动执行 sudo pkill -9 -f hapfq-sing-box");
+    } else {
+        println!("✓ TUN 已停（进程复查通过）");
+    }
+    // 2) 核心进程
     for pat in [".hapfq/xray", ".hapfq/sing-box"] {
         let _ = std::process::Command::new("pkill").args(["-f", pat]).status();
     }
-    println!("✓ 核心进程已清理");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if pgrep(".hapfq/xray") || pgrep(".hapfq/sing-box") {
+        println!("✗ 核心进程仍在：请手动 pkill -9 -f .hapfq/xray");
+    } else {
+        println!("✓ 核心进程已清理（复查通过）");
+    }
+    // 3) 系统代理：关完读回确认
     let services = std::process::Command::new("networksetup").arg("-listallnetworkservices").output()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().trim_start_matches('*').trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -3610,8 +3630,25 @@ fn rescue() {
     for cmd in sysproxy_commands(&services, &ports, false, "rule") {
         let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
     }
-    println!("✓ 系统代理已关（{} 个网络服务）", services.len());
-    println!("完成。现在应可直连上网；守护未运行时执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist");
+    let still_on = services.iter().any(|svc| {
+        std::process::Command::new("networksetup").args(["-getsocksfirewallproxy", svc]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Enabled: Yes")).unwrap_or(false)
+    });
+    if still_on {
+        println!("✗ 系统代理仍开启（可能需要管理员权限）：请在系统设置里手动关闭，或 sudo 运行本命令");
+    } else {
+        println!("✓ 系统代理已关（读回确认，{} 个网络服务）", services.len());
+    }
+    // 4) 连通自检（等守护看门狗对账后再测）
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let code = std::process::Command::new("curl").args(["-s", "--max-time", "5", "https://www.baidu.com", "-o", "/dev/null", "-w", "%{http_code}"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if code == "200" {
+        println!("✓ 直连自检：百度 200，网络已恢复");
+    } else {
+        println!("✗ 直连自检未通（百度返回 {code}）：检查 Wi-Fi/网线，或重启 Mac 后再试");
+    }
+    println!("守护未运行时执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist");
 }
 
 #[tokio::main]

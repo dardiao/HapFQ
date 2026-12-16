@@ -1,16 +1,32 @@
 #!/bin/sh
 set -e
 APP=/usr/local/hapfq
-# 先停 TUN 再覆盖二进制：运行中覆盖 sing-box 会让 TUN 路由变孤儿、全机断网
+LOG=/tmp/hapfq-install.log
+exec >>"$LOG" 2>&1
+echo "== hapfq postinstall $(date) =="
+# 先经 helper socket 正规停 TUN（helper 会等 sing-box 退出、路由正常回收），再停 helper
+if [ -S /var/run/hapfq-helper.sock ]; then
+  printf '{"cmd":"stop"}\n' | nc -U /var/run/hapfq-helper.sock >/dev/null 2>&1 || true
+fi
 launchctl bootout system/com.hapfq.helper 2>/dev/null || true
-pkill -f hapfq-sing-box 2>/dev/null || true
-sleep 1
-# TUN helper（与页面一键安装同布局）
+# 等 TUN sing-box 真退出（看门狗回收最长约 3 秒），超时才强杀
+i=0
+while pgrep -f hapfq-sing-box >/dev/null 2>&1 && [ $i -lt 25 ]; do
+  sleep 0.2
+  i=$((i+1))
+done
+if pgrep -f hapfq-sing-box >/dev/null 2>&1; then
+  pkill -9 -f hapfq-sing-box 2>/dev/null || true
+  sleep 0.5
+fi
+# TUN helper（与页面一键安装同布局）；二进制先 cp 到临时名再 mv 原子改名，运行中也不会写坏
 mkdir -p /Library/PrivilegedHelperTools
-cp "$APP/hapfq" /Library/PrivilegedHelperTools/com.hapfq.helper
-cp "$APP/sing-box" /Library/PrivilegedHelperTools/hapfq-sing-box
-chmod 755 /Library/PrivilegedHelperTools/com.hapfq.helper /Library/PrivilegedHelperTools/hapfq-sing-box
-xattr -dr com.apple.quarantine /Library/PrivilegedHelperTools/hapfq-sing-box /Library/PrivilegedHelperTools/com.hapfq.helper 2>/dev/null || true
+cp "$APP/hapfq" /Library/PrivilegedHelperTools/com.hapfq.helper.new
+cp "$APP/sing-box" /Library/PrivilegedHelperTools/hapfq-sing-box.new
+chmod 755 /Library/PrivilegedHelperTools/com.hapfq.helper.new /Library/PrivilegedHelperTools/hapfq-sing-box.new
+xattr -dr com.apple.quarantine /Library/PrivilegedHelperTools/hapfq-sing-box.new /Library/PrivilegedHelperTools/com.hapfq.helper.new 2>/dev/null || true
+mv /Library/PrivilegedHelperTools/com.hapfq.helper.new /Library/PrivilegedHelperTools/com.hapfq.helper
+mv /Library/PrivilegedHelperTools/hapfq-sing-box.new /Library/PrivilegedHelperTools/hapfq-sing-box
 cat > /Library/LaunchDaemons/com.hapfq.helper.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -22,7 +38,6 @@ cat > /Library/LaunchDaemons/com.hapfq.helper.plist <<'PLIST'
 <key>StandardErrorPath</key><string>/var/log/hapfq-helper.log</string>
 </dict></plist>
 PLIST
-launchctl bootout system/com.hapfq.helper 2>/dev/null || true
 launchctl bootstrap system /Library/LaunchDaemons/com.hapfq.helper.plist || true
 # 守护 LaunchAgent（每用户登录自启，数据目录 ~/.hapfq）
 cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
@@ -45,14 +60,32 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   USER_HOME=$(eval echo "~$CONSOLE_USER")
   rm -f "$USER_HOME/Library/LaunchAgents/com.hapfq.plist"
   launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
+  # bootout 是异步的：等 2017 端口释放再 bootstrap，避免新守护撞 AddrInUse
+  i=0
+  while lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1 && [ $i -lt 25 ]; do
+    sleep 0.2
+    i=$((i+1))
+  done
   launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
-  sleep 2
-  if ! curl -s --max-time 2 http://127.0.0.1:2017/api/version >/dev/null 2>&1; then
-    launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
-    sleep 1
-    launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
-    sleep 2
+  # 按包内 VERSION 校验新守护真的起来了（只看有响应可能验到旧守护）
+  EXPECTED=$(cat "$APP/VERSION" 2>/dev/null || echo "")
+  OK=""
+  i=0
+  while [ $i -lt 20 ]; do
+    sleep 0.5
+    RESP=$(curl -s --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "")
+    case "$RESP" in
+      *'"version":"'"$EXPECTED"'"'*) OK=1; break ;;
+    esac
+    i=$((i+1))
+  done
+  if [ -n "$OK" ]; then
+    echo "daemon $EXPECTED up"
+    launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+  else
+    echo "WARN: daemon $EXPECTED not verified in 10s; resp=$RESP"
+    echo "手动恢复: launchctl bootstrap gui/$UID_NUM /Library/LaunchAgents/com.hapfq.plist"
   fi
-  launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
 fi
+echo "== postinstall done =="
 exit 0

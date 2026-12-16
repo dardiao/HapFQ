@@ -59,6 +59,7 @@ mkdir -p "$PKGROOT/usr/local/hapfq"
 # cp -X 不复制扩展属性：com.apple.provenance 等属性 xattr 删不掉，pkgbuild 写入时会报 write: Permission denied
 cp -R -X "$STAGE"/* "$PKGROOT/usr/local/hapfq/"
 cp -X packaging/macos/uninstall.sh "$PKGROOT/usr/local/hapfq/"
+echo "$VERSION" > "$PKGROOT/usr/local/hapfq/VERSION"
 chmod +x "$PKGROOT/usr/local/hapfq/uninstall.sh"
 # 去掉隔离等扩展属性，避免 pkgbuild 写属性时报 write: Permission denied
 xattr -cr "$PKGROOT" 2>/dev/null || true

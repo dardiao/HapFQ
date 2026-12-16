@@ -177,12 +177,16 @@ impl HelperState {
         self.child = Some(child);
         // 看门狗：helper 若被强杀/崩溃，sing-box 子进程会成孤儿占着路由；
         // 看门狗发现 helper 不在了就终止 sing-box 让它恢复路由后退出
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe)
-                .args(["tun-watchdog", &child_pid.to_string(), &std::process::id().to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+        // 看门狗起不来就宁可报错停掉子进程：无看门狗裸奔时 helper 一死 sing-box 成孤儿占路由
+        let exe = std::env::current_exe().map_err(|e| format!("看门狗启动失败（取自身路径）: {e}"))?;
+        if let Err(e) = Command::new(exe)
+            .args(["tun-watchdog", &child_pid.to_string(), &std::process::id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.stop();
+            return Err(format!("看门狗启动失败，已停 TUN: {e}"));
         }
         Ok(())
     }
