@@ -674,7 +674,10 @@ mod tests {
     use crate::node::Protocol;
 
     fn rules_dir_with(files: &[&str]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("raya-sb-test-{}-{}", std::process::id(), files.len() * 7 + files.first().map(|f| f.len()).unwrap_or(0)));
+        // 每次调用独立目录：并行测试共用目录会互相截断假 .srs 文件，probe 读到半成品判无效
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hapfq-sb-test-{}-{}", std::process::id(), n));
         let _ = std::fs::create_dir_all(&dir);
         for f in files {
             // 带 SRS 魔数的假规则集（probe_rulesets 按魔数+长度校验，残缺文件应被判无效）
