@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
 APP=/usr/local/hapfq
+# 先停 TUN 再覆盖二进制：运行中覆盖 sing-box 会让 TUN 路由变孤儿、全机断网
+launchctl bootout system/com.hapfq.helper 2>/dev/null || true
+pkill -f hapfq-sing-box 2>/dev/null || true
+sleep 1
 # TUN helper（与页面一键安装同布局）
 mkdir -p /Library/PrivilegedHelperTools
 cp "$APP/hapfq" /Library/PrivilegedHelperTools/com.hapfq.helper
@@ -43,6 +47,12 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
   launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
   sleep 2
+  if ! curl -s --max-time 2 http://127.0.0.1:2017/api/version >/dev/null 2>&1; then
+    launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
+    sleep 1
+    launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
+    sleep 2
+  fi
   launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
 fi
 exit 0

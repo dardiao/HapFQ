@@ -3591,8 +3591,35 @@ fn router(app: Shared) -> Router {
         .with_state(app)
 }
 
+
+/// 紧急恢复（`hapfq rescue`）：页面打不开时命令行一键停 TUN、停核心、关系统代理，恢复直连。
+fn rescue() {
+    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    match helper::stop() {
+        Ok(()) => println!("✓ TUN 已停（helper 已确认）"),
+        Err(e) => println!("· TUN 停止未确认（{e}）；若仍断网，执行 sudo pkill -f hapfq-sing-box"),
+    }
+    for pat in [".hapfq/xray", ".hapfq/sing-box"] {
+        let _ = std::process::Command::new("pkill").args(["-f", pat]).status();
+    }
+    println!("✓ 核心进程已清理");
+    let services = std::process::Command::new("networksetup").arg("-listallnetworkservices").output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().trim_start_matches('*').trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let ports = Ports::default();
+    for cmd in sysproxy_commands(&services, &ports, false, "rule") {
+        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
+    }
+    println!("✓ 系统代理已关（{} 个网络服务）", services.len());
+    println!("完成。现在应可直连上网；守护未运行时执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist");
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("rescue") {
+        rescue();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("tun-helper") {
         helper::run_helper().expect("tun-helper failed");
         return;

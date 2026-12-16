@@ -300,7 +300,7 @@ async function login(){try{const d=await api('login',{method:'POST',body:JSON.st
 async function register(){try{await api('account',{method:'POST',body:JSON.stringify({username:$('u').value,password:$('p').value})});$('loginMsg').textContent='注册成功，点登录';}catch(e){$('loginMsg').textContent=e.message}}
 function fmtInfo(info){if(!info)return '';const m={};info.split(';').forEach(kv=>{const [k,v]=kv.trim().split('=');if(k)m[k]=+v;});const gb=n=>n?(n/1073741824).toFixed(1)+'GB':'';let s='';if(m.total)s+=`流量 ${gb((m.upload||0)+(m.download||0))} / ${gb(m.total)}`;if(m.expire)s+=(s?' · ':'')+'到期 '+new Date(m.expire*1000).toLocaleDateString();return s;}
 function latMs(s){if(!s||s==='timeout')return null;const n=parseInt(s);return isNaN(n)?null:n;}
-function bestLat(n){const h=latMs(n.httpLatency),t=latMs(n.pingLatency);if(h!==null)return{ms:h};if(t!==null)return{ms:t};if(n.httpLatency==='timeout'||n.pingLatency==='timeout')return{ms:null};return null;}
+function bestLat(n){if(n.httpLatency==='timeout')return{ms:null};const h=latMs(n.httpLatency);if(h!==null)return{ms:h};if(n.pingLatency==='timeout')return{ms:null};const t=latMs(n.pingLatency);if(t!==null)return{ms:t};return null;}
 function latHtml(n){const b=bestLat(n);if(!b)return '<span class="lat none">未测速</span>';if(b.ms===null)return '<span class="lat bad">timeout</span>';const c=b.ms<=200?'good':b.ms<=500?'mid':'bad';return `<span class="lat ${c}">${b.ms}ms</span>`;}
 function esc(s){return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function connInfo(){return (stateData&&stateData.connectedServer&&stateData.connectedServer[0])||null;}
@@ -324,8 +324,9 @@ function sortNodes(list){const mode=$('sortSel').value;const arr=[...list];
  return arr;}
 function sortByLatency(){if($('sortSel').value==='latency')latDesc=!latDesc;else{$('sortSel').value='latency';latDesc=false;syncCselLabels();}renderNodes();}
 function filterNodes(list){const q=$('search').value.trim().toLowerCase();const hideT=$('hideTimeout').checked;
+ const cs=connInfo();const keep=new Set();if(cs){if(cs.locator)keep.add(cs.locator);if(cs.autoCurrent&&cs.autoCurrent.locator)keep.add(cs.autoCurrent.locator);}
  return list.filter(n=>{if(q&&!(n.name.toLowerCase().includes(q)||(n.address||'').toLowerCase().includes(q)))return false;
-  if(hideT){if(n.httpLatency==='timeout')return false;if(!n.httpLatency&&n.pingLatency==='timeout')return false;}return true;});}
+  if(hideT&&!keep.has(n.locator)){if(n.httpLatency==='timeout')return false;if(!n.httpLatency&&n.pingLatency==='timeout')return false;}return true;});}
 function hostOf(n){const a=n.address||'';if(n.port&&a.endsWith(':'+n.port))return a.slice(0,a.length-String(n.port).length-1);return a;}
 function latCell(n){const h=n.httpLatency,t=n.pingLatency;
  const line=(label,v)=>{if(!v)return '';if(v==='timeout')return `<div><span class="mini">${label}</span> <span class="lat bad" style="font-size:12px">timeout</span></div>`;const ms=latMs(v);const c=ms===null?'bad':ms<=200?'good':ms<=500?'mid':'bad';return `<div><span class="mini">${label}</span> <span class="lat ${c}" style="font-size:12px">${esc(v)}</span></div>`;};
