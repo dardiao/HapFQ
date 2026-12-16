@@ -369,17 +369,6 @@ fn win_running() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn win_task_exists() -> bool {
-    Command::new("schtasks")
-        .args(["/Query", "/TN", TUN_TASK])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
 fn win_call(req: Value) -> Result<Value, String> {
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("status") => {
@@ -507,7 +496,10 @@ pub fn run_tun_run() -> anyhow::Result<()> {
 /// Windows TUN 任务是否存在（守护侧 installed 判定）
 #[cfg(target_os = "windows")]
 pub fn win_installed() -> bool {
-    win_task_exists() && singbox_path().exists()
+    // 不能靠 schtasks /Query 判断：SYSTEM 建的任务默认安全描述符拒绝普通用户查询
+    // （守护以普通用户运行，查到的是「拒绝访问」，会误判未安装）。改查安装脚本
+    // 落盘的文件；任务本身的可运行性由任务 XML 的 SecurityDescriptor 保证。
+    helper_dir().join("helper-version.txt").exists() && singbox_path().exists()
 }
 
 pub fn installed() -> bool {

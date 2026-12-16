@@ -61,6 +61,7 @@ Windows 安装：从 GitHub Releases 下载 `HapFQ-<版本>-windows-x86_64-setup
 
 ## 更新日志
 
+- 1.6.2：Windows 真机验收修正——TUN 计划任务加普通用户可运行的安全描述符（SYSTEM 建的任务默认拒绝普通用户查询/运行，守护误判未安装）、安装检测改查落盘文件、UAC 验证等待延长到 60 秒、紧急恢复命令按平台显示（Windows 显示 hapfq.exe 路径）
 - 1.6.1：Windows 打包审计修正——TUN 计划任务改 XML 创建（避开中文系统 schtasks 日期格式与引号坑、取消默认 72 小时执行上限）、重开 TUN 先停旧实例、卸载与覆盖安装时清理指向 HapFQ 的系统代理、装完等守护监听就绪再打开页面、CI 增加 Inno Setup 与简体中文语言文件兜底
 - 1.6.0：恢复 Windows x86_64 完整支持——系统代理（注册表 + WinINet 刷新）、TUN（计划任务 + wintun，tun-run 子命令）、登录自启、rescue 命令 Windows 版；CI 增加 windows-2025 构建（Inno Setup 安装包 + portable zip）与 workflow_dispatch 手动验证触发；macOS 行为不变
 - 1.5.18：页面每 5 秒轮询状态，外部停核（rescue/核心异常退出）后 TUN 与核心显示自动跟上，不再停留在旧状态
