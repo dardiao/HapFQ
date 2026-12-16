@@ -89,14 +89,14 @@ table.nodes tr.autorow td.alias{color:var(--accent)}
 #logPanel{background:#fff;border:1px solid var(--border);border-radius:12px;margin:12px 0;padding:10px 14px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
 #logPanel pre{margin:8px 0 2px}
 #statusBar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:#0f172a;color:#e2e8f0;display:flex;gap:0;align-items:center;padding:6px 10px;font-size:12.5px;flex-wrap:wrap;border-top:1px solid #1e293b}
-#statusBar .sb{display:flex;gap:6px;align-items:center;white-space:nowrap;padding:2px 12px;border-right:1px solid #1e293b}
+#statusBar .sb{display:flex;gap:6px;align-items:center;white-space:nowrap;padding:2px 12px;border-right:1px solid #334155}
 #statusBar .sb:last-child{border-right:0}
 #statusBar button{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:0 10px;height:26px;font-size:12px}
 #statusBar button:hover{background:#273449;border-color:#475569}
 #statusBar button.on{background:#14532d;border-color:#166534;color:#bbf7d0}
 #statusBar select{width:auto;background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:4px 6px;font-size:12px}
 #statusBar .dim{color:#94a3b8}
-#sbNode{max-width:340px;overflow:hidden;text-overflow:ellipsis}
+#sbNode{flex:1 1 auto;min-width:220px}
 #sbTraffic{font-variant-numeric:tabular-nums}
 body{padding-bottom:46px;overflow-x:hidden}
 .chevbtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border:0;border-radius:50%;background:none;color:#64748b;cursor:pointer;padding:0;transition:background .12s,color .12s}
@@ -219,6 +219,10 @@ body{padding-bottom:46px;overflow-x:hidden}
 <p class="row"><span class="flabel">订阅自动更新</span><select id="subAutoMode" style="width:auto"><option value="autoUpdate">开启</option><option value="notAutoUpdate">关闭</option></select>
 间隔 <select id="subAutoInterval" style="width:auto"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select>
 <button onclick="saveSubAuto()">保存</button> <button class="ghost" onclick="updateAllSubs()">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p></div>
+<div class="card"><h3>紧急恢复</h3>
+<p class="row"><span class="muted">页面打不开、代理异常时，在终端执行下面这条命令：一键停 TUN、停核心、关系统代理并自检直连。</span></p>
+<p class="row"><code id="rescueCmd" style="background:#0f172a;color:#e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
+<button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p></div>
 <div class="card"><h3>高级设置</h3>
 <p class="row"><span class="flabel">日志等级</span><select id="advLogLevel" style="width:auto"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select>
 <span class="flabel">节点探测 URL</span><input id="advProbeUrl" style="width:320px" placeholder="https://www.google.com/generate_204"></p>
@@ -421,14 +425,31 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  <tbody>${rows||'<tr><td colspan="10"><div class="empty">没有符合条件的节点</div></td></tr>'}</tbody></table></div>`
  :'<div class="card"><div class="empty">还没有节点，先在上方导入订阅或节点链接。</div></div>';
  const newTw=document.querySelector('.tablewrap');if(newTw){newTw.scrollTop=keepSt;newTw.scrollLeft=keepSl;}fitTable();
- const curNode=findNode(conn);
+ updateStatusBits(conn);
+}
+function updateStatusBits(conn){
+ const curNode=findNode(conn||connInfo());
  const autoName=(stateData.connectedServer&&stateData.connectedServer[0]&&stateData.connectedServer[0].name)||'';
  const exitTxt=autoExitText();
  const curTxt=autoName?('当前节点：'+autoName+(exitTxt?' · '+exitTxt:'')):(curNode?('当前节点：'+curNode.name):'未连接节点');
- $('sbNode').textContent=curTxt;
+ $('sbNode').textContent=curTxt;$('sbNode').title=curTxt;
  const pill=$('corePill');pill.textContent=stateData.running?'核心运行中':'核心未运行';pill.className='pill'+(stateData.running?' on':'');const sw=$('coreSwitch');if(sw&&!sw.disabled)sw.checked=!!stateData.running;
 }
+// 状态轮询：外部变化（rescue 停核、核心异常退出）也要反映到页面；运行状态翻转时全量刷新
+let lastRunning=null;
+async function pollStatus(){
+ if(!token)return;
+ try{
+  const d=await api('state');
+  const was=lastRunning;lastRunning=!!d.running;
+  stateData=d;
+  if(was!==null&&was!==lastRunning){refresh();return;}
+  updateStatusBits();loadTun();loadSysProxy();
+ }catch(e){}
+}
+setInterval(pollStatus,5000);
 let logOpen=true;
+function copyRescue(){const t=$('rescueCmd').textContent;const done=()=>{$('rescueMsg').textContent='已复制';};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(()=>{$('rescueMsg').textContent='复制失败，请手动选中复制';});}else{const r=document.createRange();r.selectNodeContents($('rescueCmd'));const sel=getSelection();sel.removeAllRanges();sel.addRange(r);try{document.execCommand('copy');done();}catch(e){$('rescueMsg').textContent='已选中，按 ⌘C 复制';}}}
 function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);fitTableSoon();}
 async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;}catch(e){}}
 function sbTunClick(){if(!tunState.installed){switchTab('settings');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
