@@ -56,18 +56,23 @@ echo "== [4/5] pkgbuild =="
 chmod +x packaging/macos/scripts/postinstall packaging/macos/uninstall.sh
 PKGROOT="$WORK/pkgroot"
 mkdir -p "$PKGROOT/usr/local/hapfq"
-cp -R "$STAGE"/* "$PKGROOT/usr/local/hapfq/"
-cp packaging/macos/uninstall.sh "$PKGROOT/usr/local/hapfq/"
+# cp -X 不复制扩展属性：com.apple.provenance 等属性 xattr 删不掉，pkgbuild 写入时会报 write: Permission denied
+cp -R -X "$STAGE"/* "$PKGROOT/usr/local/hapfq/"
+cp -X packaging/macos/uninstall.sh "$PKGROOT/usr/local/hapfq/"
 chmod +x "$PKGROOT/usr/local/hapfq/uninstall.sh"
 # 去掉隔离等扩展属性，避免 pkgbuild 写属性时报 write: Permission denied
-xattr -cr "$PKGROOT" packaging/macos/scripts 2>/dev/null || true
+xattr -cr "$PKGROOT" 2>/dev/null || true
+SCRIPTS="$WORK/scripts"
+mkdir -p "$SCRIPTS"
+cp -X packaging/macos/scripts/postinstall "$SCRIPTS/"
+chmod +x "$SCRIPTS/postinstall"
 PKG="$OUT_DIR/HapFQ-$VERSION-macos-$PKG_ARCH.pkg"
-pkgbuild --root "$PKGROOT" --scripts packaging/macos/scripts \
+pkgbuild --root "$PKGROOT" --scripts "$SCRIPTS" \
   --identifier com.hapfq --version "$VERSION" \
   --install-location / "$PKG"
 
 echo "== [5/5] 完成 =="
 ls -la "$PKG"
 echo "安装包在源码目录外：$PKG"
-echo "安装前先在页面停核心、关 TUN；双击安装包（未签名需右键打开放行）。"
+echo "双击安装包即可（未签名需右键打开放行）；安装脚本会自动停 TUN、拉起守护并打开页面。"
 echo "装完核对： curl -s http://127.0.0.1:2017/api/version"
