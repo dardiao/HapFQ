@@ -20,7 +20,7 @@ use hapfq_core::{
     setting::{Ports, Setting},
     singbox_gen::{add_tun_inbound, generate_singbox, generate_singbox_auto, generate_singbox_tun_chain, CLASH_API_PORT},
     state::{data_dir, load_state, save_state, Account, OutboundGroup, State, Subscription},
-    subscription::parse_subscription_report,
+    subscription::{dedupe_nodes, filter_nodes, parse_subscription_report},
     xray_gen::{generate_xray, generate_xray_auto, stats_api_port},
 };
 use serde::Deserialize;
@@ -320,7 +320,9 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
         parse_rules(&custom_rules_text).map_err(|e| format!("customRulesText 规则校验失败: {e}"))?;
     }
     let setting: Setting = serde_json::from_value(v["setting"].clone()).map_err(|e| format!("setting 格式错误: {e}"))?;
+    setting.dns_hosts_entries().map_err(|e| format!("备份里的 DNS hosts 不合法: {e}"))?;
     let ports: Ports = serde_json::from_value(v["ports"].clone()).map_err(|e| format!("ports 格式错误: {e}"))?;
+    ports.validate().map_err(|e| format!("备份里的端口不合法: {e}"))?;
     let outbounds: Vec<OutboundGroup> =
         serde_json::from_value(v["outbounds"].clone()).map_err(|e| format!("outbounds 格式错误: {e}"))?;
     let connected = v["connected"].as_str().map(|s| s.to_string());
@@ -653,6 +655,10 @@ fn is_subscription_url(text: &str) -> bool {
 }
 
 fn import_response(st: &State, imported: usize, skipped: &[String], kind: &str, cleaned: usize) -> Response {
+    import_response_counts(st, imported, skipped, kind, cleaned, 0, 0)
+}
+
+fn import_response_counts(st: &State, imported: usize, skipped: &[String], kind: &str, cleaned: usize, deduped: usize, filtered: usize) -> Response {
     let mut v = state_value(st, false);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("imported".into(), json!(imported));
@@ -660,8 +666,25 @@ fn import_response(st: &State, imported: usize, skipped: &[String], kind: &str, 
         obj.insert("skippedCount".into(), json!(skipped.len()));
         obj.insert("importKind".into(), json!(kind));
         obj.insert("cleaned".into(), json!(cleaned));
+        obj.insert("deduped".into(), json!(deduped));
+        obj.insert("filtered".into(), json!(filtered));
     }
     ok(v)
+}
+
+/// 订阅节点入库前处理：先去重、再按订阅过滤关键词过滤。
+/// 过滤后为 0 而解析结果非空时报错（调用方保留旧列表，避免误操作清仓）。
+/// 返回 (入库节点, 去重去掉数, 过滤去掉数)。
+fn prepare_subscription_nodes(nodes: Vec<Node>, include: &str, exclude: &str) -> Result<(Vec<Node>, usize, usize), String> {
+    let parsed = nodes.len();
+    let (nodes, deduped) = dedupe_nodes(nodes);
+    let (nodes, filtered) = filter_nodes(nodes, include, exclude);
+    if nodes.is_empty() && parsed > 0 {
+        return Err(format!(
+            "过滤后节点数为 0（解析 {parsed} 个、去重去掉 {deduped} 个、过滤去掉 {filtered} 个），已保留旧节点列表，请检查过滤关键词"
+        ));
+    }
+    Ok((nodes, deduped, filtered))
 }
 
 async fn post_import(AxState(app): AxState<Shared>, Json(b): Json<ImportBody>) -> Response {
@@ -684,8 +707,19 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                 if nodes.is_empty() {
                     return fail(format!("订阅里没有可解析的节点（跳过 {} 条：{}）", skipped.len(), skipped.first().cloned().unwrap_or_default()));
                 }
-                let n = nodes.len();
                 let mut st = app.state.lock().await;
+                // 已有订阅按其过滤设置处理；新订阅无过滤（去重照常）
+                let (inc, exc) = st
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.address == text)
+                    .map(|s| (s.filter_include.clone(), s.filter_exclude.clone()))
+                    .unwrap_or_default();
+                let (nodes, deduped, filtered) = match prepare_subscription_nodes(nodes, &inc, &exc) {
+                    Ok(v) => v,
+                    Err(e) => return fail(e),
+                };
+                let n = nodes.len();
                 if let Some(existing) = st.subscriptions.iter_mut().find(|s| s.address == text) {
                     existing.servers = nodes;
                     existing.status = "updated".into();
@@ -694,12 +728,12 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                         existing.info = userinfo;
                     }
                 } else {
-                    st.subscriptions.push(Subscription { address: text.clone(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs() });
+                    st.subscriptions.push(Subscription { address: text.clone(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs(), ..Default::default() });
                 }
                 let cleaned = st.clean_bogus_subscription_nodes();
                 let _ = save_state(&st);
-                log(&app, format!("import subscription {text}: {n} nodes, {} skipped, {cleaned} bogus cleaned", skipped.len())).await;
-                return import_response(&st, n, &skipped, "subscription", cleaned);
+                log(&app, format!("import subscription {text}: {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", skipped.len())).await;
+                return import_response_counts(&st, n, &skipped, "subscription", cleaned, deduped, filtered);
             }
             Err(e) => return fail(format!("fetch subscription failed: {e}")),
         }
@@ -2152,6 +2186,10 @@ async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
 async fn put_settings(AxState(app): AxState<Shared>, Json(s): Json<Setting>) -> Response {
+    // DNS hosts 保存前校验：写错的行号直接报给页面，不落盘坏数据
+    if let Err(e) = s.dns_hosts_entries() {
+        return fail(e);
+    }
     let mut st = app.state.lock().await;
     st.setting = s;
     let _ = save_state(&st);
@@ -2165,11 +2203,26 @@ async fn get_ports(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.ports).unwrap())
 }
 async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Response {
-    let mut st = app.state.lock().await;
-    st.ports = p;
-    let _ = save_state(&st);
-    drop(st);
+    if let Err(e) = p.validate() {
+        return fail(e);
+    }
+    let (sys_on, sys_mode) = {
+        let mut st = app.state.lock().await;
+        st.ports = p.clone();
+        let _ = save_state(&st);
+        (st.sys_proxy_on, st.sys_proxy_mode.clone())
+    };
+    // 核心在跑则以新端口重启；系统代理开着则按原模式重写指向新端口
     restart_if_running(&app).await;
+    if sys_on {
+        let mode = if sys_mode == "rule" { "rule" } else { "global" };
+        match set_system_proxy(true, mode, &p).await {
+            Ok(()) => log(&app, format!("ports changed: socks {} http {} rule {}; system proxy rewritten ({mode})", p.socks5, p.http, p.http_with_pac)).await,
+            Err(e) => return fail(format!("端口已保存且核心已重启，但系统代理重写失败：{e}")),
+        }
+    } else {
+        log(&app, format!("ports changed: socks {} http {} rule {}", p.socks5, p.http, p.http_with_pac)).await;
+    }
     get_ports(AxState(app)).await
 }
 async fn get_rules(AxState(app): AxState<Shared>) -> Response {
@@ -2963,23 +3016,37 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
     if nodes.is_empty() {
         return Err(format!("订阅里没有可解析的节点（跳过 {} 条）", skipped.len()));
     }
+    // 去重 + 按该订阅的过滤设置过滤；过滤为 0 时报错且保留旧列表（不进下面的替换）
+    let (inc, exc) = {
+        let st = app.state.lock().await;
+        st.subscriptions
+            .iter()
+            .find(|s| s.address == address)
+            .map(|s| (s.filter_include.clone(), s.filter_exclude.clone()))
+            .unwrap_or_default()
+    };
+    let (nodes, deduped, filtered) = prepare_subscription_nodes(nodes, &inc, &exc)?;
     let n = nodes.len();
     let mut reload = false;
     let mut stop = false;
     {
         let mut st = app.state.lock().await;
         let Some(si) = st.subscriptions.iter().position(|s| s.address == address) else {
-            st.subscriptions.push(Subscription { address: address.to_string(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs() });
+            st.subscriptions.push(Subscription { address: address.to_string(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs(), ..Default::default() });
             let _ = save_state(&st);
             return Ok(n);
         };
-        // 连接节点保活：先记下旧节点身份
+        // 连接节点保活：先记下旧节点身份（名字四元组 + 身份键；去重后保留的可能是
+        // 同身份的另一个名字，四元组对不上时用身份键兜底找回）
         let connected_identity = st.connected.as_deref().and_then(|loc| {
             let parts: Vec<&str> = loc.split(':').collect();
             if let ["sub", sid, id] = parts.as_slice() {
                 if sid.parse::<usize>().ok() == Some(si + 1) {
                     if let Ok(i) = id.parse::<usize>() {
-                        return st.subscriptions[si].servers.get(i.wrapping_sub(1)).map(|n| (n.name.clone(), n.address.clone(), n.port, n.protocol));
+                        return st.subscriptions[si]
+                            .servers
+                            .get(i.wrapping_sub(1))
+                            .map(|n| (n.name.clone(), n.address.clone(), n.port, n.protocol, n.identity_key()));
                     }
                 }
             }
@@ -2994,8 +3061,13 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         if st.connected.as_deref() == Some(format!("auto:sub:{}", si + 1).as_str()) {
             reload = true;
         }
-        if let Some((name, addr, port, proto)) = connected_identity {
-            match st.subscriptions[si].servers.iter().position(|x| x.name == name && x.address == addr && x.port == port && x.protocol == proto) {
+        if let Some((name, addr, port, proto, idkey)) = connected_identity {
+            match st.subscriptions[si]
+                .servers
+                .iter()
+                .position(|x| x.name == name && x.address == addr && x.port == port && x.protocol == proto)
+                .or_else(|| st.subscriptions[si].servers.iter().position(|x| x.identity_key() == idkey))
+            {
                 Some(idx) => {
                     st.connected = Some(format!("sub:{}:{}", si + 1, idx + 1));
                     reload = true;
@@ -3013,11 +3085,11 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         log(app, format!("subscription {address} updated: connected node disappeared, core stopped")).await;
     } else if reload && core_running(&app).await {
         match start_core(app).await {
-            Ok(()) => log(app, format!("subscription {address} updated: {n} nodes, core reloaded")).await,
+            Ok(()) => log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered), core reloaded")).await,
             Err(e) => log(app, format!("subscription {address} updated but core reload failed: {e}")).await,
         }
     } else {
-        log(app, format!("subscription {address} updated: {n} nodes")).await;
+        log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered)")).await;
     }
     Ok(n)
 }
@@ -3028,6 +3100,92 @@ async fn put_subscription(AxState(app): AxState<Shared>, Json(b): Json<Subscript
         Ok(_) => get_state(AxState(app)).await,
         Err(e) => fail(e),
     }
+}
+
+#[derive(Deserialize)]
+struct SubIdBody {
+    #[serde(default, rename = "subscriptionId")]
+    subscription_id: usize,
+}
+
+/// 手动去重一条订阅：按节点身份合并重复节点，延迟与连接指向同步重映射。
+async fn post_subscription_dedupe(AxState(app): AxState<Shared>, Json(b): Json<SubIdBody>) -> Response {
+    if b.subscription_id == 0 {
+        return fail("subscriptionId 不合法");
+    }
+    let (removed, remaining) = {
+        let mut st = app.state.lock().await;
+        if b.subscription_id > st.subscriptions.len() {
+            return fail("订阅不存在");
+        }
+        let removed = st.dedupe_subscription(b.subscription_id - 1);
+        let remaining = st.subscriptions[b.subscription_id - 1].servers.len();
+        let _ = save_state(&st);
+        (removed, remaining)
+    };
+    log(&app, format!("subscription {} dedupe: {removed} removed, {remaining} remain", b.subscription_id)).await;
+    let mut v = { let st = app.state.lock().await; state_value(&st, false) };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("deduped".into(), json!(removed));
+        obj.insert("remaining".into(), json!(remaining));
+    }
+    ok(v)
+}
+
+#[derive(Deserialize)]
+struct SubFilterBody {
+    #[serde(default, rename = "subscriptionId")]
+    subscription_id: usize,
+    #[serde(default)]
+    include: String,
+    #[serde(default)]
+    exclude: String,
+}
+
+/// 保存订阅过滤关键词并立即应用到当前节点列表。
+/// 若过滤后为 0：过滤设置照常保存，但当前列表保留不动并明确警告（下次更新订阅时
+/// 若仍为 0 将报错保留旧列表），避免一次误填清仓。连接节点被过滤掉时停核。
+async fn put_subscription_filter(AxState(app): AxState<Shared>, Json(b): Json<SubFilterBody>) -> Response {
+    if b.subscription_id == 0 {
+        return fail("subscriptionId 不合法");
+    }
+    let si = b.subscription_id - 1;
+    let (applied, removed, remaining, stop) = {
+        let mut st = app.state.lock().await;
+        if si >= st.subscriptions.len() {
+            return fail("订阅不存在");
+        }
+        let connected_before = st.connected.clone();
+        // 先试算：过滤后为 0 且现列表非空 -> 只存设置不应用
+        let (would_keep, _) = filter_nodes(st.subscriptions[si].servers.clone(), &b.include, &b.exclude);
+        st.subscriptions[si].filter_include = b.include.clone();
+        st.subscriptions[si].filter_exclude = b.exclude.clone();
+        if would_keep.is_empty() && !st.subscriptions[si].servers.is_empty() {
+            let remaining = st.subscriptions[si].servers.len();
+            let _ = save_state(&st);
+            (false, 0, remaining, false)
+        } else {
+            let (removed, remaining) = st.filter_subscription(si);
+            let stop = connected_before.is_some() && st.connected.is_none();
+            let _ = save_state(&st);
+            (true, removed, remaining, stop)
+        }
+    };
+    if stop {
+        stop_core(&app, true).await;
+        log(&app, format!("subscription {} filter removed the connected node, core stopped", b.subscription_id)).await;
+    }
+    log(&app, format!("subscription {} filter saved (include={:?} exclude={:?}): applied={applied} removed={removed} remain={remaining}", b.subscription_id, b.include, b.exclude)).await;
+    let mut v = { let st = app.state.lock().await; state_value(&st, false) };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("filterApplied".into(), json!(applied));
+        obj.insert("filtered".into(), json!(removed));
+        obj.insert("remaining".into(), json!(remaining));
+        if !applied {
+            obj.insert("filterWarning".into(), json!("过滤关键词已保存，但当前节点会被全部过滤掉，已保留现有列表；更新订阅时若仍为 0 将报错并保留旧列表，请检查关键词"));
+        }
+    }
+    ok(v)
 }
 
 async fn post_update_all_subscriptions(AxState(app): AxState<Shared>) -> Response {
@@ -3216,6 +3374,14 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
     if req.on && !helper_call(helper::installed).await.unwrap_or(false) {
         return fail("TUN 辅助服务未安装：先点「安装 TUN 辅助服务」");
     }
+    // 旧版辅助服务不许开 TUN：守护升级后旧 helper 仍在（Windows 上旧任务还没普通用户
+    // 运行权限），直接开只会撞上含糊的启动失败；先重新安装更新到当前版本
+    if req.on {
+        let hv = helper_call(helper::version).await.flatten();
+        if helper_outdated(true, hv.as_deref(), env!("CARGO_PKG_VERSION")) {
+            return fail("TUN 辅助服务是旧版本：先点「重新安装 TUN 辅助服务」更新，再开 TUN");
+        }
+    }
     {
         let mut st = app.state.lock().await;
         st.tun_enabled = req.on;
@@ -3335,7 +3501,7 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
 /// Command 元素无此问题；ExecutionTimeLimit PT0S 取消默认 72 小时上限（tun-run 常驻）。
 fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
     format!(
-        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         Write-Output 'INSTALL_OK'\r\n",
+        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
         exe = exe.display(),
         workdir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         singbox = singbox.display(),
@@ -3354,6 +3520,9 @@ async fn install_helper_win(app: &Shared) -> Result<(), String> {
     log(app, "TUN install (win) step 2/3: elevated install script (UAC)".into()).await;
     set_install_step(app, "等待管理员授权（UAC）…").await;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // 先清版本标记：验证认「标记被本次脚本重写为当前版本」，不清的话 UAC 被取消
+    // 也会拿旧标记误判成功（升级机上 sing-box 与标记本就存在）
+    helper::win_clear_version_marker();
     let script_path = data_dir().join("tun-install-gen.ps1");
     // PowerShell 5.1 对无 BOM 的 UTF-8 按 ANSI 解码，中文必乱码：脚本必须带 UTF-8 BOM
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
@@ -3368,9 +3537,12 @@ async fn install_helper_win(app: &Shared) -> Result<(), String> {
         .map_err(|e| format!("管理员安装失败（UAC 被取消？）: {e}"))?;
     log(app, "TUN install (win) step 3/3: verify task".into()).await;
     set_install_step(app, "验证计划任务…").await;
-    // 验证等足 60 秒：UAC 批准慢时脚本完成晚，旧 5 秒窗口会误报失败
+    // 验证等足 60 秒：UAC 批准慢时脚本完成晚，旧 5 秒窗口会误报失败。
+    // 成功判定认版本标记 == 当前版本（标记在任务建好后才写、安装前已清掉），
+    // 只看文件存在会在升级机上误判（旧文件一直在）
     for _ in 0..300 {
-        if helper_call(helper::installed).await.unwrap_or(false) {
+        let v = helper_call(helper::version).await.flatten();
+        if v.as_deref() == Some(env!("CARGO_PKG_VERSION")) && helper_call(helper::installed).await.unwrap_or(false) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3833,6 +4005,8 @@ fn router(app: Shared) -> Router {
         .route("/api/outbounds", get(get_outbounds))
         .route("/api/outbound", post(post_outbound).put(put_outbound).delete(delete_outbound))
         .route("/api/subscriptions", axum::routing::put(put_subscription))
+        .route("/api/subscriptions/dedupe", post(post_subscription_dedupe))
+        .route("/api/subscriptions/filter", axum::routing::put(put_subscription_filter))
         .route("/api/subscriptions/update-all", post(post_update_all_subscriptions))
         .route("/api/sysproxy", get(get_sysproxy).post(post_sysproxy).put(put_sysproxy))
         .route("/api/tun", get(get_tun).post(post_tun))
@@ -4127,6 +4301,15 @@ mod tests {
         assert!(!script.contains("'{exe}'") && !script.contains("/TR"), "不允许 /TR 单引号路径");
         assert!(script.contains("tun-run"), "任务须运行 tun-run 子命令");
         assert!(script.contains("hapfq-sing-box.exe") && script.contains("wintun.dll"), "须复制 sing-box 与 wintun");
+        // 安全描述符：SYSTEM 建的任务默认拒绝普通用户查询/运行，须给 Authenticated Users 读+执行
+        assert!(script.contains("<SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor>"), "任务须带普通用户可运行的安全描述符");
+        // 原生命令失败不抛错：schtasks/icacls 后必须查 $LASTEXITCODE，否则建任务失败也报 INSTALL_OK
+        assert!(script.contains("schtasks create failed"), "schtasks 失败必须抛错");
+        assert!(script.contains("icacls failed"), "icacls 失败必须抛错");
+        // 版本标记必须在任务建好后才写：安装验证认标记，写早了建任务失败也会误判成功
+        let create_at = script.find("schtasks /Create").expect("须有 schtasks /Create");
+        let version_at = script.find("helper-version.txt").expect("须写版本标记");
+        assert!(version_at > create_at, "版本标记须在任务创建之后写");
         assert!(script.contains("INSTALL_OK"));
         assert!(!script.contains("{{") && !script.contains("}}"), "不允许 format 花括号残留");
     }
@@ -4245,6 +4428,26 @@ mod tests {
     }
 
     #[test]
+    fn prepare_subscription_nodes_dedupe_filter_and_zero_guard() {
+        let mk = |name: &str, addr: &str| super::Node {
+            name: name.into(), protocol: super::Protocol::Vless, address: addr.into(), port: 443,
+            credential: "u1".into(), network: "ws".into(), ..Default::default()
+        };
+        let nodes = vec![mk("日本-01", "a.com"), mk("日本-01副本", "a.com"), mk("香港-02", "b.com")];
+        // 去重 + 过滤计数
+        let (out, deduped, filtered) = super::prepare_subscription_nodes(nodes.clone(), "日本", "").unwrap();
+        assert_eq!((out.len(), deduped, filtered), (1, 1, 1));
+        assert_eq!(out[0].name, "日本-01");
+        // 无过滤：只去重
+        let (out, deduped, filtered) = super::prepare_subscription_nodes(nodes.clone(), "", "").unwrap();
+        assert_eq!((out.len(), deduped, filtered), (2, 1, 0));
+        // 过滤为 0 -> 报错（调用方保留旧列表）
+        let e = super::prepare_subscription_nodes(nodes, "火星", "").unwrap_err();
+        assert!(e.contains("过滤后节点数为 0"), "{e}");
+        assert!(e.contains("已保留旧节点列表"), "{e}");
+    }
+
+    #[test]
     fn rename_manual_node_and_subscription() {
         let mut st = super::State::default();
         st.servers.push(super::Node { name: "old".into(), ..Default::default() });
@@ -4256,6 +4459,7 @@ mod tests {
             info: String::new(),
             auto_select: false,
             updated_at: 0,
+            ..Default::default()
         });
         // 手动节点改名
         super::rename_in_state(&mut st, "server:1", None, " 新名 ").unwrap();

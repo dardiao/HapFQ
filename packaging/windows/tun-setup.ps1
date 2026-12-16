@@ -8,8 +8,8 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Copy-Item (Join-Path $app 'sing-box.exe') (Join-Path $dir 'hapfq-sing-box.exe') -Force
 Copy-Item (Join-Path $app 'wintun.dll') (Join-Path $dir 'wintun.dll') -Force
 $version = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim()
-Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value $version -Encoding ASCII
 icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
 $exeEsc = [System.Security.SecurityElement]::Escape((Join-Path $app 'hapfq.exe'))
 $workEsc = [System.Security.SecurityElement]::Escape($app)
 $xml = @"
@@ -24,4 +24,7 @@ $xml = @"
 "@
 Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode
 schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "schtasks create failed: $LASTEXITCODE" }
+# 版本标记最后写：守护靠它判定安装成功，任务没建好就不能写（原生命令失败不抛错，须查 LASTEXITCODE）
+Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value $version -Encoding ASCII
 Write-Output 'INSTALL_OK'

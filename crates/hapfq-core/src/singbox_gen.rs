@@ -494,9 +494,39 @@ fn sb_dns_servers(setting: &Setting, tun: bool) -> (Vec<Value>, String) {
     }
 }
 
+/// 自定义 DNS hosts → sing-box hosts 类型 DNS server（predefined 预置应答）。
+/// 无 hosts（或解析失败，保存入口已校验）返回 None，生成结果与旧版一致。
+fn hosts_dns_server(setting: &Setting) -> Option<Value> {
+    let hosts = setting.dns_hosts_entries().unwrap_or_default();
+    if hosts.is_empty() {
+        return None;
+    }
+    let mut predefined = serde_json::Map::new();
+    for (d, ips) in &hosts {
+        predefined.insert(d.clone(), json!(ips));
+    }
+    Some(json!({"type": "hosts", "tag": "dns-hosts", "predefined": predefined}))
+}
+
+/// hosts 域名规则：命中自定义 hosts 的域名走 dns-hosts，须排在其他 DNS 规则之前。
+fn hosts_dns_rule(setting: &Setting) -> Option<Value> {
+    let hosts = setting.dns_hosts_entries().unwrap_or_default();
+    if hosts.is_empty() {
+        return None;
+    }
+    let domains: Vec<&str> = hosts.iter().map(|(d, _)| d.as_str()).collect();
+    Some(json!({"domain": domains, "server": "dns-hosts"}))
+}
+
 fn dns_block(setting: &Setting, rs: &RuleSets) -> Value {
-    let (servers, fin) = sb_dns_servers(setting, false);
+    let (mut servers, fin) = sb_dns_servers(setting, false);
     let mut dns_rules = Vec::new();
+    if let Some(hs) = hosts_dns_server(setting) {
+        servers.insert(0, hs);
+        if let Some(r) = hosts_dns_rule(setting) {
+            dns_rules.push(r);
+        }
+    }
     if rs.geosite_cn {
         dns_rules.push(json!({"rule_set": "geosite-cn", "server": "dns-local"}));
     }
@@ -511,8 +541,14 @@ fn dns_block(setting: &Setting, rs: &RuleSets) -> Value {
 /// TUN 场景的 DNS 块：防污染语义——国内域名 dns-local、其余 dns-remote（system 模式亦然，
 /// 见 sb_dns_servers 的 tun 分支）。
 fn tun_dns_block(setting: &Setting, rs: &RuleSets) -> Value {
-    let (servers, fin) = sb_dns_servers(setting, true);
+    let (mut servers, fin) = sb_dns_servers(setting, true);
     let mut dns_rules = Vec::new();
+    if let Some(hs) = hosts_dns_server(setting) {
+        servers.insert(0, hs);
+        if let Some(r) = hosts_dns_rule(setting) {
+            dns_rules.push(r);
+        }
+    }
     if rs.geosite_cn {
         dns_rules.push(json!({"rule_set": "geosite-cn", "server": "dns-local"}));
     }
@@ -802,6 +838,49 @@ mod tests {
         assert_eq!(v["dns"]["servers"][1]["detour"], "proxy");
         assert_eq!(v["dns"]["rules"][0]["server"], "dns-local");
         assert_eq!(v["dns"]["final"], "dns-remote");
+    }
+
+    #[test]
+    fn dns_hosts_server_and_rule() {
+        let dir = rules_dir_with(&[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_GFW]);
+        let mut s = Setting::default();
+        s.dns_hosts = "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into();
+        let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
+        // hosts server 在最前，predefined 带两条映射
+        assert_eq!(v["dns"]["servers"][0]["type"], "hosts");
+        assert_eq!(v["dns"]["servers"][0]["tag"], "dns-hosts");
+        assert_eq!(v["dns"]["servers"][0]["predefined"]["example.com"][1], "5.6.7.8");
+        assert_eq!(v["dns"]["servers"][0]["predefined"]["nas.home"][0], "192.168.1.10");
+        // hosts 域名规则排在 geosite-cn 规则之前
+        assert_eq!(v["dns"]["rules"][0]["server"], "dns-hosts");
+        assert_eq!(v["dns"]["rules"][0]["domain"][0], "example.com");
+        assert_eq!(v["dns"]["rules"][1]["server"], "dns-local");
+        // 无 hosts：servers/rules 与旧版一致（回归）
+        let v = generate_singbox(&anytls_node(), &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
+        assert!(v["dns"]["servers"].as_array().unwrap().iter().all(|x| x["tag"] != "dns-hosts"));
+        assert_eq!(v["dns"]["rules"][0]["server"], "dns-local");
+        // TUN 原生：tun_dns_block 同样带 hosts
+        let v = add_tun_inbound(v, &s, &dir, &Rules::default());
+        assert_eq!(v["dns"]["servers"][0]["tag"], "dns-hosts");
+        assert_eq!(v["dns"]["rules"][0]["server"], "dns-hosts");
+        // TUN 链式：用户 hosts 并入 dns-node，节点快照同域名优先
+        let v = generate_singbox_tun_chain(
+            &s, 20170, &[], &[],
+            &[("example.com".into(), vec!["203.0.113.7".into()])],
+            &dir, &Rules::default(), &[],
+        );
+        let node_srv = v["dns"]["servers"].as_array().unwrap().iter().find(|x| x["tag"] == "dns-node").expect("dns-node");
+        assert_eq!(node_srv["predefined"]["example.com"][0], "203.0.113.7");
+        assert_eq!(node_srv["predefined"]["nas.home"][0], "192.168.1.10");
+        let domains: Vec<&str> = v["dns"]["rules"][0]["domain"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert!(domains.contains(&"example.com") && domains.contains(&"nas.home"));
+        // 自定义端口：入站 listen_port 跟随 Ports
+        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        let v = generate_singbox(&anytls_node(), &Setting::default(), &custom, &dir, &Rules::default(), &[]).unwrap();
+        let inbounds = v["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds[0]["listen_port"], 11080);
+        assert_eq!(inbounds[1]["listen_port"], 11081);
+        assert_eq!(inbounds[2]["listen_port"], 11082);
     }
 
     #[test]
@@ -1290,8 +1369,17 @@ pub fn generate_singbox_tun_chain(
     // 对个别节点域名会回 NXDOMAIN/超时，Xray 重连拨号时解析不到节点域名就整链断。
     // 快照在 TUN 启动前直连解析，与 route_exclude_address 用同一份结果。
     let hosted: Vec<&str> = node_hosts.iter().map(|(d, _)| d.as_str()).collect();
-    if !hosted.is_empty() {
-        dns_rules.push(json!({"domain": hosted, "server": "dns-node"}));
+    // 用户自定义 hosts 与节点快照共用 dns-node 预置应答；同域名时节点快照优先
+    // （防环路优先于用户映射，节点拨号不能被用户 hosts 改道）
+    let user_hosts = setting.dns_hosts_entries().unwrap_or_default();
+    let mut hosted_all: Vec<String> = hosted.iter().map(|d| d.to_string()).collect();
+    for (d, _) in &user_hosts {
+        if !hosted_all.contains(d) {
+            hosted_all.push(d.clone());
+        }
+    }
+    if !hosted_all.is_empty() {
+        dns_rules.push(json!({"domain": hosted_all, "server": "dns-node"}));
     }
     let unhosted: Vec<&str> = exclude_domains.iter().map(|d| d.as_str()).filter(|d| !hosted.contains(d)).collect();
     if !unhosted.is_empty() {
@@ -1338,8 +1426,11 @@ pub fn generate_singbox_tun_chain(
         fin
     };
     let mut dns_servers: Vec<Value> = Vec::new();
-    if !node_hosts.is_empty() {
+    if !node_hosts.is_empty() || !user_hosts.is_empty() {
         let mut predefined = serde_json::Map::new();
+        for (d, ips) in &user_hosts {
+            predefined.insert(d.clone(), json!(ips));
+        }
         for (d, ips) in node_hosts {
             predefined.insert(d.clone(), json!(ips));
         }

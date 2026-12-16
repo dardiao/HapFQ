@@ -48,7 +48,7 @@ Windows 安装：从 GitHub Releases 下载 `HapFQ-<版本>-windows-x86_64-setup
 | `HAPFQ_DATA` | `~/.hapfq` | 数据目录（SQLite 状态、核心与配置） |
 | `HAPFQ_CORE` | 自动查找 | 核心路径，查找顺序：setting.corePath → 此变量 → 数据目录 / 安装目录 / PATH 中的 xray、sing-box |
 
-默认代理端口：socks5 `20170`、http `20171`、规则口 `20172`。
+默认代理端口：socks5 `20170`、http `20171`、规则口 `20172`（可在设置页「本地端口」修改，改后核心与系统代理自动跟随）。
 
 日常使用顺序：打开页面 → 选节点或自动选最快 → 启动核心 → TUN 或系统代理二选一；停核心一步全关。
 
@@ -61,6 +61,8 @@ Windows 安装：从 GitHub Releases 下载 `HapFQ-<版本>-windows-x86_64-setup
 
 ## 更新日志
 
+- 1.7.0：第四批实用功能——订阅节点去重（按节点身份自动去重，导入/更新报去掉数量，订阅操作区可手动去重，延迟数据合并保留）、订阅过滤（每订阅可设保留/排除关键词，导入与更新时应用，过滤为 0 时保留旧列表并明确报错）、本地端口自定义（设置页改 SOCKS/HTTP/规则口，校验范围与冲突，改后核心自动重启、系统代理自动改指新端口）、DNS hosts（设置页多行映射，Xray 与 sing-box 均生效，保存时逐行校验报错）
+- 1.6.3：1.6.2 发布后审计修正——安装验证认版本标记被本次脚本重写（标记改在任务建好后写、安装前先清，UAC 取消不再误判成功）、安装脚本查 schtasks/icacls 退出码（建任务失败不再假报 INSTALL_OK）、旧版辅助服务未更新时拒绝开 TUN 并给出明确提示、停 TUN 与重启 TUN 先等 tun-run 干净收尾 sing-box 再兜底强停（防 sing-box 成孤儿占路由、停不掉时如实报错不假装已停）
 - 1.6.2：Windows 真机验收修正——TUN 计划任务加普通用户可运行的安全描述符（SYSTEM 建的任务默认拒绝普通用户查询/运行，守护误判未安装）、安装检测改查落盘文件、UAC 验证等待延长到 60 秒、紧急恢复命令按平台显示（Windows 显示 hapfq.exe 路径）
 - 1.6.1：Windows 打包审计修正——TUN 计划任务改 XML 创建（避开中文系统 schtasks 日期格式与引号坑、取消默认 72 小时执行上限）、重开 TUN 先停旧实例、卸载与覆盖安装时清理指向 HapFQ 的系统代理、装完等守护监听就绪再打开页面、CI 增加 Inno Setup 与简体中文语言文件兜底
 - 1.6.0：恢复 Windows x86_64 完整支持——系统代理（注册表 + WinINet 刷新）、TUN（计划任务 + wintun，tun-run 子命令）、登录自启、rescue 命令 Windows 版；CI 增加 windows-2025 构建（Inno Setup 安装包 + portable zip）与 workflow_dispatch 手动验证触发；macOS 行为不变

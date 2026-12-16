@@ -20,6 +20,43 @@ impl Default for Ports {
     }
 }
 
+/// UI 监听端口（守护 HTTP 服务）：用户端口不得与之冲突
+pub const UI_PORT: u16 = 2017;
+/// 核心内部 API 固定端口：Xray StatsService（api=0 时）与 sing-box clash_api
+pub const XRAY_API_PORT: u16 = 20173;
+pub const CLASH_API_PORT_FIXED: u16 = 20174;
+
+impl Ports {
+    /// 端口校验：三个用户端口须在 1024–65535、互不相同、不与 UI 2017 及
+    /// 核心内部 API 端口（20173/20174）冲突；api 非 0 时同样校验且不得与三者重合。
+    pub fn validate(&self) -> Result<(), String> {
+        let named = [("SOCKS 端口", self.socks5), ("HTTP 端口", self.http), ("规则端口", self.http_with_pac)];
+        for (name, p) in named {
+            if p < 1024 {
+                return Err(format!("{name} {p} 不合法：端口须在 1024–65535 之间"));
+            }
+            if p == UI_PORT {
+                return Err(format!("{name} 不能用 {UI_PORT}：这是 HapFQ 页面端口"));
+            }
+            if p == XRAY_API_PORT || p == CLASH_API_PORT_FIXED {
+                return Err(format!("{name} 不能用 {p}：这是核心内部 API 端口（20173/20174）"));
+            }
+        }
+        if self.socks5 == self.http || self.socks5 == self.http_with_pac || self.http == self.http_with_pac {
+            return Err("SOCKS / HTTP / 规则三个端口不能相同".into());
+        }
+        if self.api != 0 {
+            if self.api < 1024 {
+                return Err(format!("API 端口 {} 不合法：端口须在 1024–65535 之间（0 = 自动）", self.api));
+            }
+            if self.api == UI_PORT || self.api == self.socks5 || self.api == self.http || self.api == self.http_with_pac {
+                return Err(format!("API 端口 {} 与其他端口冲突", self.api));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Setting {
@@ -43,6 +80,9 @@ pub struct Setting {
     pub dns_mode: String,
     /// custom DNS 服务器，逗号分隔；纯 IP（如 223.5.5.5）或 DoH URL（https://...）。空 = 默认服务器
     pub dns_servers: String,
+    /// 自定义 DNS hosts 映射：每行 `域名=IP`（多 IP 逗号分隔，# 开头为注释行）。
+    /// 空 = 不启用（生成配置与未启用时一致）。解析见 parse_dns_hosts。
+    pub dns_hosts: String,
     pub ipforward: bool,
     pub route_only: bool,
     pub port_sharing: bool,
@@ -65,6 +105,11 @@ impl Setting {
         self.dns_servers.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
     }
 
+    /// 解析 dns_hosts 文本（保存时校验、生成配置时取用）。出错返回带行号的中文说明。
+    pub fn dns_hosts_entries(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        parse_dns_hosts(&self.dns_hosts)
+    }
+
     /// 自动组负载策略归一化：非法/空值回退 leastPing（旧 state 无此字段时 serde default 给 leastPing）。
     pub fn normalized_auto_strategy(&self) -> &'static str {
         match self.auto_strategy.trim() {
@@ -74,6 +119,60 @@ impl Setting {
             _ => "leastPing",
         }
     }
+}
+
+/// 解析 DNS hosts 文本：每行 `域名=IP`，多 IP 逗号分隔；空行与 # 注释行跳过；
+/// 同一域名多行出现时合并 IP（去重、保序）。域名小写化；IP 须能解析为 IpAddr。
+/// 任一行非法即报错并指明行号（1 起），不静默跳过——hosts 写错会让解析悄悄失效。
+pub fn parse_dns_hosts(text: &str) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((domain, ips)) = line.split_once('=') else {
+            return Err(format!("DNS hosts 第 {line_no} 行格式错误：应为「域名=IP」，如 example.com=1.2.3.4"));
+        };
+        let domain = domain.trim().to_lowercase();
+        if domain.is_empty()
+            || domain.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+            || !domain.contains('.')
+        {
+            return Err(format!("DNS hosts 第 {line_no} 行域名不合法：「{}」", domain.trim()));
+        }
+        let mut parsed: Vec<String> = Vec::new();
+        for part in ips.split(',') {
+            let ip = part.trim();
+            if ip.is_empty() {
+                continue;
+            }
+            match ip.parse::<std::net::IpAddr>() {
+                Ok(v) => {
+                    let s = v.to_string();
+                    if !parsed.contains(&s) {
+                        parsed.push(s);
+                    }
+                }
+                Err(_) => return Err(format!("DNS hosts 第 {line_no} 行 IP 不合法：「{ip}」")),
+            }
+        }
+        if parsed.is_empty() {
+            return Err(format!("DNS hosts 第 {line_no} 行缺少 IP：域名 {domain} 后应填至少一个 IP"));
+        }
+        match out.iter_mut().find(|(d, _)| *d == domain) {
+            Some((_, existing)) => {
+                for ip in parsed {
+                    if !existing.contains(&ip) {
+                        existing.push(ip);
+                    }
+                }
+            }
+            None => out.push((domain, parsed)),
+        }
+    }
+    Ok(out)
 }
 
 impl Default for Setting {
@@ -95,6 +194,7 @@ impl Default for Setting {
             dns_hijack: "yes".into(),
             dns_mode: "system".into(),
             dns_servers: String::new(),
+            dns_hosts: String::new(),
             ipforward: false,
             route_only: false,
             port_sharing: false,
@@ -126,5 +226,58 @@ mod tests {
         let v = serde_json::to_value(Setting::default()).unwrap();
         assert_eq!(v["dnsServers"], "");
         assert_eq!(v["tunExcludeProcesses"], "");
+        assert_eq!(v["dnsHosts"], "");
+    }
+
+    #[test]
+    fn ports_validate_rules() {
+        assert!(Ports::default().validate().is_ok());
+        // 小于 1024
+        let mut p = Ports::default();
+        p.socks5 = 80;
+        assert!(p.validate().unwrap_err().contains("1024"));
+        // UI 端口冲突
+        let mut p = Ports::default();
+        p.http = 2017;
+        assert!(p.validate().unwrap_err().contains("2017"));
+        // 内部 API 端口冲突
+        let mut p = Ports::default();
+        p.http_with_pac = 20173;
+        assert!(p.validate().unwrap_err().contains("内部"));
+        let mut p = Ports::default();
+        p.socks5 = 20174;
+        assert!(p.validate().is_err());
+        // 三者重复
+        let mut p = Ports::default();
+        p.http = p.socks5;
+        assert!(p.validate().unwrap_err().contains("不能相同"));
+        // api 自定义合法 / 冲突
+        let mut p = Ports::default();
+        p.api = 21073;
+        assert!(p.validate().is_ok());
+        p.api = 20170;
+        assert!(p.validate().is_err());
+        // 自定义三端口合法
+        let p = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn parse_dns_hosts_ok_and_errors() {
+        let text = "# 注释行\nExample.COM=1.2.3.4, 5.6.7.8\n\nnas.home=192.168.1.10\nexample.com=9.9.9.9,1.2.3.4\nv6.example.com=::1\n";
+        let hosts = parse_dns_hosts(text).unwrap();
+        assert_eq!(hosts.len(), 3);
+        // 域名小写化；同域名多行合并去重
+        assert_eq!(hosts[0], ("example.com".to_string(), vec!["1.2.3.4".to_string(), "5.6.7.8".to_string(), "9.9.9.9".to_string()]));
+        assert_eq!(hosts[1].0, "nas.home");
+        assert_eq!(hosts[2].1, vec!["::1".to_string()]);
+        // 空文本 -> 空列表
+        assert!(parse_dns_hosts("  \n# 只有注释\n").unwrap().is_empty());
+        // 错误带行号
+        assert!(parse_dns_hosts("ok.com=1.1.1.1\nbadline\n").unwrap_err().contains("第 2 行"));
+        assert!(parse_dns_hosts("ok.com=999.1.1.1\n").unwrap_err().contains("第 1 行"));
+        assert!(parse_dns_hosts("nodot=1.1.1.1\n").unwrap_err().contains("域名不合法"));
+        assert!(parse_dns_hosts("ok.com=\n").unwrap_err().contains("缺少 IP"));
+        assert!(parse_dns_hosts("ok.com=1.1.1.1,abc\n").unwrap_err().contains("IP 不合法"));
     }
 }

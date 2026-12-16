@@ -74,9 +74,10 @@ var
   ProxyServer: String;
 begin
   // 系统代理若指向 HapFQ 端口先关闭：守护被杀后代理会指向死端口，新守护启动对账也会关，
-  // 但安装中途断网会让用户误以为装坏了；只关 HapFQ 自己的（20170-20172 都含 127.0.0.1:2017）
+  // 但安装中途断网会让用户误以为装坏了；只关 HapFQ 自己的：守护写的是 socks=/http= 形式
+  // （自定义端口也覆盖），另兼容默认端口的旧写法
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyServer', ProxyServer) then
-    if Pos('127.0.0.1:2017', ProxyServer) > 0 then
+    if (Pos('socks=127.0.0.1:', ProxyServer) > 0) or (Pos('http=127.0.0.1:', ProxyServer) > 0) or (Pos('127.0.0.1:2017', ProxyServer) > 0) then
       RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyEnable', 0);
   Exec('schtasks.exe', '/End /TN HapFQTun', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec('taskkill.exe', '/IM hapfq-sing-box.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

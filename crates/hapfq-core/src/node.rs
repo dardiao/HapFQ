@@ -197,6 +197,36 @@ pub fn normalize_network(raw: &str) -> String {
 }
 
 impl Node {
+    /// 节点身份键（去重判定）：协议+服务器+端口+凭据+传输关键参数。
+    /// 不含显示名/分组/证书指纹/指纹伪装——同身份不同名字的机场节点视为同一节点。
+    pub fn identity_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.protocol.as_str(),
+            self.address.trim().to_lowercase(),
+            self.port,
+            self.credential,
+            self.username,
+            self.method,
+            normalize_network(&self.network),
+            self.security,
+            self.sni,
+            self.path,
+            self.host,
+            self.flow,
+            self.public_key,
+            self.short_id,
+            self.alter_id,
+            self.mode,
+            self.obfs,
+            self.obfs_password,
+            self.congestion_control,
+            self.udp_relay_mode,
+            self.wg_private_key,
+            self.wg_public_key,
+        )
+    }
+
     pub fn display(&self) -> String {
         format!("{} [{}] {}:{}", self.name, self.protocol.as_str(), self.address, self.port)
     }

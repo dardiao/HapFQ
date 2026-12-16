@@ -14,6 +14,51 @@ pub fn parse_subscription_text(text: &str, group: &str) -> Vec<Node> {
     parse_subscription_report(text, group).0
 }
 
+/// 订阅内去重：按节点身份键（Node::identity_key）保留第一个出现的节点。
+/// 返回 (去重后的节点列表, 去掉的个数)。
+pub fn dedupe_nodes(nodes: Vec<Node>) -> (Vec<Node>, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+    let mut removed = 0;
+    for n in nodes {
+        if seen.insert(n.identity_key()) {
+            out.push(n);
+        } else {
+            removed += 1;
+        }
+    }
+    (out, removed)
+}
+
+/// 过滤关键词拆分：中英文逗号分隔、去空白、去空项、小写化（匹配大小写不敏感）。
+pub fn filter_keywords(raw: &str) -> Vec<String> {
+    raw.split([',', '，']).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+}
+
+/// 订阅节点过滤：按节点别名匹配关键词。保留为空 = 全留；排除优先于保留。
+/// 返回 (过滤后的节点列表, 被过滤掉的个数)。
+pub fn filter_nodes(nodes: Vec<Node>, include_raw: &str, exclude_raw: &str) -> (Vec<Node>, usize) {
+    let include = filter_keywords(include_raw);
+    let exclude = filter_keywords(exclude_raw);
+    if include.is_empty() && exclude.is_empty() {
+        return (nodes, 0);
+    }
+    let mut removed = 0;
+    let out: Vec<Node> = nodes
+        .into_iter()
+        .filter(|n| {
+            let name = n.name.to_lowercase();
+            let keep = (include.is_empty() || include.iter().any(|k| name.contains(k.as_str())))
+                && !exclude.iter().any(|k| name.contains(k.as_str()));
+            if !keep {
+                removed += 1;
+            }
+            keep
+        })
+        .collect();
+    (out, removed)
+}
+
 /// 与 parse_subscription_text 相同，但同时返回被跳过的节点及原因，
 /// 让导入结果对用户可见（不再静默丢节点）。
 pub fn parse_subscription_report(text: &str, group: &str) -> (Vec<Node>, Vec<String>) {
@@ -636,5 +681,53 @@ mod tests {
         assert_eq!(nodes[1].credential, "p2");
         assert_eq!(nodes[1].udp_relay_mode, "quic");
         assert_eq!(nodes[2].padding_scheme, "stop=8\n0=30-30");
+    }
+
+    #[test]
+    fn dedupe_by_identity_keeps_first() {
+        let mk = |name: &str, addr: &str, port: u16, cred: &str, net: &str| Node {
+            name: name.into(), protocol: Protocol::Vless, address: addr.into(), port,
+            credential: cred.into(), network: net.into(), security: "tls".into(), tls: true, ..Default::default()
+        };
+        let nodes = vec![
+            mk("日本-01", "JP.Example.com", 443, "u1", "ws"),
+            mk("日本-01 副本", "jp.example.com", 443, "u1", "ws"), // 同身份（域名大小写不敏感）-> 去掉
+            mk("日本-02", "jp.example.com", 8443, "u1", "ws"),       // 端口不同 -> 保留
+            mk("日本-03", "jp.example.com", 443, "u2", "ws"),        // 凭据不同 -> 保留
+            mk("日本-04", "jp.example.com", 443, "u1", "tcp"),       // 传输不同 -> 保留
+        ];
+        let (out, removed) = dedupe_nodes(nodes);
+        assert_eq!(removed, 1);
+        let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["日本-01", "日本-02", "日本-03", "日本-04"]);
+        // 无重复时原样返回
+        let (out, removed) = dedupe_nodes(out);
+        assert_eq!(removed, 0);
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn filter_include_exclude_case_insensitive() {
+        let mk = |name: &str| Node { name: name.into(), protocol: Protocol::Vless, address: "1.2.3.4".into(), port: 443, ..Default::default() };
+        let nodes = vec![mk("日本-01"), mk("Japan-02"), mk("香港-03"), mk("日本-过期"), mk("美国-05")];
+        // 保留为空 = 全留
+        let (out, removed) = filter_nodes(nodes.clone(), "", "");
+        assert_eq!((out.len(), removed), (5, 0));
+        // 保留关键词（中文逗号 + 大小写不敏感）
+        let (out, removed) = filter_nodes(nodes.clone(), "日本，japan", "");
+        assert_eq!(removed, 2);
+        let names: Vec<&str> = out.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["日本-01", "Japan-02", "日本-过期"]);
+        // 排除优先于保留
+        let (out, removed) = filter_nodes(nodes.clone(), "日本", "过期");
+        assert_eq!(removed, 4);
+        assert_eq!(out[0].name, "日本-01");
+        // 只排除
+        let (out, _) = filter_nodes(nodes, "", "香港,美国");
+        assert_eq!(out.len(), 3);
+        // 全过滤掉时返回空（调用方负责保留旧列表）
+        let (out, removed) = filter_nodes(vec![mk("日本-01")], "火星", "");
+        assert!(out.is_empty());
+        assert_eq!(removed, 1);
     }
 }

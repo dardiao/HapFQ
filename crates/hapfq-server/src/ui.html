@@ -243,7 +243,15 @@ TCP Fast Open <select id="advTfo" style="width:auto"><option value="default">默
 <span id="advDnsServersWrap">自定义 DNS <input id="advDnsServers" style="width:300px" placeholder="223.5.5.5,8.8.8.8 或 https://dns.google/dns-query"></span>
 DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开</option><option value="no">关</option></select></p>
 <p class="row"><span class="muted">DNS 设置在 TUN 下生效：系统=本地解析，远程 DoH=国外域名经代理加密解析，自定义=用上面填的服务器；劫持开时 TUN 拦截 53 端口防污染</span></p>
-<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg"></span></p></div>
+<p class="row"><span class="flabel">DNS hosts</span></p>
+<textarea id="advDnsHosts" style="height:74px" placeholder="自定义域名解析映射，一行一条：域名=IP（多 IP 逗号分隔，# 开头为注释）。例：&#10;example.com=1.2.3.4&#10;nas.home=192.168.1.10,192.168.1.11"></textarea>
+<p class="row"><span class="muted">命中 hosts 的域名直接用所填 IP 应答，优先于其他 DNS 规则；留空不启用。DNS 劫持关闭时不生效</span></p>
+<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg"></span></p>
+<p class="row"><span class="flabel">本地端口</span>SOCKS <input id="portSocks" type="number" min="1024" max="65535" style="width:90px">
+HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px">
+规则口 <input id="portRule" type="number" min="1024" max="65535" style="width:90px">
+<button class="ghost" onclick="savePorts()">保存端口</button> <span class="muted" id="portsMsg"></span></p>
+<p class="row"><span class="muted">端口范围 1024–65535，三者不能相同，也不能用页面端口 2017 与核心内部端口 20173/20174；改端口后核心自动重启、系统代理自动改指新端口（原模式不变）</span></p></div>
 </section>
 <section id="page-update" class="page hidden">
 <div class="card"><h3>数据与核心更新</h3>
@@ -396,6 +404,8 @@ function renderSubTabs(segs){const total=segs.reduce((a,x)=>a+x.nodes.length,0);
  <button onclick="connect('${seg.autoLoc}')">自动选最快</button>
  <button class="ghost" onclick="pingGroup(${seg.idx})">本组真测速</button>
  <button class="ghost" onclick="updateSubIdx(${seg.idx})">更新订阅</button>
+ <button class="ghost" onclick="dedupeSub(${seg.idx})">去重</button>
+ <button class="ghost" onclick="filterSub(${seg.idx})">过滤设置</button>
  <button class="ghost" onclick="renameSub(${seg.idx})">改名</button>
  <button class="danger" onclick="delNode('sub:${seg.idx}')">删除订阅</button>`;}
  else if(seg&&seg.grp!=null){tools=`<button onclick="connect('${seg.autoLoc}')">自动选最快</button>
@@ -452,7 +462,12 @@ let logOpen=true;
 if(/Win/.test(navigator.platform||navigator.userAgent)){$('rescueCmd').textContent='"C:\\Program Files\\HapFQ\\hapfq.exe" rescue';}
 function copyRescue(){const t=$('rescueCmd').textContent;const done=()=>{$('rescueMsg').textContent='已复制';};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(()=>{$('rescueMsg').textContent='复制失败，请手动选中复制';});}else{const r=document.createRange();r.selectNodeContents($('rescueCmd'));const sel=getSelection();sel.removeAllRanges();sel.addRange(r);try{document.execCommand('copy');done();}catch(e){$('rescueMsg').textContent='已选中，按 ⌘C 复制';}}}
 function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);fitTableSoon();}
-async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;}catch(e){}}
+async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;
+ const ps=$('portSocks');if(ps&&document.activeElement!==ps&&document.activeElement!==$('portHttp')&&document.activeElement!==$('portRule')){ps.value=p.socks5;$('portHttp').value=p.http;$('portRule').value=p.httpWithPac;}
+ const sm=$('sysproxyMode');if(sm&&sm.options.length>=2){sm.options[0].text='全局（SOCKS '+p.socks5+'）';sm.options[1].text='规则（规则口 '+p.httpWithPac+'，国内直连）';syncCselLabels();}}catch(e){}}
+async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp').value,httpWithPac=+$('portRule').value;
+ const t=toast('正在保存端口…');try{const cur=await api('ports');await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0})});
+ $('portsMsg').textContent='已保存';t.update('端口已保存并生效','ok');}catch(e){$('portsMsg').textContent=e.message;t.update('端口保存失败：'+e.message,'err')}loadPorts();loadSysProxy();refresh();}
 function sbTunClick(){if(!tunState.installed){switchTab('settings');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
 async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
  const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…');
@@ -490,7 +505,7 @@ async function moveNewToCurGroup(before){const gm=/^grp:(\d+)$/.exec(curTab||'')
 async function doImport(){const t=$('importText').value.trim();if(!t)return;const kind=$('importKind').value;
  const before=(stateData.servers||[]).length;
  try{const d=await api('nodes/import',{method:'POST',body:JSON.stringify(kind?{url:t,kind}:{url:t})});
-  let msg=`导入成功 ${d.imported??''} 个`;if(d.skippedCount)msg+=`，跳过 ${d.skippedCount} 条：`+(d.skipped||[]).slice(0,3).join('；');if(d.cleaned)msg+=`，清理假节点 ${d.cleaned} 个`;
+  let msg=`导入成功 ${d.imported??''} 个`;if(d.deduped)msg+=`，去重去掉 ${d.deduped} 个重复节点`;if(d.filtered)msg+=`，过滤去掉 ${d.filtered} 个`;if(d.skippedCount)msg+=`，跳过 ${d.skippedCount} 条：`+(d.skipped||[]).slice(0,3).join('；');if(d.cleaned)msg+=`，清理假节点 ${d.cleaned} 个`;
   $('importMsg').textContent=msg;toast(msg,'ok',5000);$('importText').value='';
   await moveNewToCurGroup(before);
   refresh();}catch(e){$('importMsg').textContent=e.message}}
@@ -499,6 +514,12 @@ async function pingAll(m){$('pingMsg').textContent=m==='http'?'全部真测速�
 async function pingGroup(si){$('pingMsg').textContent='本组真测速中…';try{await api('latency?sub='+si+'&method=http');$('pingMsg').textContent='本组测速完成';toast('本组测速完成','ok');}catch(e){$('pingMsg').textContent=e.message}refresh();}
 async function updateSub(addr){$('subMsg').textContent='更新中…';try{await api('subscriptions',{method:'PUT',body:JSON.stringify({address:addr})});$('subMsg').textContent='订阅已更新';toast('订阅已更新','ok');}catch(e){$('subMsg').textContent=e.message}refresh();}
 function updateSubIdx(idx){const s=(stateData.subscriptions||[])[idx-1];if(s)updateSub(s.address);}
+async function dedupeSub(idx){const t=toast('正在去重…');try{const d=await api('subscriptions/dedupe',{method:'POST',body:JSON.stringify({subscriptionId:idx})});t.update(d.deduped?`去重完成：去掉 ${d.deduped} 个重复节点，剩 ${d.remaining} 个`:'没有重复节点','ok');}catch(e){t.update('去重失败：'+e.message,'err')}refresh();}
+async function filterSub(idx){const s=(stateData.subscriptions||[])[idx-1];if(!s)return;
+ const inc=prompt('保留关键词（逗号分隔，匹配节点名；留空 = 全部保留）。\n例：日本,香港',s.filterInclude||'');if(inc===null)return;
+ const exc=prompt('排除关键词（逗号分隔，排除优先于保留；留空 = 不排除）。\n例：过期,测试',s.filterExclude||'');if(exc===null)return;
+ const t=toast('正在保存过滤设置…');try{const d=await api('subscriptions/filter',{method:'PUT',body:JSON.stringify({subscriptionId:idx,include:inc.trim(),exclude:exc.trim()})});
+ if(d.filterWarning)t.update(d.filterWarning,'err',12000);else t.update(d.filtered?`过滤已生效：去掉 ${d.filtered} 个，剩 ${d.remaining} 个`:'过滤已保存，当前节点全部保留','ok');}catch(e){t.update('过滤设置失败：'+e.message,'err')}refresh();}
 async function updateAllSubs(){$('subMsg').textContent='更新中…';try{const d=await api('subscriptions/update-all',{method:'POST',body:'{}'});$('subMsg').textContent=d.results.map(r=>r.ok?`成功 ${r.nodes} 个节点`:'失败：'+r.error).join('；');}catch(e){$('subMsg').textContent=e.message}refresh();}
 async function coreToggle(el){el.disabled=true;try{if(el.checked){await startCore();}else{await stopCore();}}finally{el.disabled=false;refresh();}}
 function toggleAvatarMenu(e){e.stopPropagation();$('avatarMenu').classList.toggle('open');}
@@ -540,6 +561,7 @@ async function loadAdvSettings(){try{const s=await api('settings');
  $('advSubRoute').value=s.proxyModeWhenSubscribe==='direct'?'direct':'proxy';
  $('advDnsMode').value=['remote','custom'].includes(s.dnsMode)?s.dnsMode:'system';
  $('advDnsServers').value=s.dnsServers||'';
+ $('advDnsHosts').value=s.dnsHosts||'';
  $('advDnsHijack').value=s.dnsHijack==='no'?'no':'yes';
  $('advAutoStrategy').value=['random','roundRobin','leastLoad'].includes(s.autoStrategy)?s.autoStrategy:'leastPing';
  advLoaded=true;syncCselLabels();syncDnsCustomVis();}catch(e){}}
@@ -552,6 +574,7 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.tunExcludeProcesses=$('advTunExclude').value.trim();
  s.proxyModeWhenSubscribe=$('advSubRoute').value;
  s.dnsMode=$('advDnsMode').value;s.dnsServers=$('advDnsServers').value.trim();
+ s.dnsHosts=$('advDnsHosts').value.trim();
  s.dnsHijack=$('advDnsHijack').value;
  s.autoStrategy=$('advAutoStrategy').value;
  await api('settings',{method:'PUT',body:JSON.stringify(s)});

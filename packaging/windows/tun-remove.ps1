@@ -10,7 +10,7 @@ schtasks /Delete /TN HapFQTun /F | Out-Null
 # 只关指向 HapFQ 端口的，别家软件的代理不动
 $inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $server = (Get-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer
-if ($server -match '127\.0\.0\.1:(20170|20171|20172)') {
+if ($server -match '(^|;)(socks|http|https)=127\.0\.0\.1:\d+' -or $server -match '127\.0\.0\.1:(20170|20171|20172)') {
   Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0
   Add-Type -Namespace WinINet -Name Native -MemberDefinition '[DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'
   [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null

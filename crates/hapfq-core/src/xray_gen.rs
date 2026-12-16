@@ -5,13 +5,13 @@
 
 use crate::node::{normalize_network, Node, Protocol};
 use crate::rules::{pac_uses_rules_text, parse_rules, preset_rules, rules_to_xray_rules, ExtOutbound, Rules};
-use crate::setting::{Ports, Setting};
+use crate::setting::{Ports, Setting, XRAY_API_PORT};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
 /// Xray StatsService API 端口：Ports.api 非 0 用它，0 时固定 20173（避开 20170-20172）
 pub fn stats_api_port(ports: &Ports) -> u16 {
-    if ports.api == 0 { 20173 } else { ports.api }
+    if ports.api == 0 { XRAY_API_PORT } else { ports.api }
 }
 
 /// 流量统计三件套：stats 开关 + StatsService + policy（入站/出站双向计数）。
@@ -229,15 +229,30 @@ fn dns_config(setting: &Setting) -> Option<Value> {
     if setting.dns_hijack == "no" {
         return None;
     }
+    // 自定义 hosts：解析失败时按无 hosts 处理（保存入口已校验，生成层不因坏数据拒启动）
+    let hosts = setting.dns_hosts_entries().unwrap_or_default();
+    let hosts_json = |hosts: &[(String, Vec<String>)]| -> Value {
+        let mut map = serde_json::Map::new();
+        for (d, ips) in hosts {
+            map.insert(d.clone(), json!(ips));
+        }
+        Value::Object(map)
+    };
     match setting.dns_mode.as_str() {
-        "remote" => Some(json!({
-            "tag": "hapfq-dns",
-            "servers": [
-                {"address": "223.5.5.5", "domains": ["geosite:cn"]},
-                "https://1.1.1.1/dns-query"
-            ],
-            "queryStrategy": "UseIP"
-        })),
+        "remote" => {
+            let mut v = json!({
+                "tag": "hapfq-dns",
+                "servers": [
+                    {"address": "223.5.5.5", "domains": ["geosite:cn"]},
+                    "https://1.1.1.1/dns-query"
+                ],
+                "queryStrategy": "UseIP"
+            });
+            if !hosts.is_empty() {
+                v["hosts"] = hosts_json(&hosts);
+            }
+            Some(v)
+        }
         "custom" => {
             let mut servers: Vec<Value> = setting
                 .dns_server_entries()
@@ -248,9 +263,21 @@ fn dns_config(setting: &Setting) -> Option<Value> {
             if servers.is_empty() {
                 servers = vec![json!("223.5.5.5"), json!("8.8.8.8")];
             }
-            Some(json!({"servers": servers, "queryStrategy": "UseIP"}))
+            let mut v = json!({"servers": servers, "queryStrategy": "UseIP"});
+            if !hosts.is_empty() {
+                v["hosts"] = hosts_json(&hosts);
+            }
+            Some(v)
         }
-        _ => None,
+        // system 模式：无 hosts 时不写 dns 段（与旧行为一致）；有 hosts 时写
+        // hosts + localhost（系统解析器），hosts 命中优先、其余仍走系统解析
+        _ => {
+            if hosts.is_empty() {
+                None
+            } else {
+                Some(json!({"hosts": hosts_json(&hosts), "servers": ["localhost"], "queryStrategy": "UseIP"}))
+            }
+        }
     }
 }
 
@@ -471,6 +498,15 @@ mod tests {
         let ra = parse_rules(DEFAULT_RULES).unwrap();
         let v = generate_xray(&sample(), &setting, &Ports::default(), &ra, &[]).unwrap();
         let inbounds = v["inbounds"].as_array().unwrap();
+        // 自定义端口：三个入站跟随 Ports 设置值（api 入站仍走内部端口）
+        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        let v = generate_xray(&sample(), &setting, &custom, &ra, &[]).unwrap();
+        let inbounds = v["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds[0]["port"], 11080);
+        assert_eq!(inbounds[1]["port"], 11081);
+        assert_eq!(inbounds[2]["port"], 11082);
+        let v = generate_xray(&sample(), &setting, &Ports::default(), &ra, &[]).unwrap();
+        let inbounds = v["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 4);
         assert_eq!(inbounds[0]["port"], 20170);
         assert_eq!(inbounds[2]["port"], 20172);
@@ -668,6 +704,34 @@ mod tests {
         assert_eq!(v["dns"]["servers"][0]["domains"][0], "geosite:cn");
         assert_eq!(v["dns"]["servers"][1], "https://1.1.1.1/dns-query");
         // dns_hijack=no：即使 remote 也不写 dns 段
+        s.dns_hijack = "no".into();
+        let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
+        assert!(v.get("dns").is_none());
+
+        // DNS hosts：remote/custom 注入 dns.hosts；system 写 hosts+localhost；hijack=no 不写
+        let mut s = Setting::default();
+        s.dns_mode = "remote".into();
+        s.dns_hosts = "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into();
+        let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
+        assert_eq!(v["dns"]["hosts"]["example.com"][0], "1.2.3.4");
+        assert_eq!(v["dns"]["hosts"]["example.com"][1], "5.6.7.8");
+        assert_eq!(v["dns"]["hosts"]["nas.home"][0], "192.168.1.10");
+        assert_eq!(v["dns"]["servers"][1], "https://1.1.1.1/dns-query");
+        // system + hosts：dns 段出现，servers 为 localhost（系统解析兜底）
+        s.dns_mode = "system".into();
+        let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
+        assert_eq!(v["dns"]["hosts"]["example.com"][0], "1.2.3.4");
+        assert_eq!(v["dns"]["servers"][0], "localhost");
+        // system + 无 hosts：与旧版一致，不写 dns 段（回归）
+        s.dns_hosts = String::new();
+        let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
+        assert!(v.get("dns").is_none());
+        // remote + 无 hosts：dns 段不带 hosts 键（回归）
+        s.dns_mode = "remote".into();
+        let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
+        assert!(v["dns"].get("hosts").is_none());
+        // hijack=no + hosts：不写 dns 段
+        s.dns_hosts = "example.com=1.2.3.4".into();
         s.dns_hijack = "no".into();
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert!(v.get("dns").is_none());

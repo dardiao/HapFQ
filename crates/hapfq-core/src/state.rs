@@ -22,7 +22,7 @@ pub struct Account {
     pub hash_phc: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Subscription {
     pub address: String,
     #[serde(default)]
@@ -38,6 +38,12 @@ pub struct Subscription {
     /// 上次成功更新时间（unix 秒），0 = 从未更新
     #[serde(default)]
     pub updated_at: i64,
+    /// 节点过滤「保留关键词」（逗号分隔，匹配别名，大小写不敏感；空 = 全留）
+    #[serde(default)]
+    pub filter_include: String,
+    /// 节点过滤「排除关键词」（逗号分隔；排除优先于保留）
+    #[serde(default)]
+    pub filter_exclude: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +184,114 @@ impl State {
         let before = self.servers.len();
         self.servers.retain(|n| !bogus(n));
         before - self.servers.len()
+    }
+
+    /// 替换一条订阅的节点列表并重映射引用：remap[旧下标] = Some(新下标) / None（被移除）。
+    /// 延迟数据按组挑一份（真测速表与 TCP 表各自挑：组内先出现且有值者优先）；
+    /// 连接指向被移除节点时清除连接；outbound 成员中被移除的剔除、pinned 被移除时清空。
+    fn replace_subscription_servers(&mut self, si: usize, kept: Vec<Node>, remap: &[Option<usize>]) {
+        let pick = |map: &HashMap<String, String>, group: &[usize]| -> Option<String> {
+            group.iter().filter_map(|&oi| map.get(&format!("sub:{}:{}", si + 1, oi + 1))).find(|v| !v.is_empty()).cloned()
+        };
+        let mut new_http: HashMap<String, String> = HashMap::new();
+        let mut new_tcp: HashMap<String, String> = HashMap::new();
+        for ni in 0..kept.len() {
+            let group: Vec<usize> = remap.iter().enumerate().filter(|(_, m)| **m == Some(ni)).map(|(oi, _)| oi).collect();
+            if let Some(v) = pick(&self.http_latencies, &group) {
+                new_http.insert(format!("sub:{}:{}", si + 1, ni + 1), v);
+            }
+            if let Some(v) = pick(&self.latencies, &group) {
+                new_tcp.insert(format!("sub:{}:{}", si + 1, ni + 1), v);
+            }
+        }
+        let prefix = format!("sub:{}:", si + 1);
+        self.http_latencies.retain(|k, _| !k.starts_with(&prefix));
+        self.latencies.retain(|k, _| !k.starts_with(&prefix));
+        self.http_latencies.extend(new_http);
+        self.latencies.extend(new_tcp);
+        // locator 重映射：指向本订阅被移除节点 -> None；指向保留节点 -> 新 locator；其余原样
+        let remap_loc = |loc: &str| -> Option<String> {
+            let parts: Vec<&str> = loc.split(':').collect();
+            if let ["sub", sid, id] = parts.as_slice() {
+                if sid.parse::<usize>().ok() == Some(si + 1) {
+                    if let Ok(i) = id.parse::<usize>() {
+                        return match remap.get(i.wrapping_sub(1)) {
+                            Some(Some(ni)) => Some(format!("sub:{}:{}", si + 1, ni + 1)),
+                            Some(None) => None,
+                            None => Some(loc.to_string()),
+                        };
+                    }
+                }
+            }
+            Some(loc.to_string())
+        };
+        if let Some(loc) = self.connected.clone() {
+            self.connected = remap_loc(&loc);
+        }
+        for g in &mut self.outbounds {
+            g.members = g.members.iter().filter_map(|m| remap_loc(m)).collect();
+            if let Some(p) = &g.pinned {
+                g.pinned = remap_loc(p);
+            }
+        }
+        self.subscriptions[si].servers = kept;
+    }
+
+    /// 手动去重一条订阅（si 为 0 起下标）：按身份键保留第一个，
+    /// 重复组的延迟数据合并到保留节点，连接指向同步重映射。返回去掉的个数。
+    pub fn dedupe_subscription(&mut self, si: usize) -> usize {
+        let Some(sub) = self.subscriptions.get(si) else { return 0 };
+        let mut kept_idx: HashMap<String, usize> = HashMap::new();
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(sub.servers.len());
+        let mut kept: Vec<Node> = Vec::new();
+        for n in &sub.servers {
+            let key = n.identity_key();
+            match kept_idx.get(&key) {
+                Some(&ni) => remap.push(Some(ni)),
+                None => {
+                    kept_idx.insert(key, kept.len());
+                    remap.push(Some(kept.len()));
+                    kept.push(n.clone());
+                }
+            }
+        }
+        let removed = sub.servers.len() - kept.len();
+        if removed == 0 {
+            return 0;
+        }
+        self.replace_subscription_servers(si, kept, &remap);
+        removed
+    }
+
+    /// 按该订阅已存的过滤关键词过滤当前节点列表（保存过滤设置时立即应用）。
+    /// 返回 (去掉个数, 保留个数)；调用方须在保留为 0 时决定是否回滚（本函数照常应用）。
+    pub fn filter_subscription(&mut self, si: usize) -> (usize, usize) {
+        let Some(sub) = self.subscriptions.get(si) else { return (0, 0) };
+        let (inc, exc) = (sub.filter_include.clone(), sub.filter_exclude.clone());
+        let include = crate::subscription::filter_keywords(&inc);
+        let exclude = crate::subscription::filter_keywords(&exc);
+        if include.is_empty() && exclude.is_empty() {
+            return (0, sub.servers.len());
+        }
+        let mut remap: Vec<Option<usize>> = Vec::with_capacity(sub.servers.len());
+        let mut kept: Vec<Node> = Vec::new();
+        for n in &sub.servers {
+            let name = n.name.to_lowercase();
+            let keep = (include.is_empty() || include.iter().any(|k| name.contains(k.as_str())))
+                && !exclude.iter().any(|k| name.contains(k.as_str()));
+            if keep {
+                remap.push(Some(kept.len()));
+                kept.push(n.clone());
+            } else {
+                remap.push(None);
+            }
+        }
+        let removed = sub.servers.len() - kept.len();
+        let kept_n = kept.len();
+        if removed > 0 {
+            self.replace_subscription_servers(si, kept, &remap);
+        }
+        (removed, kept_n)
     }
 
     pub fn connected_node(&self) -> Option<Node> {
@@ -384,6 +498,7 @@ impl State {
                 serde_json::json!({
                     "host": host, "address": s.address,
                     "remarks": s.remarks, "status": s.status, "info": s.info, "autoSelect": s.auto_select, "updatedAt": s.updated_at,
+                    "filterInclude": s.filter_include, "filterExclude": s.filter_exclude,
                     "servers": server_json(&s.servers, &|i| format!("sub:{}:{}", si + 1, i)),
                 })
             })
@@ -593,7 +708,7 @@ mod tests {
     fn clean_bogus_nodes_and_remap_connected() {
         let mut st = State::new();
         st.subscriptions.push(Subscription { address: "https://panel.example.com/api/v1/client/subscribe?token=x".into(), remarks: String::new(), servers: vec![],
-            status: String::new(), info: String::new(), auto_select: false, updated_at: 0 });
+            status: String::new(), info: String::new(), auto_select: false, updated_at: 0, ..Default::default() });
         st.servers.push(Node { name: "panel.example.com:8080".into(), protocol: Protocol::Http, address: "panel.example.com".into(), port: 8080, ..Default::default() });
         st.servers.push(Node { name: "myproxy".into(), protocol: Protocol::Http, address: "1.2.3.4".into(), port: 8080, ..Default::default() });
         st.connected = Some("server:2".into());
@@ -660,6 +775,7 @@ mod tests {
                 mk("anytls-fast", crate::node::Protocol::Anytls),
                 mk("untested", crate::node::Protocol::Vless),
             ],
+            ..Default::default()
         });
         st.http_latencies.insert("sub:1:1".into(), "300ms".into());
         st.http_latencies.insert("sub:1:2".into(), "50ms".into());
@@ -688,7 +804,7 @@ mod tests {
         for i in 1..=9 {
             servers.push(Node { name: format!("vless-{i}"), protocol: crate::node::Protocol::Vless, address: "1.2.3.4".into(), port: 443, ..Default::default() });
         }
-        st.subscriptions.push(Subscription { address: "https://example.com/sub".into(), remarks: String::new(), status: String::new(), info: String::new(), auto_select: false, updated_at: 0, servers });
+        st.subscriptions.push(Subscription { address: "https://example.com/sub".into(), remarks: String::new(), status: String::new(), info: String::new(), auto_select: false, updated_at: 0, servers, ..Default::default() });
         st.http_latencies.insert("sub:1:1".into(), "10ms".into());
         for i in 1..=9 {
             st.http_latencies.insert(format!("sub:1:{}", i + 1), format!("{}ms", 10 + i * 10));
@@ -705,12 +821,75 @@ mod tests {
                 Node { name: "hy2-fast".into(), protocol: crate::node::Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, ..Default::default() },
                 Node { name: "vless-1".into(), protocol: crate::node::Protocol::Vless, address: "1.2.3.4".into(), port: 443, ..Default::default() },
             ],
+            ..Default::default()
         });
         st.http_latencies.insert("sub:1:1".into(), "10ms".into());
         st.http_latencies.insert("sub:1:2".into(), "20ms".into());
         let cands = st.auto_candidates("auto:sub:1");
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].1.name, "hy2-fast");
+    }
+
+    #[test]
+    fn dedupe_subscription_merges_latency_and_remaps() {
+        let mut st = State::new();
+        let mk = |name: &str, addr: &str| Node { name: name.into(), protocol: Protocol::Vless, address: addr.into(), port: 443, credential: "u1".into(), network: "ws".into(), ..Default::default() };
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("A", "a.com"), mk("A-副本", "a.com"), mk("B", "b.com")],
+            ..Default::default()
+        });
+        // 副本有真测速、原节点只有 TCP：合并后保留节点应拿到真测速
+        st.latencies.insert("sub:1:1".into(), "10ms".into());
+        st.http_latencies.insert("sub:1:2".into(), "120ms".into());
+        st.http_latencies.insert("sub:1:3".into(), "80ms".into());
+        st.connected = Some("sub:1:2".into());
+        st.outbounds[0].members = vec!["sub:1:3".into(), "sub:1:2".into()];
+        assert_eq!(st.dedupe_subscription(0), 1);
+        assert_eq!(st.subscriptions[0].servers.len(), 2);
+        assert_eq!(st.subscriptions[0].servers[0].name, "A");
+        assert_eq!(st.http_latencies.get("sub:1:1").map(|s| s.as_str()), Some("120ms"));
+        assert_eq!(st.latencies.get("sub:1:1").map(|s| s.as_str()), Some("10ms"));
+        assert_eq!(st.http_latencies.get("sub:1:2").map(|s| s.as_str()), Some("80ms"));
+        // 连接指向副本 -> 重映射到保留节点；成员同步
+        assert_eq!(st.connected.as_deref(), Some("sub:1:1"));
+        assert_eq!(st.outbounds[0].members, vec!["sub:1:2".to_string(), "sub:1:1".to_string()]);
+        // 再去重无重复
+        assert_eq!(st.dedupe_subscription(0), 0);
+        // touch 带过滤字段
+        let t = st.touch(false);
+        assert_eq!(t["subscriptions"][0]["filterInclude"], "");
+    }
+
+    #[test]
+    fn filter_subscription_remaps_and_clears_connected() {
+        let mut st = State::new();
+        let mk = |name: &str| Node { name: name.into(), protocol: Protocol::Vless, address: "1.2.3.4".into(), port: 443, credential: name.into(), ..Default::default() };
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("日本-01"), mk("香港-02"), mk("日本-03")],
+            filter_include: "日本".into(),
+            ..Default::default()
+        });
+        st.http_latencies.insert("sub:1:3".into(), "66ms".into());
+        st.connected = Some("sub:1:3".into());
+        let (removed, kept) = st.filter_subscription(0);
+        assert_eq!((removed, kept), (1, 2));
+        assert_eq!(st.connected.as_deref(), Some("sub:1:2"));
+        assert_eq!(st.http_latencies.get("sub:1:2").map(|s| s.as_str()), Some("66ms"));
+        // 连接节点被过滤掉 -> 连接清除
+        st.subscriptions[0].filter_exclude = "03".into();
+        let (removed, kept) = st.filter_subscription(0);
+        assert_eq!((removed, kept), (1, 1));
+        assert!(st.connected.is_none());
+        // 无过滤设置时不动
+        st.subscriptions[0].filter_include.clear();
+        st.subscriptions[0].filter_exclude.clear();
+        assert_eq!(st.filter_subscription(0), (0, 1));
+        // 旧 JSON 无过滤字段可加载
+        let old = r#"{"account":null,"servers":[],"subscriptions":[{"address":"https://e.com/s","servers":[]}],"connected":null,"outbounds":[],"setting":{},"ports":{},"latencies":{}}"#;
+        let st2: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st2.subscriptions[0].filter_include, "");
     }
 
     #[test]

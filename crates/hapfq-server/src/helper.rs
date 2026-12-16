@@ -382,14 +382,36 @@ fn win_call(req: Value) -> Result<Value, String> {
             let dir = helper_dir();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             // 已有 tun-run 在跑时先停旧实例再起新配置：任务 MultipleInstancesPolicy=IgnoreNew，
-            // 直接 /Run 不会替换正在跑的旧实例，新配置不会生效
+            // 直接 /Run 不会替换正在跑的旧实例，新配置不会生效。
+            // 停旧实例先写停止标志等 tun-run 自行收尾 sing-box（干净恢复路由），
+            // 不能标志与 /End 同时发：/End 硬杀 tun-run 会让 sing-box 成孤儿占着路由；
+            // 等不到干净退出才 /End + 终止兜底，等满仍活着就报错而不是带病 /Run
             if win_running() {
                 let _ = std::fs::write(win_stop_flag(), "stop");
-                let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-                if let Some(pid) = win_read_state_pid() {
-                    terminate_pid(pid);
+                let mut stopped = false;
+                for _ in 0..20 {
+                    if !win_running() {
+                        stopped = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                if !stopped {
+                    let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    if let Some(pid) = win_read_state_pid() {
+                        terminate_pid(pid);
+                    }
+                    for _ in 0..10 {
+                        if !win_running() {
+                            stopped = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                if !stopped {
+                    return Err("旧 TUN 未能停止：请先在页面关 TUN，或运行 hapfq rescue 后重试".into());
+                }
                 let _ = std::fs::remove_file(win_state_path());
             }
             let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
@@ -398,7 +420,10 @@ fn win_call(req: Value) -> Result<Value, String> {
             let _ = std::fs::remove_file(dir.join("tun-error.txt"));
             let out = Command::new("schtasks").args(["/Run", "/TN", TUN_TASK]).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
-                return Err(format!("启动 TUN 计划任务失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                // schtasks 的错误信息在 stdout 还是 stderr 随版本而变，两边都带上免得报空错
+                let msg = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let msg = msg.trim();
+                return Err(format!("启动 TUN 计划任务失败: {}", if msg.is_empty() { "schtasks 无输出" } else { msg }));
             }
             // 等 tun-run 写状态并确认 sing-box 活着（最多 10 秒）；tun-run 失败会写 tun-error.txt
             for _ in 0..50 {
@@ -415,10 +440,33 @@ fn win_call(req: Value) -> Result<Value, String> {
             Err("TUN 启动超时：sing-box 未在 10 秒内就绪，请查看 %ProgramData%\\HapFQ\\tun.log".into())
         }
         Some("stop") => {
+            // 先写停止标志等 tun-run 自行终止 sing-box 并删状态文件（路由干净恢复），
+            // /End 只作等不到干净退出时的兜底：/End 硬杀 tun-run 会让 sing-box 成孤儿占路由
             let _ = std::fs::write(win_stop_flag(), "stop");
-            let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-            if let Some(pid) = win_read_state_pid() {
-                terminate_pid(pid);
+            let mut stopped = !win_running();
+            for _ in 0..20 {
+                if stopped {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                stopped = !win_running();
+            }
+            if !stopped {
+                let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                if let Some(pid) = win_read_state_pid() {
+                    terminate_pid(pid);
+                }
+                for _ in 0..10 {
+                    if !win_running() {
+                        stopped = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if !stopped {
+                // 状态文件保留：守护须如实显示 TUN 仍在运行，不能删了状态假装已停
+                return Err("TUN 未能停止：sing-box 仍在运行，请运行 hapfq rescue（可能需管理员终端）".into());
             }
             let _ = std::fs::remove_file(win_state_path());
             Ok(json!({"ok": true, "running": false}))
@@ -500,6 +548,13 @@ pub fn win_installed() -> bool {
     // （守护以普通用户运行，查到的是「拒绝访问」，会误判未安装）。改查安装脚本
     // 落盘的文件；任务本身的可运行性由任务 XML 的 SecurityDescriptor 保证。
     helper_dir().join("helper-version.txt").exists() && singbox_path().exists()
+}
+
+/// 安装前清掉版本标记：安装验证靠「标记被本次脚本重写为当前版本」判定成功，
+/// 旧标记不清掉的话 UAC 被取消时也会误判安装成功（升级机上文件本就存在）
+#[cfg(target_os = "windows")]
+pub fn win_clear_version_marker() {
+    let _ = std::fs::remove_file(helper_dir().join("helper-version.txt"));
 }
 
 pub fn installed() -> bool {
