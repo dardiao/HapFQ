@@ -1201,11 +1201,11 @@ mod tests {
         let rules = v["route"]["rules"].as_array().unwrap();
         let pnames: Vec<&str> = rules[2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         // xray 恒在首位，用户进程去空、去空格、去重追加
-        assert_eq!(pnames, vec!["xray", "WeChat", "QQ"]);
+        assert_eq!(pnames, vec!["xray", "xray.exe", "WeChat", "QQ"]);
         // 默认空串：只有 xray
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], dir, &Rules::default(), &[]);
         let pnames: Vec<&str> = v["route"]["rules"][2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        assert_eq!(pnames, vec!["xray"]);
+        assert_eq!(pnames, vec!["xray", "xray.exe"]);
     }
 }
 
@@ -1225,6 +1225,11 @@ pub fn tun_inbound_excluding(exclude_cidrs: &[String]) -> Value {
         "auto_route": true, "strict_route": false,
         "stack": "system"
     });
+    // Windows 的 TUN 网卡固定命名，守护靠网卡名对账 TUN 是否真起来（wintun 驱动）
+    #[cfg(target_os = "windows")]
+    {
+        v["interface_name"] = json!("HapFQ");
+    }
     if !exclude_cidrs.is_empty() {
         v["route_exclude_address"] = json!(exclude_cidrs);
     }
@@ -1301,7 +1306,8 @@ pub fn generate_singbox_tun_chain(
     // 不是节点域名，域名规则也命中不了；按进程排除与 IP/SNI 无关。
     // 放在 hijack-dns 之后：Xray 的 DNS 查询仍被劫持由 sing-box 应答（节点域名走 dns-local）。
     // 用户在设置里填的 TUN 排除进程（tun_exclude_processes）追加在 xray 之后，去空去重。
-    let mut process_names: Vec<String> = vec!["xray".to_string()];
+    // Windows 上进程名带 .exe 后缀，两个都列（防环路主防线在 Windows 上同样生效）
+    let mut process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string()];
     for p in setting.tun_exclude_processes.split(',') {
         let p = p.trim();
         if !p.is_empty() && !process_names.iter().any(|x| x == p) {

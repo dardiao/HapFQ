@@ -1,6 +1,6 @@
 # HapFQ
 
-HapFQ 是 macOS 上以服务方式运行、浏览器里用的代理客户端：管理外部 Xray / sing-box 核心，
+HapFQ 是在 macOS 与 Windows 上以服务方式运行、浏览器里用的代理客户端：管理外部 Xray / sing-box 核心，
 支持订阅与分享链接导入、节点分组、自动选最快节点、自研分流规则与 TUN 全机代理。
 
 > 本项目不自研 VMess/VLESS/Trojan 等协议握手，真正跑流量的是外部核心子进程
@@ -12,7 +12,7 @@ HapFQ 是 macOS 上以服务方式运行、浏览器里用的代理客户端：�
 - **自动选最快**：按真测速排名取候选入组，核心内部持续探测自动切换（最快/随机/轮询/最少连接四种策略）；页面显示当前出口与延迟。
 - **测速**：真测速（经节点发 HTTP 请求测完整链路）与 TCPing 分开显示。
 - **分流**：自研行式规则语言（`suffix:cn -> direct`）；白名单/黑名单/GFWList/全局/自定义五种模式一键切换；GFWList 与 Geo 数据一键更新；DNS 模式（系统/远程 DoH/自定义）与 DNS 劫持。
-- **系统代理与 TUN**：macOS 系统代理（规则/全局两档）；TUN 透明代理捕获全机流量（特权 helper 一键安装，停核自动关 TUN 恢复路由）；TUN 与系统代理互斥，核心异常死亡自动回滚不断网。
+- **系统代理与 TUN**：系统代理（规则/全局两档；macOS 走 networksetup，Windows 走注册表 + WinINet 刷新）；TUN 透明代理捕获全机流量（macOS 特权 helper / Windows 计划任务 + wintun，停核自动关 TUN 恢复路由）；TUN 与系统代理互斥，核心异常死亡自动回滚不断网。
 - **流量统计**：实时上下行速率、本次与累计流量。
 - **更新与备份**：Xray/sing-box 在线查版与一键更新（校验 + 失败回滚）；配置备份导出/恢复（不含账号密码）。
 - **界面**：桌面客户端式布局——顶部标签页（节点/分流规则/设置/更新与备份）、节点表格、底部日志面板与状态栏；单文件内嵌 Web UI，无构建步骤。
@@ -32,6 +32,14 @@ HAPFQ_CORE=/path/to/xray ./target/release/hapfq
 zsh build-pkg-local.sh   # 产物 HapFQ-<版本>-macos-arm64.pkg
 ```
 
+Windows 安装：从 GitHub Releases 下载 `HapFQ-<版本>-windows-x86_64-setup.exe` 双击安装
+（或解压 `HapFQ-<版本>-windows-x86_64-portable.zip` 免安装使用，TUN 需以管理员身份运行
+包内 `tun-setup.ps1` 一次）。安装包未签名，SmartScreen 弹出时点「更多信息」→「仍要运行」。
+安装会创建 TUN 计划任务（SYSTEM 最高权限，开启 TUN 时 Windows 可能弹 UAC 授权，属正常）；
+装完自动启动守护并打开页面，登录时自动启动（可在安装向导里取消）。数据目录
+`%USERPROFILE%\.hapfq`，与 macOS 互不相通，首次使用需重新注册账户。
+页面打不开时在终端执行 `hapfq.exe rescue` 一键恢复直连。
+
 环境变量：
 
 | 变量 | 默认 | 说明 |
@@ -47,12 +55,14 @@ zsh build-pkg-local.sh   # 产物 HapFQ-<版本>-macos-arm64.pkg
 ## 架构
 
 - `hapfq-core`：节点/链接/订阅解析、分流规则、Xray/sing-box 配置生成、核心进程管理、状态（SQLite）、测速。
-- `hapfq-server`：axum 守护服务，内嵌单文件 Web UI；macOS 系统代理、TUN 特权 helper、存活巡检。
+- `hapfq-server`：axum 守护服务，内嵌单文件 Web UI；系统代理（macOS/Windows）、TUN 特权编排、存活巡检。
 
 详见 `docs/ARCHITECTURE.md`。
 
 ## 更新日志
 
+- 1.6.1：Windows 打包审计修正——TUN 计划任务改 XML 创建（避开中文系统 schtasks 日期格式与引号坑、取消默认 72 小时执行上限）、重开 TUN 先停旧实例、卸载与覆盖安装时清理指向 HapFQ 的系统代理、装完等守护监听就绪再打开页面、CI 增加 Inno Setup 与简体中文语言文件兜底
+- 1.6.0：恢复 Windows x86_64 完整支持——系统代理（注册表 + WinINet 刷新）、TUN（计划任务 + wintun，tun-run 子命令）、登录自启、rescue 命令 Windows 版；CI 增加 windows-2025 构建（Inno Setup 安装包 + portable zip）与 workflow_dispatch 手动验证触发；macOS 行为不变
 - 1.5.18：页面每 5 秒轮询状态，外部停核（rescue/核心异常退出）后 TUN 与核心显示自动跟上，不再停留在旧状态
 - 1.5.17：状态栏「当前节点」列放宽显示全名（去掉截断），各列分隔线加深
 - 1.5.16：设置页新增「紧急恢复」卡片，页面内常驻 rescue 命令与复制按钮

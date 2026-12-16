@@ -900,7 +900,27 @@ fn exe_dir() -> Option<PathBuf> {
 
 /// 用户主目录
 fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_default()
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()
+}
+
+/// 核心二进制文件名（Windows 带 .exe）
+fn core_bin_name(name: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Windows curl 附加参数：schannel 吊销检查在吊销服务器不可达时会误杀下载
+/// （CRYPT_E_REVOCATION_OFFLINE），--ssl-revoke-best-effort 只在吊销检查本身
+/// 失败时放行，证书校验照常。非 Windows 为空。
+fn win_curl_extra() -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec!["--ssl-revoke-best-effort".into()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Xray 核心：setting.corePath → HAPFQ_CORE → 数据目录/PATH
@@ -917,12 +937,12 @@ fn find_xray(setting: &Setting) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_in_path("xray")
+    find_in_path(&core_bin_name("xray"))
 }
 
 /// sing-box 核心：数据目录/PATH 中的 sing-box（HAPFQ_CORE 指向 xray，不能混用）
 fn find_singbox() -> Option<PathBuf> {
-    find_in_path("sing-box")
+    find_in_path(&core_bin_name("sing-box"))
 }
 
 fn rules_dir() -> PathBuf {
@@ -937,6 +957,7 @@ fn singbox_platform() -> Option<&'static str> {
         ("macos", "x86_64") => Some("darwin-amd64"),
         ("linux", "x86_64") => Some("linux-amd64"),
         ("linux", "aarch64") => Some("linux-arm64"),
+        ("windows", "x86_64") => Some("windows-amd64"),
         _ => None,
     }
 }
@@ -1017,6 +1038,28 @@ fn is_hapfq_proxy_url(url: &str, ports: &Ports) -> bool {
 /// 当前系统代理（可能是用户已开的其他 VPN 的系统代理模式）。
 /// 若系统代理指向 HapFQ 自己的端口但核心没运行，那是死端口，跳过。
 async fn macos_system_proxy_url(app: &Shared) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let enable_out = run_tool(&["reg", "query", WIN_INET_KEY, "/v", "ProxyEnable"], Duration::from_secs(5)).await.ok()?;
+        let server_out = run_tool(&["reg", "query", WIN_INET_KEY, "/v", "ProxyServer"], Duration::from_secs(5)).await.ok()?;
+        let (enabled, server) = parse_win_proxy(&enable_out, &server_out);
+        if !enabled || server.is_empty() {
+            return None;
+        }
+        // ProxyServer 可能是 http=..;https=.. / socks=.. / 裸 host:port，取一个可用的转 URL
+        let first = server.split(';').next().unwrap_or("").trim();
+        let (scheme, hostport) = match first.split_once('=') {
+            Some(("socks", hp)) => ("socks5h", hp),
+            Some((_, hp)) => ("http", hp),
+            None => ("http", first),
+        };
+        let url = format!("{scheme}://{hostport}");
+        let ports = app.state.lock().await.ports.clone();
+        if is_hapfq_proxy_url(&url, &ports) && !core_running(app).await {
+            return None;
+        }
+        return Some(url);
+    }
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -1254,6 +1297,7 @@ async fn strip_quarantine(path: &std::path::Path) {
 /// HEAD 拿总大小（跟重定向取最后一个 content-length）
 async fn remote_size(extra: &[String], url: &str) -> Option<u64> {
     let mut args: Vec<String> = vec!["curl".into(), "-sSIL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "30".into()];
+    args.extend(win_curl_extra());
     args.extend(extra.iter().cloned());
     args.push(url.to_string());
     let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -1276,6 +1320,7 @@ async fn download_segment(url: String, extra: Vec<String>, seg_path: PathBuf, st
         }
         let range = format!("{}-{}", start + cur, end);
         let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
+        args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push("-r".into());
         args.push(range);
@@ -1318,13 +1363,19 @@ async fn download_segment(url: String, extra: Vec<String>, seg_path: PathBuf, st
 async fn install_singbox_from_tar(app: &Shared, tar_path: &std::path::Path, ver: &str, platform: &str, target: &std::path::Path, manual: &str) -> Result<(), String> {
     let tmp_dir = data_dir().join(".singbox-dl");
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let tar_result = run_tool(&["tar", "--no-same-owner", "-xzf", &tar_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(60)).await;
-    let extracted = tmp_dir.join(format!("sing-box-{ver}-{platform}")).join("sing-box");
+    // Windows 自带 bsdtar 能解 zip；Unix 用 GNU tar 解 tar.gz
+    let tar_result = if cfg!(target_os = "windows") {
+        run_tool(&["tar", "-xf", &tar_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(60)).await
+    } else {
+        run_tool(&["tar", "--no-same-owner", "-xzf", &tar_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(60)).await
+    };
+    let extracted = tmp_dir.join(format!("sing-box-{ver}-{platform}")).join(core_bin_name("sing-box"));
     if !extracted.exists() {
         return Err(format!("sing-box 解压失败: {}。{manual}", tar_result.err().unwrap_or_else(|| "解压后没找到二进制".into())));
     }
     // 换前校验：新二进制必须能跑 version 且解析出版本号，否则不动 target
     // （坏包/错架构包覆盖旧版会让核心直接起不来）
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755));
@@ -1338,6 +1389,7 @@ async fn install_singbox_from_tar(app: &Shared, tar_path: &std::path::Path, ver:
     // staged 替换：copy 到同目录临时名 -> chmod -> 备份旧版 -> rename（旧版留 .bak 供回滚）
     let staged = staged_path(target);
     std::fs::copy(&extracted, &staged).map_err(|e| format!("sing-box 安装失败: {e}。{manual}"))?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
@@ -1361,13 +1413,13 @@ async fn ensure_singbox(app: &Shared) -> Result<PathBuf, String> {
         strip_quarantine(&p).await;
         return Ok(p);
     }
-    let target = data_dir().join("sing-box");
+    let target = data_dir().join(core_bin_name("sing-box"));
     let platform = singbox_platform().ok_or_else(|| {
         format!("当前平台（{}/{}）没有预置的 sing-box 自动下载资产，请手动下载 sing-box 放到 {} 后重试", std::env::consts::OS, std::env::consts::ARCH, target.display())
     })?;
     let tag = SINGBOX_TAG;
     let ver = tag.trim_start_matches('v');
-    let asset = format!("sing-box-{ver}-{platform}.tar.gz");
+    let asset = format!("sing-box-{ver}-{platform}.{}", if cfg!(target_os = "windows") { "zip" } else { "tar.gz" });
     let url = format!("https://github.com/SagerNet/sing-box/releases/download/{tag}/{asset}");
     let manual = format!("可手动下载 {url}，把 {asset} 放到 ~/Downloads/HapFQ 后重试（会自动用本地包），或解压后把 {} 放到 {}", "sing-box", target.display());
     let tmp_dir = data_dir().join(".singbox-dl");
@@ -1474,6 +1526,7 @@ async fn ensure_singbox(app: &Shared) -> Result<PathBuf, String> {
             _ => {
                 // 拿不到总大小：单流断点续传
                 let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "-C".into(), "-".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
+                args.extend(win_curl_extra());
                 args.extend(extra.iter().cloned());
                 args.push("-o".into());
                 args.push(tar_path.to_string_lossy().to_string());
@@ -1539,7 +1592,8 @@ async fn ensure_rulesets(app: &Shared) {
         let mut last_err = String::new();
         if via_socks {
             let proxy = format!("127.0.0.1:{socks_port}");
-            let cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--socks5-hostname".into(), proxy.clone(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
+            let mut cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--socks5-hostname".into(), proxy.clone(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
+            cargs.extend(win_curl_extra());
             let crefs: Vec<&str> = cargs.iter().map(|a| a.as_str()).collect();
             match run_tool(&crefs, Duration::from_secs(35)).await {
                 Ok(_) => done = true,
@@ -1547,7 +1601,8 @@ async fn ensure_rulesets(app: &Shared) {
             }
         }
         if !done {
-            let cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
+            let mut cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
+            cargs.extend(win_curl_extra());
             let crefs: Vec<&str> = cargs.iter().map(|a| a.as_str()).collect();
             match run_tool(&crefs, Duration::from_secs(35)).await {
                 Ok(_) => done = true,
@@ -2178,6 +2233,7 @@ async fn download_file(app: &Shared, url: &str, dest: &std::path::Path, timeout_
     let mut errs: Vec<String> = Vec::new();
     for (label, extra) in &attempts {
         let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string()];
+        args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push("-o".into());
         args.push(tmp.to_string_lossy().to_string());
@@ -2207,6 +2263,7 @@ async fn fetch_text_via_attempts(app: &Shared, url: &str) -> Result<String, Stri
     let mut errs: Vec<String> = Vec::new();
     for (label, extra) in &attempts {
         let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "30".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
+        args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push(url.to_string());
         let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -2609,6 +2666,12 @@ async fn latest_github_tag(app: &Shared, repo: &str) -> Option<String> {
 /// /Library/PrivilegedHelperTools/hapfq-sing-box，helper 以同目录副本运行 TUN 核心。
 /// 在线更新只换数据目录副本，这份不跟着变——重装辅助服务时才刷新。
 fn tun_singbox_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        return PathBuf::from(base).join("HapFQ").join("hapfq-sing-box.exe");
+    }
+    #[cfg(not(target_os = "windows"))]
     PathBuf::from("/Library/PrivilegedHelperTools/hapfq-sing-box")
 }
 
@@ -2663,6 +2726,7 @@ fn xray_asset_name() -> Option<&'static str> {
         ("macos", "x86_64") => Some("Xray-macos-64.zip"),
         ("linux", "x86_64") => Some("Xray-linux-64.zip"),
         ("linux", "aarch64") => Some("Xray-linux-arm64-v8a.zip"),
+        ("windows", "x86_64") => Some("Xray-windows-64.zip"),
         _ => None,
     }
 }
@@ -2699,17 +2763,23 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
     let _ = std::fs::create_dir_all(&xdir);
     let zip_s = zip_path.to_string_lossy().to_string();
     let xdir_s = xdir.to_string_lossy().to_string();
-    if run_tool(&["unzip", "-o", "-q", &zip_s, "-d", &xdir_s], Duration::from_secs(120)).await.is_err() {
+    // Windows 自带 bsdtar 解 zip；Unix 先 unzip 后 python3 兜底
+    if cfg!(target_os = "windows") {
+        run_tool(&["tar", "-xf", &zip_s, "-C", &xdir_s], Duration::from_secs(120)).await.map_err(|e| format!("Xray 解压失败: {e}"))?;
+    } else if run_tool(&["unzip", "-o", "-q", &zip_s, "-d", &xdir_s], Duration::from_secs(120)).await.is_err() {
         run_tool(&["python3", "-m", "zipfile", "-e", &zip_s, &xdir_s], Duration::from_secs(120)).await.map_err(|e| format!("Xray 解压失败: {e}"))?;
     }
-    let bin = xdir.join("xray");
+    let bin = xdir.join(core_bin_name("xray"));
     if !bin.exists() {
         return Err("Xray 解压后没找到二进制".into());
     }
     // 换前校验：新二进制必须能跑 version 且解析出版本号，否则不动 target
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        }
     }
     let bin_s = bin.to_string_lossy().to_string();
     match run_tool(&[&bin_s, "version"], Duration::from_secs(10)).await {
@@ -2717,9 +2787,10 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
         Ok(_) => return Err("Xray 新二进制校验失败（version 输出无法解析），已放弃安装".into()),
         Err(e) => return Err(format!("Xray 新二进制校验失败（version 跑不起来）: {e}")),
     }
-    let target = data_dir().join("xray");
+    let target = data_dir().join(core_bin_name("xray"));
     let staged = data_dir().join(".xray-new");
     std::fs::copy(&bin, &staged).map_err(|e| format!("Xray 安装失败: {e}"))?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
@@ -2756,13 +2827,13 @@ async fn update_singbox_binary(app: &Shared) -> Result<String, String> {
     let tag = latest_github_tag(app, "SagerNet/sing-box").await.ok_or("查不到 sing-box 最新版（GitHub API 不可达）")?;
     let platform = singbox_platform().ok_or_else(|| format!("当前平台（{}/{}）没有预置的 sing-box 资产", std::env::consts::OS, std::env::consts::ARCH))?;
     let ver = tag.trim_start_matches('v');
-    let asset = format!("sing-box-{ver}-{platform}.tar.gz");
+    let asset = format!("sing-box-{ver}-{platform}.{}", if cfg!(target_os = "windows") { "zip" } else { "tar.gz" });
     let url = format!("https://github.com/SagerNet/sing-box/releases/download/{tag}/{asset}");
     let dl_dir = data_dir().join(".core-dl");
     let _ = std::fs::create_dir_all(&dl_dir);
     let tar_path = dl_dir.join(&asset);
     download_file(app, &url, &tar_path, 600).await?;
-    let target = data_dir().join("sing-box");
+    let target = data_dir().join(core_bin_name("sing-box"));
     install_singbox_from_tar(app, &tar_path, ver, platform, &target, "可手动下载后把 sing-box 放到数据目录").await?;
     let _ = std::fs::remove_dir_all(&dl_dir);
     Ok(ver.to_string())
@@ -2772,8 +2843,8 @@ async fn update_singbox_binary(app: &Shared) -> Result<String, String> {
 /// 备份不存在返回 false（调用方如实提示无可回滚）。
 fn restore_core_backup(core: &str) -> bool {
     let target = match core {
-        "xray" => data_dir().join("xray"),
-        "sing-box" => data_dir().join("sing-box"),
+        "xray" => data_dir().join(core_bin_name("xray")),
+        "sing-box" => data_dir().join(core_bin_name("sing-box")),
         _ => return false,
     };
     let bak = backup_path(&target);
@@ -3043,9 +3114,22 @@ async fn startup_reconcile(app: &Shared) {
     }
     for cfg in ["core.json", "singbox.json"] {
         let path = data_dir().join(cfg).display().to_string();
-        // pkill 找到并杀掉进程时退出码 0（run_tool 把非零退出当错误返回）
-        if run_tool(&["pkill", "-f", &path], Duration::from_secs(5)).await.is_ok() {
-            log(app, format!("启动对账：已终止孤儿核心进程（{cfg}）")).await;
+        #[cfg(target_os = "windows")]
+        {
+            // Windows 按命令行含配置路径精确匹配（CIM 查询），不误杀其他 xray/sing-box
+            let script = format!(
+                "Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{path}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}"
+            );
+            if run_tool(&["powershell", "-NoProfile", "-NonInteractive", "-Command", &script], Duration::from_secs(10)).await.is_ok() {
+                log(app, format!("启动对账：已终止孤儿核心进程（{cfg}）")).await;
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // pkill 找到并杀掉进程时退出码 0（run_tool 把非零退出当错误返回）
+            if run_tool(&["pkill", "-f", &path], Duration::from_secs(5)).await.is_ok() {
+                log(app, format!("启动对账：已终止孤儿核心进程（{cfg}）")).await;
+            }
         }
     }
     rollback_sysproxy_if_down(app).await;
@@ -3184,6 +3268,10 @@ fn tail_file(path: &str, max_chars: usize) -> String {
 }
 
 async fn install_helper(app: &Shared) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        return install_helper_win(app).await;
+    }
     if !cfg!(target_os = "macos") {
         return Err("TUN 辅助服务不支持当前系统".into());
     }
@@ -3236,6 +3324,84 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
     let log_tail = tail_file("/tmp/hapfq-tun-install.log", 500);
     let helper_tail = tail_file("/var/log/hapfq-helper.log", 300);
     Err(format!("辅助服务未响应。安装日志: {log_tail}；helper 日志: {helper_tail}"))
+}
+
+
+/// Windows TUN 安装脚本（纯函数，可测）：以管理员权限运行的 PowerShell。
+/// 建 %ProgramData%\HapFQ（Users 可写配置）、复制 sing-box + wintun.dll、
+/// 写 helper-version.txt、创建计划任务 HapFQTun（SYSTEM、最高权限、远期触发只手动 /Run）。
+/// 任务用 XML 创建：schtasks /TR 的引号与 /SD 日期格式都受区域设置影响（中文 Windows 上
+/// /SD 01/01/2099 可能被拒、单引号路径会建出无法启动的任务），XML 的 ISO 日期与
+/// Command 元素无此问题；ExecutionTimeLimit PT0S 取消默认 72 小时上限（tun-run 常驻）。
+fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         Write-Output 'INSTALL_OK'\r\n",
+        exe = exe.display(),
+        workdir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        singbox = singbox.display(),
+        wintun = wintun.display(),
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[cfg(target_os = "windows")]
+async fn install_helper_win(app: &Shared) -> Result<(), String> {
+    log(app, "TUN install (win) step 1/3: prepare sing-box + wintun".into()).await;
+    set_install_step(app, "准备 sing-box 与 wintun…").await;
+    let singbox = ensure_singbox(app).await?;
+    ensure_rulesets(app).await;
+    let wintun = ensure_wintun(app).await?;
+    log(app, "TUN install (win) step 2/3: elevated install script (UAC)".into()).await;
+    set_install_step(app, "等待管理员授权（UAC）…").await;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script_path = data_dir().join("tun-install-gen.ps1");
+    // PowerShell 5.1 对无 BOM 的 UTF-8 按 ANSI 解码，中文必乱码：脚本必须带 UTF-8 BOM
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend(build_install_script_win(&exe, &singbox, &wintun).as_bytes());
+    std::fs::write(&script_path, bytes).map_err(|e| e.to_string())?;
+    let ps = format!(
+        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'",
+        script_path.display()
+    );
+    run_cmd_timeout(&["powershell".into(), "-NoProfile".into(), "-Command".into(), ps], Duration::from_secs(180))
+        .await
+        .map_err(|e| format!("管理员安装失败（UAC 被取消？）: {e}"))?;
+    log(app, "TUN install (win) step 3/3: verify task".into()).await;
+    set_install_step(app, "验证计划任务…").await;
+    for _ in 0..25 {
+        if helper_call(helper::installed).await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err("计划任务 HapFQTun 未就绪：请确认 UAC 已批准，或以管理员身份运行安装包修复".into())
+}
+
+/// 确保 wintun.dll 就绪：exe 同目录（安装包随附）-> 数据目录 -> 官方包下载（wintun.net）。
+#[cfg(target_os = "windows")]
+async fn ensure_wintun(app: &Shared) -> Result<PathBuf, String> {
+    if let Some(d) = exe_dir() {
+        let p = d.join("wintun.dll");
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    let target = data_dir().join("wintun.dll");
+    if target.exists() {
+        return Ok(target);
+    }
+    let url = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+    let zip_path = data_dir().join("wintun-0.14.1.zip");
+    download_file(app, url, &zip_path, 300).await?;
+    let tmp_dir = data_dir().join(".wintun-dl");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    run_tool(&["tar", "-xf", &zip_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(60)).await?;
+    let src = tmp_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
+    if !src.exists() {
+        return Err(format!("wintun 解压后没找到 amd64 wintun.dll，可手动下载 {url} 解压后把 wintun.dll 放到 {}", target.display()));
+    }
+    std::fs::copy(&src, &target).map_err(|e| format!("wintun 安装失败: {e}"))?;
+    Ok(target)
 }
 
 async fn post_tun_install(AxState(app): AxState<Shared>) -> Response {
@@ -3404,6 +3570,76 @@ fn sysproxy_commands(services: &[String], ports: &Ports, on: bool, mode: &str) -
     cmds
 }
 
+// ---------- 系统代理（Windows 注册表）----------
+/// Windows 系统代理注册表键（WinINet 按用户设置）
+const WIN_INET_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+/// 本地/内网绕过列表（ProxyOverride）
+const WIN_PROXY_OVERRIDE: &str = "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*";
+
+/// 构造 Windows 系统代理命令序列（纯函数，可测）：reg add 写注册表 + PowerShell 广播
+/// WinINet 设置变更（InternetSetOption 39/37），让已打开的浏览器立即生效。
+/// mode="rule"：ProxyServer=http=规则口;https=规则口；mode="global"：socks= socks 口；
+/// on=false：ProxyEnable=0（保留 ProxyServer 值，与系统设置关代理一致）。
+fn win_sysproxy_commands(ports: &Ports, on: bool, mode: &str) -> Vec<Vec<String>> {
+    let reg = |args: Vec<String>| -> Vec<String> { std::iter::once("reg".to_string()).chain(args).collect() };
+    let mut cmds = Vec::new();
+    if on {
+        let server = if mode == "rule" {
+            format!("http=127.0.0.1:{};https=127.0.0.1:{}", ports.http_with_pac, ports.http_with_pac)
+        } else {
+            format!("socks=127.0.0.1:{}", ports.socks5)
+        };
+        cmds.push(reg(vec!["add".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyServer".into(), "/t".into(), "REG_SZ".into(), "/d".into(), server, "/f".into()]));
+        cmds.push(reg(vec!["add".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyOverride".into(), "/t".into(), "REG_SZ".into(), "/d".into(), WIN_PROXY_OVERRIDE.into(), "/f".into()]));
+        cmds.push(reg(vec!["add".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyEnable".into(), "/t".into(), "REG_DWORD".into(), "/d".into(), "1".into(), "/f".into()]));
+    } else {
+        cmds.push(reg(vec!["add".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyEnable".into(), "/t".into(), "REG_DWORD".into(), "/d".into(), "0".into(), "/f".into()]));
+    }
+    cmds.push(win_wininet_refresh_command());
+    cmds
+}
+
+/// WinINet 刷新命令（纯函数）：广播设置变更，浏览器无需重启即生效
+fn win_wininet_refresh_command() -> Vec<String> {
+    let script = "Add-Type -Namespace WinINet -Name Native -MemberDefinition '[DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'; [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null";
+    vec!["powershell".into(), "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()]
+}
+
+/// 解析 `reg query ... /v ProxyEnable` 与 `/v ProxyServer` 输出（纯函数，可测）。
+/// 返回 (是否启用, ProxyServer 原值)。端口必须精确等于 HapFQ 的才算 HapFQ 开启，
+/// 别软件写的本机代理（如 127.0.0.1:3067）归 external。
+fn parse_win_proxy(enable_out: &str, server_out: &str) -> (bool, String) {
+    let enabled = enable_out.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with("ProxyEnable") && (l.ends_with("0x1") || l.ends_with("1"))
+    });
+    let server = server_out
+        .lines()
+        .find_map(|l| {
+            let l = l.trim();
+            l.strip_prefix("ProxyServer").map(|rest| {
+                rest.trim().strip_prefix("REG_SZ").map(|v| v.trim().to_string()).unwrap_or_else(|| rest.trim().to_string())
+            })
+        })
+        .unwrap_or_default();
+    (enabled, server)
+}
+
+/// 由 ProxyServer 值判定 HapFQ 模式（纯函数）：rule/global/None（非 HapFQ 或未启用）
+fn win_proxy_mode(enabled: bool, server: &str, ports: &Ports) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    let s = server.replace(' ', "");
+    if s == format!("http=127.0.0.1:{};https=127.0.0.1:{}", ports.http_with_pac, ports.http_with_pac) {
+        Some("rule")
+    } else if s == format!("socks=127.0.0.1:{}", ports.socks5) {
+        Some("global")
+    } else {
+        None
+    }
+}
+
 async fn run_cmd(args: &[String]) -> Result<String, String> {
     run_cmd_timeout(args, Duration::from_secs(10)).await
 }
@@ -3436,6 +3672,13 @@ async fn list_network_services() -> Result<Vec<String>, String> {
 }
 
 async fn set_system_proxy(on: bool, mode: &str, ports: &Ports) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        for cmd in win_sysproxy_commands(ports, on, mode) {
+            run_cmd(&cmd).await.map_err(|e| format!("写 Windows 系统代理失败: {e}"))?;
+        }
+        return Ok(());
+    }
     if !cfg!(target_os = "macos") {
         return Err(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
     }
@@ -3462,6 +3705,18 @@ async fn system_proxy_status(app: &Shared) -> Value {
         let st = app.state.lock().await;
         (st.sys_proxy_on, if st.sys_proxy_mode.is_empty() { "global".to_string() } else { st.sys_proxy_mode.clone() })
     };
+    #[cfg(target_os = "windows")]
+    {
+        let ports = app.state.lock().await.ports.clone();
+        let enable_out = run_cmd(&["reg".into(), "query".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyEnable".into()]).await.unwrap_or_default();
+        let server_out = run_cmd(&["reg".into(), "query".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyServer".into()]).await.unwrap_or_default();
+        let (enabled, server) = parse_win_proxy(&enable_out, &server_out);
+        return match win_proxy_mode(enabled, &server, &ports) {
+            Some(m) => json!({"supported": true, "on": true, "enabled": true, "mode": m, "externalOn": false, "externalServer": ""}),
+            None => json!({"supported": true, "on": false, "enabled": false, "mode": state_mode,
+                "externalOn": enabled && !server.is_empty(), "externalServer": if enabled { server } else { String::new() }}),
+        };
+    }
     if !cfg!(target_os = "macos") {
         return json!({"supported": false, "on": state_on, "enabled": state_on, "mode": state_mode});
     }
@@ -3505,7 +3760,7 @@ struct SysproxyBody {
 }
 
 async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return fail(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
     }
     if on && !core_running(&app).await {
@@ -3595,6 +3850,77 @@ fn router(app: Shared) -> Router {
 /// 紧急恢复（`hapfq rescue`）：页面打不开时命令行一键停 TUN、停核心、关系统代理，恢复直连。
 /// 每步都验证后再报结果，不无条件打 ✓。
 fn rescue() {
+    #[cfg(target_os = "windows")]
+    {
+        rescue_win();
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    rescue_unix();
+}
+
+/// Windows 紧急恢复：停 TUN 任务与 sing-box、停核心、注册表关代理、curl.exe 自检。
+#[cfg(target_os = "windows")]
+fn rescue_win() {
+    fn tasklist_has(image: &str) -> bool {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(image))
+            .unwrap_or(false)
+    }
+    fn taskkill(image: &str) {
+        let _ = std::process::Command::new("taskkill").args(["/IM", image, "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    // 1) TUN：helper stop（写停止标志 + 结束任务 + 终止 sing-box），复查进程
+    let _ = helper::stop();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    if tasklist_has("hapfq-sing-box.exe") {
+        println!("· TUN sing-box 仍在运行（可能需要管理员权限终止）…");
+        taskkill("hapfq-sing-box.exe");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if tasklist_has("hapfq-sing-box.exe") {
+        println!("✗ TUN sing-box 仍在：请以管理员身份运行本命令，或手动 taskkill /IM hapfq-sing-box.exe /F");
+    } else {
+        println!("✓ TUN 已停（进程复查通过）");
+    }
+    // 2) 核心进程（xray.exe / sing-box.exe；hapfq-sing-box.exe 已在上一步处理）
+    taskkill("xray.exe");
+    taskkill("sing-box.exe");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if tasklist_has("xray.exe") || tasklist_has("sing-box.exe") {
+        println!("✗ 核心进程仍在：请手动 taskkill /IM xray.exe /F");
+    } else {
+        println!("✓ 核心进程已清理（复查通过）");
+    }
+    // 3) 系统代理：注册表关闭后读回确认
+    let ports = Ports::default();
+    for cmd in win_sysproxy_commands(&ports, false, "rule") {
+        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
+    }
+    let enable_out = std::process::Command::new("reg").args(["query", WIN_INET_KEY, "/v", "ProxyEnable"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let (still_on, _) = parse_win_proxy(&enable_out, "");
+    if still_on {
+        println!("✗ 系统代理仍开启：请在 Windows 设置→网络和 Internet→代理 里手动关闭");
+    } else {
+        println!("✓ 系统代理已关（注册表读回确认）");
+    }
+    // 4) 连通自检
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let code = std::process::Command::new("curl.exe").args(["-s", "--ssl-revoke-best-effort", "--max-time", "5", "https://www.baidu.com", "-o", "NUL", "-w", "%{http_code}"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if code == "200" {
+        println!("✓ 直连自检：百度 200，网络已恢复");
+    } else {
+        println!("✗ 直连自检未通（百度返回 {code}）：检查网线/Wi-Fi，或重启电脑后再试");
+    }
+    println!("守护未运行时双击 HapFQ 快捷方式，或运行 hapfq.exe");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn rescue_unix() {
     fn pgrep(pat: &str) -> bool {
         std::process::Command::new("pgrep").args(["-f", pat]).stdout(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     }
@@ -3655,6 +3981,17 @@ fn rescue() {
 async fn main() {
     if std::env::args().nth(1).as_deref() == Some("rescue") {
         rescue();
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("tun-run") {
+        #[cfg(target_os = "windows")]
+        {
+            helper::run_tun_run().expect("tun-run failed");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            eprintln!("tun-run 仅 Windows 使用（计划任务 HapFQTun 调用）");
+        }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("tun-helper") {
@@ -3776,6 +4113,24 @@ mod tests {
     }
 
     #[test]
+    fn win_install_script_shape() {
+        let script = super::build_install_script_win(
+            std::path::Path::new(r"C:\Program Files\HapFQ\hapfq.exe"),
+            std::path::Path::new(r"C:\Users\7\.hapfq\sing-box.exe"),
+            std::path::Path::new(r"C:\Program Files\HapFQ\wintun.dll"),
+        );
+        assert!(script.contains("schtasks /Create /TN HapFQTun /XML"), "必须用 XML 创建计划任务: {script}");
+        assert!(script.contains("S-1-5-18") && script.contains("HighestAvailable"), "任务须 SYSTEM 最高权限");
+        assert!(script.contains("2099-01-01T00:00:00") && script.contains("PT0S"), "远期触发 + 无执行时限");
+        assert!(!script.contains("/SD "), "不允许区域相关日期格式 /SD");
+        assert!(!script.contains("'{exe}'") && !script.contains("/TR"), "不允许 /TR 单引号路径");
+        assert!(script.contains("tun-run"), "任务须运行 tun-run 子命令");
+        assert!(script.contains("hapfq-sing-box.exe") && script.contains("wintun.dll"), "须复制 sing-box 与 wintun");
+        assert!(script.contains("INSTALL_OK"));
+        assert!(!script.contains("{{") && !script.contains("}}"), "不允许 format 花括号残留");
+    }
+
+    #[test]
     fn install_script_has_real_newlines() {
         let script = super::build_install_script(std::path::Path::new("/tmp/hapfq"), std::path::Path::new("/tmp/sing-box"));
         assert!(script.contains("\nmkdir -p /Library/PrivilegedHelperTools\n"), "脚本必须含真实换行");
@@ -3785,6 +4140,48 @@ mod tests {
         assert!(script.contains("INSTALL_OK"));
         assert!(script.contains("xattr -dr com.apple.quarantine"), "安装脚本必须清除隔离标记防 Gatekeeper 拦截");
         assert!(script.starts_with("#!/bin/sh\n"));
+    }
+
+
+    #[test]
+    fn win_sysproxy_commands_shape() {
+        let ports = hapfq_core::setting::Ports::default();
+        // rule：ProxyServer=http=20172;https=20172 + ProxyOverride + ProxyEnable=1 + WinINet 刷新
+        let rule = super::win_sysproxy_commands(&ports, true, "rule");
+        assert_eq!(rule.len(), 4);
+        assert_eq!(rule[0][0], "reg");
+        assert!(rule[0].contains(&"http=127.0.0.1:20172;https=127.0.0.1:20172".to_string()));
+        assert!(rule[1].contains(&"ProxyOverride".to_string()));
+        assert!(rule[2].contains(&"ProxyEnable".to_string()) && rule[2].contains(&"1".to_string()));
+        assert_eq!(rule[3][0], "powershell");
+        assert!(rule[3].iter().any(|a| a.contains("InternetSetOption")));
+        // global：socks=20170
+        let global = super::win_sysproxy_commands(&ports, true, "global");
+        assert!(global[0].contains(&"socks=127.0.0.1:20170".to_string()));
+        // off：只关 ProxyEnable + 刷新
+        let off = super::win_sysproxy_commands(&ports, false, "rule");
+        assert_eq!(off.len(), 2);
+        assert!(off[0].contains(&"ProxyEnable".to_string()) && off[0].contains(&"0".to_string()));
+        // 端口取 state.ports
+        let custom = hapfq_core::setting::Ports { socks5: 21070, http: 21071, http_with_pac: 21072, api: 0 };
+        let c = super::win_sysproxy_commands(&custom, true, "global");
+        assert!(c[0].contains(&"socks=127.0.0.1:21070".to_string()));
+    }
+
+    #[test]
+    fn win_proxy_parse_and_mode() {
+        let ports = hapfq_core::setting::Ports::default();
+        let en = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n";
+        let sv = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyServer    REG_SZ    http=127.0.0.1:20172;https=127.0.0.1:20172\r\n";
+        let (enabled, server) = super::parse_win_proxy(en, sv);
+        assert!(enabled);
+        assert_eq!(server, "http=127.0.0.1:20172;https=127.0.0.1:20172");
+        assert_eq!(super::win_proxy_mode(enabled, &server, &ports), Some("rule"));
+        // 别软件的代理（3067）不算 HapFQ
+        assert_eq!(super::win_proxy_mode(true, "127.0.0.1:3067", &ports), None);
+        // 未启用一律 None
+        assert_eq!(super::win_proxy_mode(false, "socks=127.0.0.1:20170", &ports), None);
+        assert_eq!(super::win_proxy_mode(true, "socks=127.0.0.1:20170", &ports), Some("global"));
     }
 
     #[test]

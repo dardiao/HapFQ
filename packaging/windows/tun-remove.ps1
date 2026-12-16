@@ -1,0 +1,27 @@
+﻿# HapFQ TUN 卸载：停任务、杀残留进程、删计划任务与 ProgramData 的 TUN 文件（保留用户数据 .hapfq）
+$ErrorActionPreference = 'SilentlyContinue'
+schtasks /End /TN HapFQTun | Out-Null
+taskkill /IM hapfq-sing-box.exe /T /F | Out-Null
+taskkill /IM sing-box.exe /T /F | Out-Null
+taskkill /IM xray.exe /T /F | Out-Null
+taskkill /IM hapfq.exe /T /F | Out-Null
+schtasks /Delete /TN HapFQTun /F | Out-Null
+# 系统代理若指向 HapFQ 端口必须关闭，否则卸载后浏览器指向已删除的代理、全机断网；
+# 只关指向 HapFQ 端口的，别家软件的代理不动
+$inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$server = (Get-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer
+if ($server -match '127\.0\.0\.1:(20170|20171|20172)') {
+  Set-ItemProperty -Path $inet -Name ProxyEnable -Value 0
+  Add-Type -Namespace WinINet -Name Native -MemberDefinition '[DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'
+  [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null
+  [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null
+}
+$dir = Join-Path $env:ProgramData 'HapFQ'
+Remove-Item (Join-Path $dir 'hapfq-sing-box.exe') -Force
+Remove-Item (Join-Path $dir 'wintun.dll') -Force
+Remove-Item (Join-Path $dir 'tun.json') -Force
+Remove-Item (Join-Path $dir 'tun-state.json') -Force
+Remove-Item (Join-Path $dir 'tun-stop') -Force
+Remove-Item (Join-Path $dir 'task.xml') -Force
+Remove-Item (Join-Path $dir 'helper-version.txt') -Force
+Write-Output 'REMOVE_OK'

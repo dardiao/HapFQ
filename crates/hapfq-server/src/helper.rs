@@ -32,6 +32,13 @@ fn helper_dir() -> PathBuf {
     if let Ok(d) = std::env::var("HAPFQ_HELPER_DIR") {
         return PathBuf::from(d);
     }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows：%ProgramData%\HapFQ（安装器创建并给 Users 修改权限，守护以普通用户写配置、SYSTEM 的 tun-run 读）
+        let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        return PathBuf::from(base).join("HapFQ");
+    }
+    #[cfg(not(target_os = "windows"))]
     PathBuf::from("/var/root/hapfq-helper")
 }
 
@@ -53,7 +60,7 @@ fn singbox_path() -> PathBuf {
     if let Ok(p) = std::env::var("HAPFQ_HELPER_SINGBOX") {
         return PathBuf::from(p);
     }
-    let name = "hapfq-sing-box";
+    let name = if cfg!(target_os = "windows") { "hapfq-sing-box.exe" } else { "hapfq-sing-box" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let p = dir.join(name);
@@ -85,20 +92,46 @@ fn validate_config(cfg: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// 终止进程（先温和、超时强杀）：SIGTERM -> SIGKILL
+/// 终止进程（先温和、超时强杀）：Unix SIGTERM->SIGKILL；Windows taskkill /T -> /F
 fn terminate_pid(pid: u32) {
-    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-    for _ in 0..30 {
-        if !pid_alive(&pid.to_string()) {
-            return;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        for _ in 0..30 {
+            if !pid_alive(&pid.to_string()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
-    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+        for _ in 0..30 {
+            if !pid_alive(&pid.to_string()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
 }
 
 fn pid_alive(pid: &str) -> bool {
-    Command::new("kill").args(["-0", pid]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    #[cfg(target_os = "windows")]
+    {
+        // tasklist 按 PID 过滤：输出含该 PID 才算活着（无匹配时输出提示行）
+        Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(pid))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("kill").args(["-0", pid]).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
 }
 
 struct HelperState {
@@ -256,7 +289,7 @@ pub fn run_helper() -> anyhow::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = state;
-        anyhow::bail!("TUN helper 不支持当前系统");
+        anyhow::bail!("Windows 的 TUN 由计划任务运行 `hapfq tun-run`，不使用 tun-helper 常驻服务");
     }
     Ok(())
 }
@@ -280,6 +313,10 @@ pub fn run_watchdog(singbox_pid: &str, helper_pid: &str) {
 // ---------- 守护进程侧客户端 ----------
 
 fn call(req: Value) -> Result<Value, String> {
+    #[cfg(target_os = "windows")]
+    {
+        return win_call(req);
+    }
     #[cfg(unix)]
     {
         let sock = sock_path();
@@ -300,10 +337,187 @@ fn call(req: Value) -> Result<Value, String> {
     }
 }
 
+// ---------- Windows：计划任务 HapFQTun + tun-run 子命令 ----------
+// 守护（普通用户）把配置写到 %ProgramData%\HapFQ\tun.json，schtasks /Run 触发
+// 以 SYSTEM 最高权限运行的 `hapfq tun-run`；tun-run 拉起 sing-box 并写 tun-state.json，
+// 守护靠状态文件 + 进程存活对账。停止：写 tun-stop 标志 + schtasks /End，tun-run 见标志后
+// 终止 sing-box（路由由 sing-box 退出时恢复）。
+
+#[cfg(target_os = "windows")]
+pub const TUN_TASK: &str = "HapFQTun";
+
+#[cfg(target_os = "windows")]
+fn win_state_path() -> PathBuf {
+    helper_dir().join("tun-state.json")
+}
+
+#[cfg(target_os = "windows")]
+fn win_stop_flag() -> PathBuf {
+    helper_dir().join("tun-stop")
+}
+
+#[cfg(target_os = "windows")]
+fn win_read_state_pid() -> Option<u32> {
+    let text = std::fs::read_to_string(win_state_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32)
+}
+
+#[cfg(target_os = "windows")]
+fn win_running() -> bool {
+    win_read_state_pid().map(|pid| pid_alive(&pid.to_string())).unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn win_task_exists() -> bool {
+    Command::new("schtasks")
+        .args(["/Query", "/TN", TUN_TASK])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn win_call(req: Value) -> Result<Value, String> {
+    match req.get("cmd").and_then(|v| v.as_str()) {
+        Some("status") => {
+            let running = win_running();
+            let version = std::fs::read_to_string(helper_dir().join("helper-version.txt")).ok().map(|t| t.trim().to_string());
+            Ok(json!({"ok": true, "running": running, "pid": win_read_state_pid(), "version": version}))
+        }
+        Some("start") => {
+            let cfg = req.get("config").ok_or("缺少 config")?;
+            validate_config(cfg)?;
+            let dir = helper_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            // 已有 tun-run 在跑时先停旧实例再起新配置：任务 MultipleInstancesPolicy=IgnoreNew，
+            // 直接 /Run 不会替换正在跑的旧实例，新配置不会生效
+            if win_running() {
+                let _ = std::fs::write(win_stop_flag(), "stop");
+                let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                if let Some(pid) = win_read_state_pid() {
+                    terminate_pid(pid);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = std::fs::remove_file(win_state_path());
+            }
+            let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("tun.json"), text).map_err(|e| format!("写 TUN 配置失败: {e}"))?;
+            let _ = std::fs::remove_file(win_stop_flag());
+            let _ = std::fs::remove_file(dir.join("tun-error.txt"));
+            let out = Command::new("schtasks").args(["/Run", "/TN", TUN_TASK]).output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!("启动 TUN 计划任务失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            // 等 tun-run 写状态并确认 sing-box 活着（最多 10 秒）；tun-run 失败会写 tun-error.txt
+            for _ in 0..50 {
+                if win_running() {
+                    return Ok(json!({"ok": true, "running": true}));
+                }
+                if let Ok(err) = std::fs::read_to_string(dir.join("tun-error.txt")) {
+                    if !err.trim().is_empty() {
+                        return Err(err.trim().to_string());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err("TUN 启动超时：sing-box 未在 10 秒内就绪，请查看 %ProgramData%\\HapFQ\\tun.log".into())
+        }
+        Some("stop") => {
+            let _ = std::fs::write(win_stop_flag(), "stop");
+            let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            if let Some(pid) = win_read_state_pid() {
+                terminate_pid(pid);
+            }
+            let _ = std::fs::remove_file(win_state_path());
+            Ok(json!({"ok": true, "running": false}))
+        }
+        _ => Err("未知命令".into()),
+    }
+}
+
+/// Windows TUN 执行体（由计划任务 HapFQTun 以 SYSTEM 最高权限运行）：
+/// 读 tun.json -> sing-box check -> 拉起 sing-box -> 写状态文件 -> 盯停止标志/子进程退出。
+#[cfg(target_os = "windows")]
+pub fn run_tun_run() -> anyhow::Result<()> {
+    let dir = helper_dir();
+    std::fs::create_dir_all(&dir)?;
+    let cfg_path = dir.join("tun.json");
+    let err_path = dir.join("tun-error.txt");
+    let fail = |msg: String| -> anyhow::Result<()> {
+        let _ = std::fs::write(&err_path, &msg);
+        anyhow::bail!(msg)
+    };
+    let text = match std::fs::read_to_string(&cfg_path) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("读取 TUN 配置失败: {e}")),
+    };
+    let cfg: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("TUN 配置解析失败: {e}")),
+    };
+    if let Err(e) = validate_config(&cfg) {
+        return fail(e);
+    }
+    let bin = singbox_path();
+    let check = Command::new(&bin).args(["check", "-c"]).arg(&cfg_path).output();
+    match check {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let tail: String = err.chars().rev().take(400).collect::<String>().chars().rev().collect();
+            return fail(format!("配置校验失败: {}", tail.trim()));
+        }
+        Err(e) => return fail(format!("sing-box 不可用: {e}")),
+    }
+    let log_path = dir.join("tun.log");
+    let log = std::fs::File::create(&log_path)?;
+    let log2 = log.try_clone()?;
+    let mut child = match Command::new(&bin).args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::from(log)).stderr(Stdio::from(log2)).spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("启动 sing-box 失败: {e}")),
+    };
+    let _ = std::fs::write(dir.join("helper-version.txt"), env!("CARGO_PKG_VERSION"));
+    let _ = std::fs::write(
+        win_state_path(),
+        json!({"pid": child.id(), "version": env!("CARGO_PKG_VERSION")}).to_string(),
+    );
+    loop {
+        if win_stop_flag().exists() {
+            terminate_pid(child.id());
+            let _ = child.wait();
+            let _ = std::fs::remove_file(win_state_path());
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let tail: String = tail.chars().rev().take(400).collect::<String>().chars().rev().collect();
+                let _ = std::fs::remove_file(win_state_path());
+                return fail(format!("sing-box 启动后退出 ({status}): {}", tail.trim()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => return fail(format!("sing-box 状态检查失败: {e}")),
+        }
+    }
+}
+
+/// Windows TUN 任务是否存在（守护侧 installed 判定）
+#[cfg(target_os = "windows")]
+pub fn win_installed() -> bool {
+    win_task_exists() && singbox_path().exists()
+}
+
 pub fn installed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return win_installed();
+    }
     #[cfg(unix)]
     {
-        sock_path().exists() && call(json!({"cmd": "status"})).is_ok()
+        return sock_path().exists() && call(json!({"cmd": "status"})).is_ok();
     }
     #[cfg(not(unix))]
     {

@@ -2,6 +2,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # 手动触发：只构建验证（不发布 Release），方便先在 CI 上验 Windows 构建
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -66,6 +68,9 @@ jobs:
       - name: Package macOS .pkg
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          fi
           # pkgbuild 的 postinstall 必须可执行
           chmod +x packaging/macos/scripts/postinstall packaging/macos/uninstall.sh
           mkdir -p pkgroot/usr/local/hapfq
@@ -81,8 +86,92 @@ jobs:
           name: hapfq-${{ matrix.pkg_arch }}
           path: HapFQ-*.pkg
           if-no-files-found: error
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust target
+        run: rustup target add x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test
+      - name: Build
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Stage payload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage\rules | Out-Null
+          Copy-Item rules\*.srs stage\rules\
+          Copy-Item target\x86_64-pc-windows-msvc\release\hapfq.exe stage\
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          Set-Content -Path stage\VERSION -Value $v -Encoding ASCII
+          "HAPFQ_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Download cores (pinned)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output "== download xray =="
+          curl.exe -fL --ssl-revoke-best-effort -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
+          curl.exe -fL --ssl-revoke-best-effort -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip.dgst"
+          Write-Output "== verify xray sha256 =="
+          $exp = (Select-String -Path xray.zip.dgst -Pattern 'SHA2-256=\s*([0-9a-fA-F]+)').Matches[0].Groups[1].Value.ToLower()
+          $got = (Get-FileHash xray.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Output "xray sha256 $got"
+          if ($got -ne $exp) { throw "xray sha256 mismatch" }
+          Write-Output "== download sing-box =="
+          curl.exe -fL --ssl-revoke-best-effort -o singbox.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip"
+          Write-Output "== download wintun =="
+          curl.exe -fL --ssl-revoke-best-effort -o wintun.zip "https://www.wintun.net/builds/wintun-0.14.1.zip"
+          Expand-Archive xray.zip -DestinationPath xrayx -Force
+          Copy-Item xrayx\xray.exe, xrayx\geoip.dat, xrayx\geosite.dat stage\
+          Expand-Archive singbox.zip -DestinationPath sbx -Force
+          Copy-Item sbx\sing-box-1.14.9-windows-amd64\sing-box.exe stage\
+          Expand-Archive wintun.zip -DestinationPath wtx -Force
+          Copy-Item wtx\wintun\bin\amd64\wintun.dll stage\
+          Get-ChildItem stage, stage\rules
+      - name: Package Inno Setup installer
+        shell: pwsh
+        run: |
+          Copy-Item packaging\windows\hapfq.iss, packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1 .
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $iscc) {
+            Write-Output "ISCC not found, installing Inno Setup via chocolatey"
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found on runner" }
+          # 简体中文语言文件：Inno 6.5+ 官方翻译随安装包带，旧版在 Unofficial 子目录或缺失，缺了就补下载
+          $isl = Join-Path (Split-Path $iscc) 'Languages\ChineseSimplified.isl'
+          if (-not (Test-Path $isl)) {
+            Write-Output "ChineseSimplified.isl missing, downloading official translation"
+            $ok = $false
+            foreach ($u in @('https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl', 'https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl')) {
+              curl.exe -fL --ssl-revoke-best-effort -o $isl $u
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $isl)) { $ok = $true; break }
+            }
+            if (-not $ok) { throw "ChineseSimplified.isl download failed" }
+          }
+          & $iscc "/DMyAppVersion=$env:HAPFQ_VERSION" hapfq.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Copy-Item packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1 stage\
+          Compress-Archive -Path stage\* -DestinationPath "HapFQ-$env:HAPFQ_VERSION-windows-x86_64-portable.zip" -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hapfq-windows-x86_64
+          path: |
+            HapFQ-*-windows-x86_64-setup.exe
+            HapFQ-*-windows-x86_64-portable.zip
+          if-no-files-found: error
   release:
-    needs: build
+    # 只在推 tag 时发布；workflow_dispatch 只构建验证
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
@@ -92,4 +181,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: HapFQ-*.pkg
+          files: |
+            HapFQ-*.pkg
+            HapFQ-*-windows-x86_64-setup.exe
+            HapFQ-*-windows-x86_64-portable.zip
