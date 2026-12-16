@@ -399,8 +399,7 @@ function renderSubTabs(segs){const total=segs.reduce((a,x)=>a+x.nodes.length,0);
  <button class="ghost" onclick="renameGroup(${seg.grp})">分组改名</button>
  ${seg.grp>0?`<button class="danger" onclick="deleteGroup(${seg.grp})">删除分组</button>`:''}`;}
  $('subTools').innerHTML=tools;}
-function fitBarWidth(){const sb=$('statusBar');if(!sb)return;const w=window.innerWidth-document.documentElement.clientWidth;sb.style.right=(-Math.max(0,w))+'px';}
-function fitTable(){fitBarWidth();const tw=document.querySelector('.tablewrap');if(!tw||tw.offsetParent===null)return;const sb=$('statusBar');const sbH=sb?sb.offsetHeight:46;const docTop=tw.getBoundingClientRect().top+window.scrollY;let avail=window.innerHeight-docTop-sbH-14;const lp=$('logPanel');if(lp&&logOpen){const lpH=lp.offsetHeight+12;if(avail-lpH>=300)avail-=lpH;}tw.style.maxHeight=Math.max(180,avail)+'px';}
+function fitTable(){const tw=document.querySelector('.tablewrap');if(!tw||tw.offsetParent===null)return;const sb=$('statusBar');const sbH=sb?sb.offsetHeight:46;const docTop=tw.getBoundingClientRect().top+window.scrollY;let avail=window.innerHeight-docTop-sbH-14;const lp=$('logPanel');if(lp&&logOpen){const lpH=lp.offsetHeight+12;if(avail-lpH>=300)avail-=lpH;}tw.style.maxHeight=Math.max(180,avail)+'px';}
 let fitRaf=0;function fitTableSoon(){if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitTable();});}
 window.addEventListener('resize',fitTableSoon);
 function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.connectedServer&&stateData.connectedServer[0])?stateData.connectedServer[0].locator:'';if(conn==='auto:manual')conn='auto:grp:0';
