@@ -53,6 +53,7 @@ zsh build-pkg-local.sh   # 产物 HapFQ-<版本>-macos-arm64.pkg
 
 ## 更新日志
 
+- 1.5.13：状态栏宽度改按滚动条实际宽度延伸（JS 实测），右端白边彻底消除（CSS calc 方案在 Chrome/Safari 均无效）
 - 1.5.12：打包脚本改用 cp -X 复制（不带扩展属性），消除 pkgbuild 的 write: Permission denied 警告
 - 1.5.11：修一处并行测试竞态（假规则集目录共用导致偶发失败），产品代码无变化
 - 1.5.10：新增紧急恢复命令 `hapfq rescue`（页面打不开时命令行一键停 TUN、停核心、关系统代理恢复直连）
