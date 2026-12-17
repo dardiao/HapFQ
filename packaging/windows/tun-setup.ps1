@@ -41,6 +41,41 @@ Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unic
 schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "schtasks update task create failed: $LASTEXITCODE" }
 Set-Content -Path (Join-Path $dir 'update-task.txt') -Value $version -Encoding ASCII
+# 用户会话拉起任务 HapFQLaunch：在线更新时 setup.exe 由 SYSTEM 的更新任务启动，
+# 安装器直接拉起的守护同为 SYSTEM 身份（数据目录错位到系统账户 profile）。
+# 本任务以交互用户、最低权限运行 wscript 拉起守护，安装器与更新任务都经它拉起。
+# 交互用户取 explorer.exe 的属主（安装器可能是 SYSTEM，GetCurrent 不可信）；
+# 建任务失败只警告不阻断 TUN 安装（launch-daemon.ps1 会在拉起时现场补建）。
+try {
+  $owner = $null
+  $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+  if ($exp) {
+    $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner
+    if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
+  }
+  if ($owner) {
+    $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\wscript.exe'))
+    $vEsc = [System.Security.SecurityElement]::Escape((Join-Path $app 'run-hidden.vbs'))
+    $uEsc = [System.Security.SecurityElement]::Escape($owner)
+    $lxml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>
+<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>
+<Actions Context="Author"><Exec><Command>$wEsc</Command><Arguments>"$vEsc"</Arguments></Exec></Actions>
+</Task>
+"@
+    Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode
+    schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning "HapFQLaunch create failed: $LASTEXITCODE" }
+  } else {
+    Write-Warning 'no interactive user found, HapFQLaunch not created'
+  }
+} catch {
+  Write-Warning "HapFQLaunch setup failed: $_"
+}
 # 版本标记最后写：守护靠它判定安装成功，任务没建好就不能写（原生命令失败不抛错，须查 LASTEXITCODE）
 Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value $version -Encoding ASCII
 Write-Output 'INSTALL_OK'

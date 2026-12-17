@@ -48,6 +48,7 @@ Source: "run-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tun-setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tun-remove.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "open-page.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "launch-daemon.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
 ; 登录自启（HKCU Run，经 wscript 隐藏启动守护）；卸载时删值
@@ -58,15 +59,18 @@ Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-h
 Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\卸载 HapFQ"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\hapfq.ico"
-Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
-Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
+Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
+Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 
 [Run]
 ; 装 TUN 计划任务（安装器已是管理员权限，直接运行）
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\tun-setup.ps1"""; Flags: runhidden waituntilterminated; StatusMsg: "正在安装 TUN 辅助服务…"
 ; 启动守护并打开页面（守护启动不带 skipifsilent：在线更新走静默安装时也要把新守护拉起来，
 ; 否则更新完页面探活不到新守护；打开页面保持 skipifsilent，静默更新时已有页面在探活）
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; Flags: nowait postinstall; Description: "启动 HapFQ"
+; 守护经 launch-daemon.ps1 拉起：在线更新时本安装器以 SYSTEM 身份运行，直接 wscript
+; 拉起的守护同为 SYSTEM（数据目录错位到系统账户 profile），脚本会改走 HapFQLaunch
+; 任务在用户会话拉起；手动安装（用户身份）时脚本直接拉起。
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\launch-daemon.ps1"""; Flags: runhidden waituntilterminated postinstall; Description: "启动 HapFQ"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\open-page.ps1"""; Flags: nowait postinstall skipifsilent; Description: "打开 HapFQ 页面"
 
 [UninstallRun]
@@ -112,10 +116,21 @@ begin
       RegWriteDWordValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyEnable', 0);
   end;
   Exec('schtasks.exe', '/End /TN HapFQTun', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/IM hapfq-sing-box.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/IM sing-box.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/IM xray.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/IM hapfq.exe /T /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(800);
+  Exec('taskkill.exe', '/IM hapfq-sing-box.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/IM sing-box.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/IM xray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 杀守护但排除 update-run：在线更新时 setup.exe 是 update-run（hapfq.exe）的子进程，
+  // taskkill /IM hapfq.exe /T 会连 setup 自己一起杀掉，安装半途而废且守护不恢复
+  // （2026-12-17 Windows 真机首测实证）。按命令行排除 update-run，且不用 /T 树杀。
+  // 杀后复查进程真退出（PowerShell 退出码 = 残留进程数），最多 3 轮：
+  // 守护没死透就覆盖 exe 会撞文件占用，静默安装下只会半途失败。
+  for I := 1 to 3 do
+  begin
+    Exec('powershell.exe', '-NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name=''hapfq.exe''\" | Where-Object { $_.CommandLine -notlike ''*update-run*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(800);
+    Exec('powershell.exe', '-NoProfile -NonInteractive -Command "$c=@(Get-CimInstance Win32_Process -Filter \"Name=''hapfq.exe''\" | Where-Object { $_.CommandLine -notlike ''*update-run*'' }).Count; exit $c"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode = 0 then
+      Break;
+  end;
   Result := '';
 end;

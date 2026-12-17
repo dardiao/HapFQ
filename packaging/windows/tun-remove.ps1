@@ -8,6 +8,7 @@ taskkill /IM hapfq.exe /T /F | Out-Null
 schtasks /Delete /TN HapFQTun /F | Out-Null
 schtasks /End /TN HapFQUpdate | Out-Null
 schtasks /Delete /TN HapFQUpdate /F | Out-Null
+schtasks /Delete /TN HapFQLaunch /F | Out-Null
 # 系统代理若指向 HapFQ 端口必须关闭，否则卸载后浏览器指向已删除的代理、全机断网；
 # 只关指向 HapFQ 实际端口的（守护落盘的 ports.txt，读不到回退默认三端口），别家本地代理不动
 $inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
@@ -33,6 +34,7 @@ Remove-Item (Join-Path $dir 'tun-state.json') -Force
 Remove-Item (Join-Path $dir 'tun-stop') -Force
 Remove-Item (Join-Path $dir 'task.xml') -Force
 Remove-Item (Join-Path $dir 'update-task.xml') -Force
+Remove-Item (Join-Path $dir 'launch-task.xml') -Force
 Remove-Item (Join-Path $dir 'update-task.txt') -Force
 Remove-Item (Join-Path $dir 'update-request.json') -Force
 Remove-Item (Join-Path $dir 'update-state.json') -Force

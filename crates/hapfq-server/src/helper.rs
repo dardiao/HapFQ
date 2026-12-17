@@ -1117,6 +1117,85 @@ pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), Strin
     }
 }
 
+/// 守护在 2017 上以期望版本应答 /api/version 才算就绪。
+/// 只查 TCP 监听会误判：旧守护没被杀掉、或错身份（SYSTEM）守护占着端口，
+/// 端口都通但跑的不是新守护（2026-12-17 审计）。版本以安装目录 VERSION 文件为准。
+#[cfg(target_os = "windows")]
+fn daemon_ready() -> bool {
+    use std::io::{Read, Write};
+    let want = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("VERSION")))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let addr: std::net::SocketAddr = "127.0.0.1:2017".parse().unwrap();
+    let mut stream = match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+    if stream
+        .write_all(b"GET /api/version HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut body = String::new();
+    if stream.read_to_string(&mut body).is_err() {
+        return false;
+    }
+    if want.is_empty() {
+        return body.contains("\"version\"");
+    }
+    body.contains(&format!("\"version\":\"{want}\"")) || body.contains(&format!("\"version\": \"{want}\""))
+}
+
+/// 等守护以新版本就绪
+#[cfg(target_os = "windows")]
+fn wait_daemon_ready(secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if daemon_ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// 在用户会话拉起守护。update-run 以 SYSTEM 运行，直接 wscript 拉起的守护也是
+/// SYSTEM 身份：USERPROFILE 指向系统账户 profile，数据目录、HKCU 系统代理全错位
+/// （2026-12-17 审计）。正路是触发 HapFQLaunch 任务（交互用户、最低权限）；
+/// 任务缺失时跑安装目录的 launch-daemon.ps1，它会现场建任务再触发。
+#[cfg(target_os = "windows")]
+fn relaunch_daemon() {
+    let ran = Command::new("schtasks")
+        .args(["/Run", "/TN", "HapFQLaunch"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ran {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let ps1 = dir.join("launch-daemon.ps1");
+            if ps1.exists() {
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+                    .arg(&ps1)
+                    .current_dir(dir)
+                    .status();
+            }
+        }
+    }
+}
+
 /// update-run 主体（SYSTEM 运行）：读请求、校验路径、静默运行 setup.exe、写状态。
 /// setup.exe 的 PrepareToInstall 会杀掉守护与核心并覆盖安装，装完由安装器拉起新守护。
 #[cfg(target_os = "windows")]
@@ -1143,10 +1222,26 @@ pub fn run_update_run() -> anyhow::Result<()> {
         .status();
     match status {
         Ok(s) if s.success() => {
-            write_state("done", s.code(), "");
-            Ok(())
+            // 装完必须确认新守护真的在监听：安装器 [Run] 拉起守护若失败，
+            // 页面会一直连不上且无人兜底（2026-12-17 真机：安装中断后守护未起）。
+            // 60 秒内没监听就经 run-hidden.vbs 再拉一次并复查，仍不行如实写 failed。
+            if wait_daemon_ready(60) {
+                write_state("done", s.code(), "");
+                return Ok(());
+            }
+            relaunch_daemon();
+            if wait_daemon_ready(30) {
+                write_state("done", s.code(), "安装器未拉起守护，已由更新任务补拉");
+                return Ok(());
+            }
+            let e = "setup.exe 已完成但新守护未在 90 秒内以新版本应答 2017：请双击桌面「HapFQ 紧急恢复」".to_string();
+            write_state("failed", s.code(), &e);
+            Err(anyhow::anyhow!(e))
         }
         Ok(s) => {
+            // setup 失败时守护可能已被 PrepareToInstall 杀掉：尝试把（旧）守护拉回来，
+            // 不让用户停在页面连不上的状态
+            relaunch_daemon();
             let e = format!("setup.exe 退出码 {:?}", s.code());
             write_state("failed", s.code(), &e);
             Err(anyhow::anyhow!(e))
