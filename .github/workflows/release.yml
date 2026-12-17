@@ -83,6 +83,8 @@ jobs:
           mkdir -p pkgroot/usr/local/hapfq
           cp -R stage/* pkgroot/usr/local/hapfq/
           cp packaging/macos/uninstall.sh pkgroot/usr/local/hapfq/
+          # 与本地 build-pkg-local.sh 对齐：包内必须带 VERSION，postinstall 靠它校验新守护版本
+          echo "$VERSION" > pkgroot/usr/local/hapfq/VERSION
           chmod +x pkgroot/usr/local/hapfq/uninstall.sh
           pkgbuild --root pkgroot --scripts packaging/macos/scripts \
             --identifier com.hapfq --version "$VERSION" \
