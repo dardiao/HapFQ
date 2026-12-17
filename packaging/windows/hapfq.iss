@@ -10,7 +10,7 @@
 AppId={{8F3A2C41-6B7D-4E2A-9C15-48D2F7A91B60}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppPublisher=gnotihz
+AppPublisher=Hap Series Inc.
 DefaultDirName={autopf}\HapFQ
 DefaultGroupName=HapFQ
 DisableProgramGroupPage=yes
@@ -22,7 +22,8 @@ OutputBaseFilename=HapFQ-{#MyAppVersion}-windows-x86_64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\hapfq.ico
+SetupIconFile=stage\hapfq.ico
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
@@ -41,6 +42,7 @@ Source: "stage\sing-box.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\juicity-client.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\wintun.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\VERSION"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\hapfq.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\rules\*.srs"; DestDir: "{app}\rules"; Flags: ignoreversion
 Source: "run-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tun-setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -52,12 +54,12 @@ Source: "open-page.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HapFQ"; ValueData: """{sys}\wscript.exe"" ""{app}\run-hidden.vbs"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Icons]
-Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"
-Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"
+Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
+Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\卸载 HapFQ"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"
-Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"
+Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\hapfq.ico"
+Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
+Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs -Wait; pause"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 
 [Run]
 ; 装 TUN 计划任务（安装器已是管理员权限，直接运行）

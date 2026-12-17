@@ -109,6 +109,7 @@ jobs:
           New-Item -ItemType Directory -Force stage\rules | Out-Null
           Copy-Item rules\*.srs stage\rules\
           Copy-Item target\x86_64-pc-windows-msvc\release\hapfq.exe stage\
+          Copy-Item assets\hapfq.ico stage\
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           Set-Content -Path stage\VERSION -Value $v -Encoding ASCII
           "HAPFQ_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

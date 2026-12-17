@@ -393,14 +393,17 @@ const TOUR=[
  {sel:'.importcard',title:'一、导入节点',text:'把机场订阅链接或节点链接粘贴到这里，点「导入」。也可以用二维码图片导入。'},
  {sel:'tr.autorow',fallback:'.tablewrap',title:'二、选自动选最快',text:'点这一行「自动选最快」，程序会实时探测候选节点、自动用当前最快的出口。也可以点任意单个节点固定使用。'},
  {sel:'.coreswitch',title:'三、打开核心开关',text:'打开顶部的核心开关，代理核心开始运行。关掉它会一步关掉核心、TUN 和系统代理。'},
- {sel:'#tunBtn',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'在底部状态栏二选一：开 TUN 让全机流量走代理，或开系统代理（规则/全局）。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
+ {sel:'#sbTunBtn',selEnd:'#sbRuleMode',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'在底部状态栏二选一：开 TUN 让全机流量走代理，或开系统代理（规则/全局）。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
 let tourIdx=0;
 function startTour(){switchTab('nodes');tourIdx=0;$('tourShade').classList.add('on');tourShow();}
 function endTour(){$('tourShade').classList.remove('on');}
 function tourGo(d){tourIdx+=d;if(tourIdx<0)tourIdx=0;if(tourIdx>=TOUR.length){endTour();return;}tourShow();}
-function tourShow(){const s=TOUR[tourIdx];let el=document.querySelector(s.sel);if(!el&&s.fallback)el=document.querySelector(s.fallback);if(!el){tourGo(1);return;}
+function tourShow(){const s=TOUR[tourIdx];let el=document.querySelector(s.sel);if(el){const r0=el.getBoundingClientRect();if(r0.width===0&&r0.height===0)el=null;}
+ if(!el&&s.fallback)el=document.querySelector(s.fallback);if(!el){tourGo(1);return;}
  el.scrollIntoView({block:'center',behavior:'smooth'});
- setTimeout(()=>{const r=el.getBoundingClientRect();const pad=6;const spot=$('tourSpot');
+ setTimeout(()=>{let r=el.getBoundingClientRect();
+  if(s.selEnd){const e2=document.querySelector(s.selEnd);if(e2){const r2=e2.getBoundingClientRect();if(r2.width>0){r={left:Math.min(r.left,r2.left),top:Math.min(r.top,r2.top),right:Math.max(r.right,r2.right),bottom:Math.max(r.bottom,r2.bottom)};r.width=r.right-r.left;r.height=r.bottom-r.top;}}}
+  const pad=6;const spot=$('tourSpot');
   spot.style.left=(r.left-pad)+'px';spot.style.top=(r.top-pad)+'px';spot.style.width=(r.width+pad*2)+'px';spot.style.height=(r.height+pad*2)+'px';
   $('tourTitle').textContent=s.title;$('tourText').textContent=s.text;$('tourStep').textContent=(tourIdx+1)+' / '+TOUR.length;
   $('tourPrev').style.visibility=tourIdx===0?'hidden':'visible';$('tourNext').textContent=tourIdx===TOUR.length-1?'完成':'下一步';
@@ -548,7 +551,7 @@ async function pollStatus(){
   const was=lastRunning;lastRunning=!!d.running;
   stateData=d;
   if(was!==null&&was!==lastRunning){refresh();return;}
-  updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();
+  updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();loadPorts();
  }catch(e){}
 }
 setInterval(pollStatus,5000);

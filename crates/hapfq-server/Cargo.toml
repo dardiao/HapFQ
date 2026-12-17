@@ -26,3 +26,6 @@ qrcode.workspace = true
 rqrr.workspace = true
 image.workspace = true
 argon2 = "0.5"
+
+[build-dependencies]
+winresource = "0.1"
