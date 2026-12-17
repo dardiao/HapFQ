@@ -15,8 +15,10 @@ use axum::{
 use rand::RngCore;
 use hapfq_core::{
     core_mgr::{observatory_pick, parse_observatory_log, CoreManager},
+    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, route_attempts},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_rules},
+    selfupdate::{asset_url_allowed, parse_release_assets, select_asset, update_transition, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
     setting::{Ports, Setting},
     singbox_gen::{add_tun_inbound, generate_singbox, generate_singbox_auto, generate_singbox_tun_chain, CLASH_API_PORT},
     state::{data_dir, load_state, save_state, Account, OutboundGroup, State, Subscription},
@@ -511,6 +513,9 @@ struct App {
     speedtest: Mutex<SpeedtestStatus>,
     /// HapFQ 本体版本检查状态（后台 24h 查一次 + 手动触发）
     update_check: Mutex<UpdateCheckState>,
+    /// 本体在线更新状态（下载/校验/安装）与取消标记
+    selfupdate: Mutex<SelfUpdateState>,
+    selfupdate_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
     /// 避免旧守护还没退出时探活误报「已重启」
     boot_id: String,
@@ -563,6 +568,84 @@ struct UpdateCheckState {
     last_attempt_at: i64,
     /// 最近一次成功时间（24h 到期按它算）
     last_success_at: i64,
+    /// 本平台对应的 Release 安装资产（在线更新下载用；查不到或平台无资产时 None）
+    asset: Option<ReleaseAsset>,
+}
+
+/// 本体在线更新运行时状态（下载/校验/安装编排；阶段推进走 selfupdate 状态机）
+#[derive(Clone)]
+struct SelfUpdateState {
+    phase: UpdatePhase,
+    target_version: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    error: String,
+    /// 已下载校验通过的安装包文件名（数据目录 updates/ 下）
+    installer_name: String,
+    started_at: i64,
+}
+
+impl Default for SelfUpdateState {
+    fn default() -> Self {
+        Self { phase: UpdatePhase::Idle, target_version: String::new(), downloaded_bytes: 0, total_bytes: 0, error: String::new(), installer_name: String::new(), started_at: 0 }
+    }
+}
+
+impl SelfUpdateState {
+    /// 启动时从 self-update.json 恢复：下载/校验中途守护重启视为中断（删临时文件）；
+    /// 待安装且安装包还在则恢复 Ready；安装中途重启时若版本已是目标版记 Done，否则 Failed。
+    fn from_meta() -> Self {
+        let meta = read_meta("self-update.json");
+        let phase = UpdatePhase::parse(meta.get("phase").and_then(|v| v.as_str()).unwrap_or("idle"));
+        let target = meta.get("targetVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name = meta.get("installerName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mut s = Self { target_version: target.clone(), installer_name: name.clone(), ..Self::default() };
+        match phase {
+            UpdatePhase::Downloading | UpdatePhase::Verifying => {
+                s.phase = UpdatePhase::Failed;
+                s.error = "守护重启，下载已中断，请重新下载".into();
+                if !name.is_empty() {
+                    let _ = std::fs::remove_file(updates_dir().join(format!("{name}.part")));
+                }
+            }
+            UpdatePhase::Ready => {
+                if !name.is_empty() && updates_dir().join(&name).exists() {
+                    s.phase = UpdatePhase::Ready;
+                    s.total_bytes = file_size(&updates_dir().join(&name));
+                    s.downloaded_bytes = s.total_bytes;
+                } else {
+                    s.phase = UpdatePhase::Failed;
+                    s.error = "已下载的安装包不存在，请重新下载".into();
+                }
+            }
+            UpdatePhase::Installing => {
+                if !target.is_empty() && target == VERSION {
+                    s.phase = UpdatePhase::Done;
+                } else {
+                    s.phase = UpdatePhase::Failed;
+                    s.error = "上次安装未完成（守护在安装中途重启且版本未变更），可重新下载安装或手动打开安装包".into();
+                }
+            }
+            UpdatePhase::Failed => {
+                s.phase = UpdatePhase::Failed;
+                s.error = meta.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            }
+            _ => {}
+        }
+        s
+    }
+
+    fn persist(&self) {
+        write_meta("self-update.json", &json!({
+            "phase": self.phase.as_str(), "targetVersion": self.target_version,
+            "installerName": self.installer_name, "error": self.error, "at": now_secs()
+        }));
+    }
+}
+
+/// 在线更新下载目录：数据目录 updates/（安装包路径校验也认这个布局）
+fn updates_dir() -> PathBuf {
+    data_dir().join("updates")
 }
 
 // ---------- 流量统计 ----------
@@ -1369,6 +1452,7 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
     let lan_ui = bind_is_lan(&app.bind_addr);
     let upd = app.update_check.lock().await.clone();
     let update_available = upd.latest.as_deref().map(|l| version_newer(l, VERSION)).unwrap_or(false);
+    let su = app.selfupdate.lock().await.clone();
     ok(json!({
         "version": VERSION, "os": std::env::consts::OS,
         "hasAccounts": has_accounts, "running": running,
@@ -1376,6 +1460,7 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
         "bootId": app.boot_id, "envOverride": env_override,
         "restartNeeded": !env_override && allow_lan_ui != lan_ui,
         "latestVersion": upd.latest, "updateAvailable": update_available,
+        "updateReady": su.phase == UpdatePhase::Ready, "updateReadyVersion": su.target_version,
         "releaseUrl": APP_RELEASE_URL, "updateCheckedAt": upd.checked_at
     }))
 }
@@ -1953,27 +2038,18 @@ fn env_proxy_url() -> Option<String> {
     None
 }
 
-/// 下载路线依次尝试：HapFQ 核心 SOCKS -> 系统代理（已有 VPN）-> 环境变量代理 -> 直连。
+/// 守护自身请求的路线（应用内代理设置驱动，纯选择逻辑在 netroute::route_attempts）：
+/// auto 维持既有多路线（核心 SOCKS -> 系统代理 -> 环境代理 -> 直连）；
+/// manual 手动代理优先、直连兜底；none 始终直连。
 /// 直连 GitHub 在国内多半不通，曾让 TUN 安装卡在下载 sing-box、密码框迟迟不弹；
 /// 有 HapFQ 核心时不必另开 VPN，下载直接走 HapFQ 自己的节点出口。
 async fn download_proxy_attempts(app: &Shared) -> Vec<(String, Vec<String>)> {
-    let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
-    if core_running(app).await {
-        let port = app.state.lock().await.ports.socks5;
-        attempts.push(("HapFQ SOCKS".into(), vec!["--proxy".into(), format!("socks5h://127.0.0.1:{port}")]));
-    }
-    if let Some(url) = macos_system_proxy_url(app).await {
-        if !attempts.iter().any(|(_, a)| a.contains(&url)) {
-            attempts.push(("系统代理".into(), vec!["--proxy".into(), url]));
-        }
-    }
-    if let Some(url) = env_proxy_url() {
-        if !attempts.iter().any(|(_, a)| a.contains(&url)) {
-            attempts.push(("环境代理".into(), vec!["--proxy".into(), url]));
-        }
-    }
-    attempts.push(("直连".into(), Vec::new()));
-    attempts
+    let (mode, manual_url, socks_port) = {
+        let st = app.state.lock().await;
+        (st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url(), st.ports.socks5)
+    };
+    let attempts = route_attempts(&mode, manual_url, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url(), false);
+    attempts.into_iter().map(|(label, url)| (label, curl_proxy_args(url.as_deref()))).collect()
 }
 
 /// 订阅抓取路线（纯函数，便于单测）。返回 (路线名, 代理 URL)，代理 URL 为 None 表示直连。
@@ -2015,11 +2091,16 @@ fn subscription_attempts(mode: &str, core_on: bool, socks_port: u16, sys_proxy: 
 /// 按 setting.proxyModeWhenSubscribe 选路线抓取订阅，逐条尝试、首个成功即返回。
 /// 返回 (正文, subscription-userinfo 头)，与旧 fetch_subscription 形状一致。
 async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, String), String> {
-    let (mode, socks_port) = {
+    let (mode, socks_port, app_proxy_mode, manual_url) = {
         let st = app.state.lock().await;
-        (st.setting.proxy_mode_when_subscribe.clone(), st.ports.socks5)
+        (st.setting.proxy_mode_when_subscribe.clone(), st.ports.socks5, st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url())
     };
-    let attempts = subscription_attempts(&mode, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url());
+    // 应用内代理覆盖订阅路线：manual 手动优先、none 始终直连；
+    // auto 时按订阅更新路线设置（代理优先/直连优先）走既有顺序
+    let attempts = match app_proxy_mode.as_str() {
+        "manual" | "none" => route_attempts(&app_proxy_mode, manual_url, false, socks_port, None, None, false),
+        _ => subscription_attempts(&mode, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url()),
+    };
     let mut errs: Vec<String> = Vec::new();
     for (label, proxy) in attempts {
         match fetch_subscription_via(url, proxy.as_deref()).await {
@@ -2311,19 +2392,29 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
         }
     }
     log(app, format!("sing-box 未找到，自动下载 {tag}（{platform}，分段并行+断点续传）…")).await;
-    // 依次尝试 HapFQ SOCKS、系统代理、直连；分段文件跨路线保留续传
+    // 依次尝试 HapFQ SOCKS、系统代理、直连；分段文件跨路线保留续传。
+    // 设置了 GitHub 镜像时先走镜像地址，下载或安装校验失败再回退官方地址重下
     let attempts = download_proxy_attempts(app).await;
     let route_names: Vec<&str> = attempts.iter().map(|(n, _)| n.as_str()).collect();
     log(app, format!("sing-box 下载路线依次尝试: {}", route_names.join(" -> "))).await;
     let seg_dir = tmp_dir.join("segs");
     let _ = std::fs::create_dir_all(&seg_dir);
-    let mut total: Option<u64> = None;
+    let candidates = mirror_candidates_dl(&url, &github_mirror(app).await);
     let mut last_err = String::new();
+    for (ci, (dl_url, is_mirror)) in candidates.iter().enumerate() {
+    if ci > 0 {
+        log(app, "sing-box 镜像下载失败，已回退官方地址重试".into()).await;
+        // 镜像可能给了同大小的错文件：分段与成品全清，官方地址从头下
+        let _ = std::fs::remove_dir_all(&seg_dir);
+        let _ = std::fs::create_dir_all(&seg_dir);
+        let _ = std::fs::remove_file(&tar_path);
+    }
+    let mut total: Option<u64> = None;
     let mut downloaded = false;
     for (label, extra) in &attempts {
         set_install_step(app, format!("下载 sing-box（{label}）…")).await;
         if total.is_none() {
-            total = remote_size(extra, &url).await;
+            total = remote_size(extra, dl_url).await;
         }
         let result: Result<(), String> = match total {
             Some(total_bytes) if total_bytes > 0 => {
@@ -2340,7 +2431,7 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
                     let end = ((i + 1) * seg_len).min(total_bytes) - 1;
                     let seg_path = seg_dir.join(format!("seg{i}.part"));
                     seg_paths.push(seg_path.clone());
-                    handles.push(tokio::spawn(download_segment(url.clone(), extra.clone(), seg_path, start, end)));
+                    handles.push(tokio::spawn(download_segment(dl_url.clone(), extra.clone(), seg_path, start, end)));
                 }
                 // 进度上报
                 let done_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2394,7 +2485,7 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
                 args.extend(extra.iter().cloned());
                 args.push("-o".into());
                 args.push(tar_path.to_string_lossy().to_string());
-                args.push(url.clone());
+                args.push(dl_url.clone());
                 let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
                 run_tool(&refs, Duration::from_secs(960)).await.map(|_| ())
             }
@@ -2411,13 +2502,27 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
             }
         }
     }
-    if !downloaded {
-        set_install_step(app, "").await;
-        return Err(format!("sing-box 下载失败: {last_err}。已下载部分已保留，再点一次安装会续传；也可以把 {asset} 放到 ~/Downloads/HapFQ 后重试。{manual}"));
+    if downloaded {
+        match install_singbox_from_tar(app, &tar_path, ver, platform, &target, &manual).await {
+            Ok(()) => {
+                set_install_step(app, "").await;
+                return Ok(target);
+            }
+            Err(e) => {
+                // 镜像包安装校验失败（解压/version 不过）：回退官方地址重下；官方也失败才报错
+                last_err = e;
+                if *is_mirror && ci + 1 < candidates.len() {
+                    log(app, format!("sing-box 镜像包安装校验失败（{last_err}），回退官方地址")).await;
+                    continue;
+                }
+                set_install_step(app, "").await;
+                return Err(last_err);
+            }
+        }
     }
-    install_singbox_from_tar(app, &tar_path, ver, platform, &target, &manual).await?;
+    }
     set_install_step(app, "").await;
-    Ok(target)
+    Err(format!("sing-box 下载失败: {last_err}。已下载部分已保留，再点一次安装会续传；也可以把 {asset} 放到 ~/Downloads/HapFQ 后重试。{manual}"))
 }
 
 // ---------- Juicity 客户端（官方 juicity-client，固定版本）----------
@@ -2603,11 +2708,9 @@ async fn ensure_rulesets(app: &Shared) {
         ("geoip-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"),
         ("geosite-gfw.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-%21cn.srs"),
     ];
-    // 下载路线：核心运行中先经 HapFQ SOCKS（直连 raw.githubusercontent.com 在国内常卡满超时，
-    // 三个规则集串行直连能让 TUN 开启干等几分钟），失败再直连；单次上限压到 25 秒。
+    // 下载走统一通道（应用内代理路线 + GitHub 镜像，单条路线上限 25 秒）：
+    // 直连 raw.githubusercontent.com 在国内常卡满超时，三个规则集串行直连能让 TUN 开启干等几分钟。
     // 部署包已自带 rules/*.srs 兜底（deploy 脚本拷入数据目录），这里只是缺失时补下载。
-    let socks_port = app.state.lock().await.ports.socks5;
-    let via_socks = core_running(app).await;
     for (file, url) in jobs {
         let dest = dir.join(file);
         if hapfq_core::singbox_gen::srs_file_valid(&dest) {
@@ -2624,26 +2727,30 @@ async fn ensure_rulesets(app: &Shared) {
             log(app, format!("规则集 {file} 残缺，重新下载")).await;
             let _ = std::fs::remove_file(&dest);
         }
-        let dest_s = dest.to_string_lossy().to_string();
+        // 先镜像下载并验 .srs 魔数；内容不对（镜像给了错文件）回退官方地址重下一次
         let mut done = false;
         let mut last_err = String::new();
-        if via_socks {
-            let proxy = format!("127.0.0.1:{socks_port}");
-            let mut cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--socks5-hostname".into(), proxy.clone(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
-            cargs.extend(win_curl_extra());
-            let crefs: Vec<&str> = cargs.iter().map(|a| a.as_str()).collect();
-            match run_tool(&crefs, Duration::from_secs(35)).await {
-                Ok(_) => done = true,
+        for use_mirror in [true, false] {
+            match download_file_opts(app, url, &dest, 25, use_mirror).await {
+                Ok(_) if hapfq_core::singbox_gen::srs_file_valid(&dest) => {
+                    done = true;
+                    break;
+                }
+                Ok(_) => {
+                    last_err = "下载内容不是有效的 .srs 规则集".into();
+                    let _ = std::fs::remove_file(&dest);
+                    if use_mirror && !github_mirror(app).await.is_empty() {
+                        log(app, format!("规则集 {file} 镜像内容校验失败，已回退官方地址重试")).await;
+                    }
+                }
                 Err(e) => last_err = e,
             }
-        }
-        if !done {
-            let mut cargs: Vec<String> = vec!["curl".into(), "-fL".into(), "--max-time".into(), "25".into(), "-o".into(), dest_s.clone(), url.to_string()];
-            cargs.extend(win_curl_extra());
-            let crefs: Vec<&str> = cargs.iter().map(|a| a.as_str()).collect();
-            match run_tool(&crefs, Duration::from_secs(35)).await {
-                Ok(_) => done = true,
-                Err(e) => last_err = e,
+            if !use_mirror {
+                break;
+            }
+            // 镜像未配置时官方重试与首轮相同，不必重复
+            if github_mirror(app).await.is_empty() {
+                break;
             }
         }
         if done {
@@ -3083,12 +3190,20 @@ async fn stop_core(app: &Shared, clear_tun_pref: bool) {
 }
 
 async fn post_core(AxState(app): AxState<Shared>) -> Response {
+    // 在线更新安装中不许手动启停核心：安装任务已停核并写好恢复意图，
+    // 此时启核会与安装器替换守护竞态，恢复意图也会被打乱
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，核心将在新守护起来后自动恢复");
+    }
     match start_core(&app).await {
         Ok(()) => get_state(AxState(app)).await,
         Err(e) => fail(e),
     }
 }
 async fn delete_core(AxState(app): AxState<Shared>) -> Response {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，核心将在新守护起来后自动恢复");
+    }
     stop_core(&app, true).await;
     get_state(AxState(app)).await
 }
@@ -3418,13 +3533,18 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
 async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
-async fn put_settings(AxState(app): AxState<Shared>, Json(s): Json<Setting>) -> Response {
+async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>) -> Response {
     // DNS hosts 保存前校验：写错的行号直接报给页面，不落盘坏数据
     if let Err(e) = s.dns_hosts_entries() {
         return fail(e);
     }
     if let Err(e) = s.validate_auto_speedtest_interval() {
         return fail(e);
+    }
+    // 下载加速/应用内代理校验并归一化镜像前缀（高级设置保存会原样带回这些字段）
+    match s.validate_net_settings() {
+        Ok(mirror) => s.github_mirror = mirror,
+        Err(e) => return fail(e),
     }
     let mut st = app.state.lock().await;
     st.setting = s;
@@ -3548,35 +3668,79 @@ fn write_meta(name: &str, v: &Value) {
     let _ = std::fs::write(data_dir().join(name), serde_json::to_string(v).unwrap_or_default());
 }
 
+/// 当前 GitHub 加速镜像前缀（空 = 直连官方）
+async fn github_mirror(app: &Shared) -> String {
+    app.state.lock().await.setting.github_mirror.clone()
+}
+
+/// 下载 URL 候选：镜像可用且 URL 可镜像时先镜像、后官方（回退重试）；
+/// 否则只有官方一个。返回 (URL, 是否镜像)。只认 GitHub 文件下载主机，
+/// API 检查（api.github.com）不产生镜像候选。
+fn mirror_candidates(url: &str, mirror: &str) -> Vec<(String, bool)> {
+    if mirror.is_empty() || !is_mirrorable_github_url(url) {
+        return vec![(url.to_string(), false)];
+    }
+    vec![(apply_github_mirror(url, mirror), true), (url.to_string(), false)]
+}
+
+/// 文件下载专用候选：在 mirror_candidates 之外，测试注入的 API 基址
+/// （HAPFQ_GITHUB_API_BASE 本地模拟服务）下的资产 URL 也允许镜像改写，
+/// 这样本地模拟服务能验证镜像下载与回退；生产环境无此基址，不受影响。
+/// API 抓取（fetch_text_via_attempts）不用这个版本，避免把 API 请求也改写掉。
+fn mirror_candidates_dl(url: &str, mirror: &str) -> Vec<(String, bool)> {
+    let c = mirror_candidates(url, mirror);
+    if c.len() > 1 || mirror.is_empty() {
+        return c;
+    }
+    if asset_extra_prefix().map(|p| url.starts_with(&p)).unwrap_or(false) {
+        return vec![(format!("{}/{}", mirror.trim_end_matches('/'), url), true), (url.to_string(), false)];
+    }
+    c
+}
+
 /// 通用文件下载：依次尝试 download_proxy_attempts 的路线，curl -fL 落临时文件后改名，
 /// 避免半截文件被当成品。timeout_secs 为单条路线上限。
+/// GitHub 文件下载先走加速镜像（设置了镜像时），镜像全路线失败则回退官方地址重试。
 async fn download_file(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64) -> Result<u64, String> {
+    download_file_opts(app, url, dest, timeout_secs, true).await
+}
+
+/// download_file 的可选镜像版：use_mirror=false 时只走官方地址
+/// （调用方内容校验失败后回退官方重下时用）。
+async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64, use_mirror: bool) -> Result<u64, String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let tmp = dest.with_extension("dl-tmp");
     let attempts = download_proxy_attempts(app).await;
+    let mirror = if use_mirror { github_mirror(app).await } else { String::new() };
+    let candidates = mirror_candidates_dl(url, &mirror);
     let mut errs: Vec<String> = Vec::new();
-    for (label, extra) in &attempts {
-        let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string()];
-        args.extend(win_curl_extra());
-        args.extend(extra.iter().cloned());
-        args.push("-o".into());
-        args.push(tmp.to_string_lossy().to_string());
-        args.push(url.to_string());
-        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-        match run_tool(&refs, Duration::from_secs(timeout_secs + 30)).await {
-            Ok(_) => {
-                let size = file_size(&tmp);
-                if size == 0 {
-                    errs.push(format!("{label}: 下载结果为空"));
-                    continue;
+    for (ci, (cand_url, is_mirror)) in candidates.iter().enumerate() {
+        if ci > 0 {
+            log(app, format!("镜像下载失败，已回退官方地址重试: {url}")).await;
+        }
+        for (label, extra) in &attempts {
+            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string()];
+            args.extend(win_curl_extra());
+            args.extend(extra.iter().cloned());
+            args.push("-o".into());
+            args.push(tmp.to_string_lossy().to_string());
+            args.push(cand_url.clone());
+            let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+            match run_tool(&refs, Duration::from_secs(timeout_secs + 30)).await {
+                Ok(_) => {
+                    let size = file_size(&tmp);
+                    if size == 0 {
+                        errs.push(format!("{label}: 下载结果为空"));
+                        continue;
+                    }
+                    std::fs::rename(&tmp, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
+                    log(app, format!("download ok via {label}{}: {url} ({size} B)", if *is_mirror { "（镜像）" } else { "" })).await;
+                    return Ok(size);
                 }
-                std::fs::rename(&tmp, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
-                log(app, format!("download ok via {label}: {url} ({size} B)")).await;
-                return Ok(size);
+                Err(e) => errs.push(format!("{label}: {e}")),
             }
-            Err(e) => errs.push(format!("{label}: {e}")),
         }
     }
     let _ = std::fs::remove_file(&tmp);
@@ -3584,18 +3748,25 @@ async fn download_file(app: &Shared, url: &str, dest: &std::path::Path, timeout_
 }
 
 /// 通用文本抓取（GitHub API 等小响应）：同 download_file 的路线，curl 输出到 stdout。
+/// API 地址不走镜像（改写规则只认文件下载主机）；镜像候选失败回退官方。
 async fn fetch_text_via_attempts(app: &Shared, url: &str) -> Result<String, String> {
     let attempts = download_proxy_attempts(app).await;
+    let candidates = mirror_candidates(url, &github_mirror(app).await);
     let mut errs: Vec<String> = Vec::new();
-    for (label, extra) in &attempts {
-        let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "30".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
-        args.extend(win_curl_extra());
-        args.extend(extra.iter().cloned());
-        args.push(url.to_string());
-        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-        match run_tool(&refs, Duration::from_secs(40)).await {
-            Ok(s) => return Ok(s),
-            Err(e) => errs.push(format!("{label}: {e}")),
+    for (ci, (cand_url, _)) in candidates.iter().enumerate() {
+        if ci > 0 {
+            log(app, format!("镜像抓取失败，已回退官方地址重试: {url}")).await;
+        }
+        for (label, extra) in &attempts {
+            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "30".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
+            args.extend(win_curl_extra());
+            args.extend(extra.iter().cloned());
+            args.push(cand_url.clone());
+            let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+            match run_tool(&refs, Duration::from_secs(40)).await {
+                Ok(s) => return Ok(s),
+                Err(e) => errs.push(format!("{label}: {e}")),
+            }
         }
     }
     Err(errs.join("; "))
@@ -3896,17 +4067,27 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
             return fail(format!("Geo 更新失败（{name}）: {e}"));
         }
     }
-    // 阶段二：基础校验
+    // 阶段二：基础校验。镜像给了错文件时回退官方地址重下一次再验（校验标准不降）
     let mut files: Vec<Value> = Vec::new();
     for (name, url, is_srs) in jobs {
         let tmp = dl_dir.join(name);
-        let size = file_size(&tmp);
-        let valid = if is_srs {
-            hapfq_core::singbox_gen::srs_file_valid(&tmp)
-        } else {
-            size > 100_000
+        let check = |p: &std::path::Path| {
+            if is_srs {
+                hapfq_core::singbox_gen::srs_file_valid(p)
+            } else {
+                file_size(p) > 100_000
+            }
         };
-        if !valid {
+        if !check(&tmp) && !github_mirror(&app).await.is_empty() {
+            log(&app, format!("Geo 文件 {name} 镜像内容校验失败，已回退官方地址重试")).await;
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = download_file_opts(&app, url, &tmp, 300, false).await {
+                let _ = std::fs::remove_dir_all(&dl_dir);
+                return fail(format!("Geo 更新失败（{name}）: 官方地址重下失败: {e}"));
+            }
+        }
+        let size = file_size(&tmp);
+        if !check(&tmp) {
             let _ = std::fs::remove_dir_all(&dl_dir);
             return fail(format!("Geo 更新失败（{name}）: 下载内容校验不通过（{size} B）"));
         }
@@ -3988,6 +4169,37 @@ async fn latest_github_tag(app: &Shared, repo: &str) -> Option<String> {
     v.get("tag_name")?.as_str().map(|s| s.to_string())
 }
 
+/// GitHub API 基址：HAPFQ_GITHUB_API_BASE 可覆盖（本地模拟 Release 服务做 e2e 时用）
+fn github_api_base() -> String {
+    std::env::var("HAPFQ_GITHUB_API_BASE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://api.github.com".into())
+}
+
+/// 资产 URL 白名单的额外前缀：仅当 API 基址被覆盖（测试）时放行该基址下的下载
+fn asset_extra_prefix() -> Option<String> {
+    std::env::var("HAPFQ_GITHUB_API_BASE").ok().filter(|s| !s.trim().is_empty()).map(|b| format!("{}/", b.trim_end_matches('/')))
+}
+
+/// 资产选择用的平台标识：默认本机 OS/ARCH；HAPFQ_UPDATE_OS/HAPFQ_UPDATE_ARCH
+/// 仅供本地模拟 Release 服务做 e2e 时覆盖（Linux 上验证 macOS 资产选择与下载链）。
+fn update_platform() -> (String, String) {
+    let os = std::env::var("HAPFQ_UPDATE_OS").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| std::env::consts::OS.to_string());
+    let arch = std::env::var("HAPFQ_UPDATE_ARCH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| std::env::consts::ARCH.to_string());
+    (os, arch)
+}
+
+/// 拉取 HapFQ 最新 Release 全量 JSON 并选出本平台资产。
+/// 路线与版本检查一致：核心在跑先经 HapFQ SOCKS、失败回退系统代理/直连。
+async fn fetch_latest_release(app: &Shared) -> Option<(String, Option<ReleaseAsset>)> {
+    let url = format!("{}/repos/{APP_REPO}/releases/latest", github_api_base());
+    let text = fetch_text_via_attempts(app, &url).await.ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.to_string();
+    let assets = parse_release_assets(&v);
+    let (os, arch) = update_platform();
+    let asset = select_asset(&assets, &os, &arch);
+    Some((tag, asset))
+}
+
 /// HapFQ 本体版本检查：查 GitHub Releases 最新版（复用 latest_github_tag 的路线：
 /// 核心在跑先经 HapFQ SOCKS、失败回退系统代理/直连）。结果记内存 + meta 落盘。
 async fn check_app_update(app: &Shared) -> Result<String, String> {
@@ -4000,18 +4212,22 @@ async fn check_app_update(app: &Shared) -> Result<String, String> {
         u.checking = true;
         u.last_attempt_at = now_secs();
     }
-    let result = latest_github_tag(app, APP_REPO).await;
+    let result = fetch_latest_release(app).await;
     let mut u = app.update_check.lock().await;
     u.checking = false;
     match result {
-        Some(tag) => {
+        Some((tag, asset)) => {
             // tag 前缀剥离大小写不敏感（v1.8.1 / V1.8.1 都认）
             let ver = tag.trim_start_matches(['v', 'V']).to_string();
             u.latest = Some(ver.clone());
             u.checked_at = now_secs();
             u.last_success_at = u.checked_at;
             u.last_error = String::new();
-            write_meta("update-check.json", &json!({"latest": ver, "checkedAt": u.checked_at, "lastAttempt": u.last_attempt_at, "lastSuccess": u.last_success_at}));
+            u.asset = asset;
+            write_meta("update-check.json", &json!({
+                "latest": ver, "checkedAt": u.checked_at, "lastAttempt": u.last_attempt_at, "lastSuccess": u.last_success_at,
+                "asset": u.asset.as_ref().map(|a| json!({"name": a.name, "size": a.size, "url": a.url, "digest": a.digest}))
+            }));
             Ok(ver)
         }
         None => {
@@ -4021,6 +4237,47 @@ async fn check_app_update(app: &Shared) -> Result<String, String> {
             Err("查不到 HapFQ 最新版（GitHub API 不可达）".into())
         }
     }
+}
+
+/// 在线安装通道：macos-helper（helper 支持 update）/ windows-task（更新任务）/
+/// windows-uac（回退管理员拉起）/ manual（只能手动打开安装包）/ unsupported
+async fn install_channel(app: &Shared) -> &'static str {
+    let _ = app;
+    #[cfg(target_os = "macos")]
+    {
+        let caps = helper_call(helper::caps).await.unwrap_or_default();
+        if caps.iter().any(|c| c == "update") {
+            return "macos-helper";
+        }
+        return "manual";
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if helper::win_update_task_ready() {
+            return "windows-task";
+        }
+        return "windows-uac";
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "unsupported"
+    }
+}
+
+fn selfupdate_value(s: &SelfUpdateState, channel: &str) -> Value {
+    let percent = if s.total_bytes > 0 { (s.downloaded_bytes as f64 * 100.0 / s.total_bytes as f64).min(100.0) } else { 0.0 };
+    json!({
+        "phase": s.phase.as_str(),
+        "targetVersion": s.target_version,
+        "downloadedBytes": s.downloaded_bytes,
+        "totalBytes": s.total_bytes,
+        "percent": (percent * 10.0).round() / 10.0,
+        "error": s.error,
+        "installerName": s.installer_name,
+        "installerPath": if s.installer_name.is_empty() { String::new() } else { updates_dir().join(&s.installer_name).display().to_string() },
+        "installChannel": channel,
+        "busy": s.phase.busy()
+    })
 }
 
 fn update_status_value(u: &UpdateCheckState) -> Value {
@@ -4033,18 +4290,539 @@ fn update_status_value(u: &UpdateCheckState) -> Value {
         "lastAttemptAt": u.last_attempt_at,
         "lastSuccessAt": u.last_success_at,
         "checking": u.checking,
-        "lastError": u.last_error
+        "lastError": u.last_error,
+        "asset": u.asset.as_ref().map(|a| json!({"name": a.name, "size": a.size, "hasDigest": a.digest.is_some()}))
     })
 }
 
 async fn get_update_status(AxState(app): AxState<Shared>) -> Response {
-    ok(update_status_value(&app.update_check.lock().await.clone()))
+    let mut v = update_status_value(&app.update_check.lock().await.clone());
+    let channel = install_channel(&app).await;
+    v["selfUpdate"] = selfupdate_value(&app.selfupdate.lock().await.clone(), channel);
+    v["autoUpdateDownload"] = json!(app.state.lock().await.setting.auto_update_download);
+    ok(v)
+}
+
+// ---------- 下载加速与应用内代理（更新页/设置页卡片的数据接口）----------
+
+fn net_value(s: &Setting) -> Value {
+    json!({
+        "githubMirror": s.github_mirror,
+        "appProxyMode": s.app_proxy_mode,
+        "appProxyKind": s.app_proxy_kind,
+        "appProxyHost": s.app_proxy_host,
+        "appProxyPort": s.app_proxy_port,
+        "appProxyUsername": s.app_proxy_username,
+        "appProxyPassword": s.app_proxy_password,
+        "autoUpdateDownload": s.auto_update_download
+    })
+}
+
+async fn get_net(AxState(app): AxState<Shared>) -> Response {
+    ok(net_value(&app.state.lock().await.setting))
+}
+
+#[derive(Deserialize)]
+struct MirrorBody {
+    mirror: String,
+}
+
+async fn put_net_mirror(AxState(app): AxState<Shared>, Json(b): Json<MirrorBody>) -> Response {
+    let normalized = match hapfq_core::netroute::validate_github_mirror(&b.mirror) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    {
+        let mut st = app.state.lock().await;
+        st.setting.github_mirror = normalized.clone();
+        let _ = save_state(&st);
+    }
+    log(&app, if normalized.is_empty() { "GitHub 加速镜像已清空（直连官方）".into() } else { format!("GitHub 加速镜像已设置: {normalized}") }).await;
+    get_net(AxState(app)).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppProxyBody {
+    mode: String,
+    kind: String,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+}
+
+async fn put_net_proxy(AxState(app): AxState<Shared>, Json(b): Json<AppProxyBody>) -> Response {
+    if let Err(e) = hapfq_core::netroute::validate_app_proxy(&b.mode, &b.kind, &b.host, b.port) {
+        return fail(e);
+    }
+    {
+        let mut st = app.state.lock().await;
+        st.setting.app_proxy_mode = b.mode.clone();
+        st.setting.app_proxy_kind = b.kind.clone();
+        st.setting.app_proxy_host = b.host.trim().to_string();
+        st.setting.app_proxy_port = b.port;
+        st.setting.app_proxy_username = b.username.trim().to_string();
+        st.setting.app_proxy_password = b.password.clone();
+        let _ = save_state(&st);
+    }
+    log(&app, format!("应用内代理已保存（模式 {}）", b.mode)).await;
+    get_net(AxState(app)).await
+}
+
+/// 测试手动代理：经该代理请求 GitHub API 的 /zen，报耗时或失败原因。
+/// 用表单当前值测试（未保存也可测）；参数全走参数数组，不拼 shell。
+async fn post_net_proxy_test(AxState(app): AxState<Shared>, Json(b): Json<AppProxyBody>) -> Response {
+    let _ = app;
+    let url = match hapfq_core::netroute::manual_proxy_url(&b.kind, &b.host, b.port, &b.username, &b.password) {
+        Ok(u) => u,
+        Err(e) => return fail(e),
+    };
+    let target = format!("{}/zen", github_api_base());
+    let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "15".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
+    args.extend(win_curl_extra());
+    args.extend(curl_proxy_args(Some(&url)));
+    args.push(target);
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let t0 = std::time::Instant::now();
+    match run_tool(&refs, Duration::from_secs(20)).await {
+        Ok(_) => ok(json!({"ok": true, "ms": t0.elapsed().as_millis() as u64})),
+        Err(e) => fail(format!("经该代理连接 GitHub 失败: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct AutoUpdateBody {
+    enabled: bool,
+}
+
+async fn put_net_auto_update(AxState(app): AxState<Shared>, Json(b): Json<AutoUpdateBody>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        st.setting.auto_update_download = b.enabled;
+        let _ = save_state(&st);
+    }
+    log(&app, if b.enabled { "自动升级已开启（发现新版自动后台下载，安装等你确认）".into() } else { "自动升级已关闭".into() }).await;
+    if b.enabled {
+        // 开启即查一次：有新版马上后台下载，不等下一个周期
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            let _ = check_app_update(&app2).await;
+            maybe_auto_download(&app2).await;
+        });
+    }
+    get_net(AxState(app)).await
 }
 
 async fn post_update_check(AxState(app): AxState<Shared>) -> Response {
     match check_app_update(&app).await {
-        Ok(_) => get_update_status(AxState(app)).await,
+        Ok(_) => {
+            // 手动检查发现新版且自动升级开着：顺手后台下载
+            let app2 = app.clone();
+            tokio::spawn(async move { maybe_auto_download(&app2).await });
+            get_update_status(AxState(app)).await
+        }
         Err(e) => fail(e),
+    }
+}
+
+// ---------- 本体在线更新：下载（核心运行中经代理）-> 校验 -> 停核心/TUN -> 安装 -> 新守护恢复 ----------
+
+/// 推进更新阶段（走状态机，非法转移拒绝）并落盘
+async fn selfupdate_advance(app: &Shared, event: UpdateEvent) -> Result<UpdatePhase, String> {
+    let mut s = app.selfupdate.lock().await;
+    match update_transition(s.phase, event) {
+        Some(next) => {
+            s.phase = next;
+            s.persist();
+            Ok(next)
+        }
+        None => Err(format!("更新状态不允许此操作（当前阶段 {}）", s.phase.as_str())),
+    }
+}
+
+async fn selfupdate_fail(app: &Shared, event: UpdateEvent, msg: String) {
+    let mut s = app.selfupdate.lock().await;
+    if let Some(next) = update_transition(s.phase, event) {
+        s.phase = next;
+    } else {
+        s.phase = UpdatePhase::Failed;
+    }
+    s.error = msg;
+    s.persist();
+}
+
+/// 下载任务：现查 Release 拿资产（保证 digest 最新）-> 白名单 -> curl 多路线下载（进度轮询、可取消）
+/// -> SHA-256/大小校验 -> 改名为正式安装包进入 Ready。核心全程不停。
+async fn selfupdate_download_task(app: Shared) {
+    let fail = |app: &Shared, msg: String| {
+        let app2 = app.clone();
+        async move {
+            log(&app2, format!("在线更新下载失败: {msg}")).await;
+            selfupdate_fail(&app2, UpdateEvent::DownloadFail, msg).await;
+        }
+    };
+    let Some((tag, asset)) = fetch_latest_release(&app).await else {
+        fail(&app, "查不到最新版信息（GitHub API 不可达），请稍后重试".into()).await;
+        return;
+    };
+    let ver = tag.trim_start_matches(['v', 'V']).to_string();
+    if !version_newer(&ver, VERSION) {
+        selfupdate_fail(&app, UpdateEvent::DownloadFail, format!("已是最新版本（v{VERSION}），无需更新")).await;
+        return;
+    }
+    let Some(asset) = asset else {
+        fail(&app, "最新版没有适用于本平台的安装包".into()).await;
+        return;
+    };
+    if !asset_url_allowed(&asset.url, asset_extra_prefix().as_deref()) {
+        fail(&app, "下载地址不在官方仓库白名单内，已拒绝".into()).await;
+        return;
+    }
+    {
+        let mut u = app.update_check.lock().await;
+        u.latest = Some(ver.clone());
+        u.asset = Some(asset.clone());
+    }
+    let dir = updates_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        fail(&app, format!("创建更新目录失败: {e}")).await;
+        return;
+    }
+    let part = dir.join(format!("{}.part", asset.name));
+    let dest = dir.join(&asset.name);
+    {
+        let mut s = app.selfupdate.lock().await;
+        s.target_version = ver.clone();
+        s.total_bytes = asset.size;
+        s.downloaded_bytes = 0;
+        s.installer_name = asset.name.clone();
+        s.error = String::new();
+        s.persist();
+    }
+    log(&app, format!("在线更新：开始下载 {}（{} B）", asset.name, asset.size)).await;
+    // 镜像候选：先镜像下载+校验，失败回退官方地址重试（校验标准不降）
+    let candidates = mirror_candidates_dl(&asset.url, &github_mirror(&app).await);
+    let mut last_fail = String::new();
+    for (ci, (dl_url, is_mirror)) in candidates.iter().enumerate() {
+        if ci > 0 {
+            log(&app, "在线更新：镜像下载校验失败，已回退官方地址重试".into()).await;
+        }
+        match selfupdate_try_download(&app, &asset, dl_url, &part).await {
+            DlOutcome::Verified(size) => {
+                if selfupdate_advance(&app, UpdateEvent::DownloadOk).await.is_err() {
+                    return;
+                }
+                if let Err(e) = std::fs::rename(&part, &dest) {
+                    let _ = std::fs::remove_file(&part);
+                    selfupdate_fail(&app, UpdateEvent::VerifyFail, format!("保存安装包失败: {e}")).await;
+                    return;
+                }
+                {
+                    let mut s = app.selfupdate.lock().await;
+                    s.downloaded_bytes = size;
+                    s.total_bytes = size;
+                }
+                let _ = selfupdate_advance(&app, UpdateEvent::VerifyOk).await;
+                log(&app, format!("在线更新：校验通过，{} 已就绪，等待安装", asset.name)).await;
+                return;
+            }
+            DlOutcome::Cancelled => {
+                let _ = std::fs::remove_file(&part);
+                let _ = selfupdate_advance(&app, UpdateEvent::Cancel).await;
+                log(&app, "在线更新：下载已取消".into()).await;
+                return;
+            }
+            DlOutcome::Failed(msg) => {
+                last_fail = msg;
+                if *is_mirror {
+                    log(&app, format!("在线更新：镜像下载失败（{last_fail}）")).await;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&part);
+    fail(&app, last_fail).await;
+}
+
+/// 单个下载地址的一轮尝试：多路线下载（进度轮询、可取消）+ SHA-256/大小校验。
+/// 校验通过返回 Verified(字节数)（文件仍在 .part，调用方改名）；阶段推进由调用方做，
+/// 这样镜像失败回退官方时仍停留在 Downloading 阶段，不与状态机打架。
+enum DlOutcome {
+    Verified(u64),
+    Failed(String),
+    Cancelled,
+}
+
+async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &str, part: &std::path::Path) -> DlOutcome {
+    let attempts = download_proxy_attempts(app).await;
+    let mut last_err = String::new();
+    let mut downloaded = false;
+    for (label, extra) in &attempts {
+        if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return DlOutcome::Cancelled;
+        }
+        let _ = std::fs::remove_file(part);
+        app.selfupdate.lock().await.downloaded_bytes = 0;
+        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into()];
+        args.extend(win_curl_extra());
+        args.extend(extra.iter().cloned());
+        args.push("-o".into());
+        args.push(part.to_string_lossy().to_string());
+        args.push(dl_url.to_string());
+        let child = tokio::process::Command::new("curl").args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("{label}: 启动 curl 失败 {e}");
+                continue;
+            }
+        };
+        // 进度轮询：临时文件大小即已下载字节；取消标记置位则杀掉 curl
+        let mut cancelled = false;
+        let status = loop {
+            if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill().await;
+                cancelled = true;
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    let n = file_size(part);
+                    app.selfupdate.lock().await.downloaded_bytes = n;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                Err(e) => {
+                    last_err = format!("{label}: {e}");
+                    break None;
+                }
+            }
+        };
+        if cancelled {
+            return DlOutcome::Cancelled;
+        }
+        match status {
+            Some(st) if st.success() && file_size(part) > 0 => {
+                downloaded = true;
+                log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
+                break;
+            }
+            Some(st) => last_err = format!("{label}: curl 退出码 {:?}", st.code()),
+            None => {}
+        }
+    }
+    if !downloaded {
+        return DlOutcome::Failed(format!("下载失败: {last_err}"));
+    }
+    // 校验：SHA-256（有 digest）或大小（无 digest）；失败删文件不进安装
+    let part2 = part.to_path_buf();
+    let hash = tokio::task::spawn_blocking(move || {
+        let data = std::fs::read(&part2).unwrap_or_default();
+        (data.len() as u64, hapfq_core::selfupdate::sha256_hex(&data))
+    })
+    .await
+    .unwrap_or((0, String::new()));
+    match verify_asset(hash.0, &hash.1, asset) {
+        Ok(()) => DlOutcome::Verified(hash.0),
+        Err(e) => {
+            let _ = std::fs::remove_file(part);
+            DlOutcome::Failed(e)
+        }
+    }
+}
+
+/// 启动本体更新下载（手动按钮与自动升级共用）：互斥检查 + 状态机推进 + 拉起任务。
+async fn start_selfupdate_download(app: &Shared) -> Result<(), String> {
+    if *app.starting.lock().await > 0 {
+        return Err("核心正在启动中，请等启动完成后再更新".into());
+    }
+    if app.speedtest.lock().await.running {
+        return Err("真测速正在进行中，请等本轮完成后再更新".into());
+    }
+    selfupdate_advance(app, UpdateEvent::StartDownload).await?;
+    app.selfupdate_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut s = app.selfupdate.lock().await;
+        s.started_at = now_secs();
+        s.error = String::new();
+        s.persist();
+    }
+    let app2 = app.clone();
+    tokio::spawn(async move { selfupdate_download_task(app2).await });
+    Ok(())
+}
+
+async fn post_update_download(AxState(app): AxState<Shared>) -> Response {
+    if let Err(e) = start_selfupdate_download(&app).await {
+        return fail(e);
+    }
+    get_update_status(AxState(app)).await
+}
+
+/// 自动升级：开关开启且已知有新版、当前不在下载/安装、且未就绪同一版本时，
+/// 后台启动下载（走镜像/代理路线）。失败静默：错误留在状态里供页面显示，
+/// 下次检查周期（每小时节拍）自动重试。安装仍等用户点「重启并安装」。
+async fn maybe_auto_download(app: &Shared) {
+    if !app.state.lock().await.setting.auto_update_download {
+        return;
+    }
+    let (latest, phase, target, started_at) = {
+        let u = app.update_check.lock().await;
+        let s = app.selfupdate.lock().await;
+        (u.latest.clone(), s.phase, s.target_version.clone(), s.started_at)
+    };
+    let Some(latest) = latest else { return };
+    if !version_newer(&latest, VERSION) {
+        return;
+    }
+    if phase.busy() || phase == UpdatePhase::Installing {
+        return;
+    }
+    if phase == UpdatePhase::Ready && target == latest {
+        return;
+    }
+    // 失败后至少隔 1 小时再重试，避免每小时节拍内连环打 GitHub
+    if phase == UpdatePhase::Failed && now_secs() - started_at < 3600 {
+        return;
+    }
+    match start_selfupdate_download(app).await {
+        Ok(()) => log(app, format!("自动升级：发现新版本 v{latest}，已开始后台下载（下载完成后等你点「重启并安装」）")).await,
+        Err(e) => log(app, format!("自动升级：本轮未启动下载（{e}），下个周期再试")).await,
+    }
+}
+
+async fn post_update_cancel(AxState(app): AxState<Shared>) -> Response {
+    app.selfupdate_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    get_update_status(AxState(app)).await
+}
+
+/// 安装触发（平台分发）：macOS 经 helper update；Windows 经更新任务或 UAC 回退。
+/// 返回 Ok 表示安装已拉起（守护即将被替换）；Err 时守护与核心保持原状（由调用方恢复）。
+async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, target: &str) -> Result<(), String> {
+    let _ = (app, target);
+    #[cfg(target_os = "macos")]
+    {
+        let caps = helper_call(helper::caps).await.unwrap_or_default();
+        if !caps.iter().any(|c| c == "update") {
+            return Err("TUN 辅助服务是旧版本，不支持在线安装：请点「手动打开安装包」装一次新版，之后即可在线更新".into());
+        }
+        let pkg = installer.display().to_string();
+        return helper_call(move || helper::update(&pkg)).await.ok_or_else(|| "辅助服务无响应".to_string()).and_then(|r| r);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if helper::win_update_task_ready() {
+            let setup = installer.display().to_string();
+            let target = target.to_string();
+            return helper_call(move || helper::win_request_update(&setup, &target)).await.ok_or_else(|| "更新任务通道无响应".to_string()).and_then(|r| r);
+        }
+        // 回退：以管理员身份拉起安装器（UAC 弹窗由用户点确认）
+        let ps = format!("Start-Process '{}' -Verb RunAs -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'", installer.display().to_string().replace('\'', "''"));
+        let out = tokio::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output().await.map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err("以管理员身份启动安装器失败（UAC 被取消？），可点「手动打开安装包」重试".into());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = installer;
+        Err("当前系统不支持在线安装".into())
+    }
+}
+
+/// 安装任务：先写恢复意图并停核心/关系统代理，再触发安装；
+/// 若 180 秒后旧守护还在（安装没把守护换掉），判定安装失败并按意图恢复核心/系统代理。
+async fn selfupdate_install_task(app: Shared) {
+    let (installer, target) = {
+        let s = app.selfupdate.lock().await;
+        (updates_dir().join(&s.installer_name), s.target_version.clone())
+    };
+    // 平台能力先检：通道不可用时不许停核心（旧 helper 提示手动装一次，核心保持运行）
+    #[cfg(target_os = "macos")]
+    {
+        let caps = helper_call(helper::caps).await.unwrap_or_default();
+        if !caps.iter().any(|c| c == "update") {
+            selfupdate_fail(&app, UpdateEvent::InstallFail, "TUN 辅助服务是旧版本，不支持在线安装：请点「手动打开安装包」装一次新版，之后即可在线更新（核心未停）".into()).await;
+            return;
+        }
+    }
+    // 恢复意图快照（与守护重启同语义）：新守护起来后 restore_after_restart 自动恢复
+    let running = core_running(&app).await;
+    let (tun_enabled, sys_on, sys_mode) = {
+        let st = app.state.lock().await;
+        (st.tun_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+    };
+    write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+    log(&app, format!("在线更新：安装包已就绪，停核心/关系统代理后安装 v{target}（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
+    stop_core(&app, false).await;
+    turn_off_sysproxy_now(&app).await;
+    match selfupdate_trigger_install(&app, &installer, &target).await {
+        Ok(()) => {
+            log(&app, "在线更新：安装已拉起，等待新守护接管…".into()).await;
+            // 守护看门狗：安装成功则本进程会被新守护替换（走不到这里之后）；
+            // 180 秒后还在说明安装失败，按恢复意图把核心/系统代理拉回来，不让用户断网
+            tokio::time::sleep(Duration::from_secs(180)).await;
+            log(&app, "在线更新：180 秒内新守护未接管，判定安装失败并恢复核心".into()).await;
+            selfupdate_fail(&app, UpdateEvent::InstallFail, "安装未完成：新守护未在 180 秒内接管。日志：/tmp/hapfq-install.log（Mac）或 %ProgramData%\\HapFQ\\update-install.log（Windows）；可点「手动打开安装包」重试，或双击桌面紧急恢复".into()).await;
+            restore_after_restart(&app).await;
+        }
+        Err(e) => {
+            log(&app, format!("在线更新：安装触发失败: {e}，恢复核心")).await;
+            selfupdate_fail(&app, UpdateEvent::InstallFail, e).await;
+            restore_after_restart(&app).await;
+        }
+    }
+}
+
+async fn post_update_install(AxState(app): AxState<Shared>) -> Response {
+    // 与核心启动/真测速互斥：进行中停核安装会把半成品状态带进恢复意图
+    if *app.starting.lock().await > 0 {
+        return fail("核心正在启动中，请等启动完成后再安装更新");
+    }
+    if app.speedtest.lock().await.running {
+        return fail("真测速正在进行中，请等本轮完成后再安装更新");
+    }
+    if let Err(e) = selfupdate_advance(&app, UpdateEvent::StartInstall).await {
+        return fail(e);
+    }
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        selfupdate_install_task(app2).await;
+    });
+    get_update_status(AxState(app)).await
+}
+
+/// 手动兜底：打开已下载的安装包（旧 helper / 自动安装失败时用）
+async fn post_update_open_installer(AxState(app): AxState<Shared>) -> Response {
+    let name = app.selfupdate.lock().await.installer_name.clone();
+    if name.is_empty() {
+        return fail("还没有已下载的安装包");
+    }
+    let path = updates_dir().join(&name);
+    if !path.exists() {
+        return fail("安装包文件不存在，请重新下载");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match tokio::process::Command::new("open").arg(&path).status().await {
+            Ok(s) if s.success() => ok(json!({"opened": true})),
+            _ => fail("打开安装包失败，请到数据目录 updates/ 里手动双击"),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match tokio::process::Command::new("cmd").args(["/C", "start", "", &path.display().to_string()]).status().await {
+            Ok(s) if s.success() => ok(json!({"opened": true})),
+            _ => fail("打开安装包失败，请到数据目录 updates/ 里手动双击"),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        fail("当前系统不支持打开安装包")
     }
 }
 
@@ -4067,6 +4845,8 @@ async fn app_update_loop(app: Shared) {
                 Err(_) => {}
             }
         }
+        // 自动升级节拍：已知新版且未就绪时后台下载（失败内部按 1 小时退避）
+        maybe_auto_download(&app).await;
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
 }
@@ -4075,6 +4855,9 @@ async fn app_update_loop(app: Shared) {
 /// Mac：launchd KeepAlive 会自动拉起，兜底脚本再 kickstart/bootstrap/直跑；
 /// Windows：隐藏脚本等 1 秒后经 run-hidden.vbs 拉起。改监听地址后用它生效。
 async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，守护即将被新版本替换，无需手动重启");
+    }
     // 与核心启动/真测速互斥：进行中重启会把半成品状态带进恢复快照
     if *app.starting.lock().await > 0 {
         return fail("核心正在启动中，请等启动完成后再重启守护");
@@ -4360,17 +5143,26 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
     let dl_dir = data_dir().join(".core-dl");
     let _ = std::fs::create_dir_all(&dl_dir);
     let zip_path = dl_dir.join(asset);
-    download_file(app, &format!("{base}/{asset}"), &zip_path, 600).await?;
     let dgst_path = dl_dir.join(format!("{asset}.dgst"));
-    download_file(app, &format!("{base}/{asset}.dgst"), &dgst_path, 120).await?;
-    let dgst = std::fs::read_to_string(&dgst_path).map_err(|e| format!("读取 dgst 失败: {e}"))?;
-    let expected = dgst
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("SHA2-256="))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or("dgst 里没有 SHA2-256 行")?;
-    let bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 Xray 包失败: {e}"))?;
-    if sha256_hex_bytes(&bytes) != expected {
+    // 先镜像下载并按官方 dgst 验 SHA-256；校验不过回退官方地址重下一次（校验标准不降）
+    let mut bytes: Vec<u8> = Vec::new();
+    for use_mirror in [true, false] {
+        download_file_opts(app, &format!("{base}/{asset}"), &zip_path, 600, use_mirror).await?;
+        download_file_opts(app, &format!("{base}/{asset}.dgst"), &dgst_path, 120, use_mirror).await?;
+        let dgst = std::fs::read_to_string(&dgst_path).map_err(|e| format!("读取 dgst 失败: {e}"))?;
+        let expected = dgst
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("SHA2-256="))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .ok_or("dgst 里没有 SHA2-256 行")?;
+        bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 Xray 包失败: {e}"))?;
+        if sha256_hex_bytes(&bytes) == expected {
+            break;
+        }
+        if use_mirror && !github_mirror(app).await.is_empty() {
+            log(app, "Xray 镜像包 SHA-256 校验失败，已回退官方地址重试".into()).await;
+            continue;
+        }
         return Err("Xray 包 SHA-256 校验不通过，已放弃安装".into());
     }
     let xdir = dl_dir.join("xrayx");
@@ -4475,6 +5267,9 @@ struct CoreUpdateBody {
 }
 
 async fn post_core_update(AxState(app): AxState<Shared>, Json(b): Json<CoreUpdateBody>) -> Response {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，请等新守护起来后再更新核心");
+    }
     if !matches!(b.core.as_str(), "xray" | "sing-box") {
         return fail("core 应为 xray 或 sing-box");
     }
@@ -5448,7 +6243,7 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
 /// Command 元素无此问题；ExecutionTimeLimit PT0S 取消默认 72 小时上限（tun-run 常驻）。
 fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
     format!(
-        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
+        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks update task create failed: $LASTEXITCODE\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
         exe = exe.display(),
         workdir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         singbox = singbox.display(),
@@ -5969,6 +6764,15 @@ fn router(app: Shared) -> Router {
         .route("/api/speedtest/status", get(get_speedtest_status))
         .route("/api/update/status", get(get_update_status))
         .route("/api/update/check", post(post_update_check))
+        .route("/api/update/download", post(post_update_download))
+        .route("/api/update/cancel", post(post_update_cancel))
+        .route("/api/update/install", post(post_update_install))
+        .route("/api/update/open-installer", post(post_update_open_installer))
+        .route("/api/net", get(get_net))
+        .route("/api/net/mirror", axum::routing::put(put_net_mirror))
+        .route("/api/net/proxy", axum::routing::put(put_net_proxy))
+        .route("/api/net/proxy-test", post(post_net_proxy_test))
+        .route("/api/net/auto-update", axum::routing::put(put_net_auto_update))
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/daemon/restart", post(post_daemon_restart))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
@@ -6181,6 +6985,17 @@ async fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("update-run") {
+        #[cfg(target_os = "windows")]
+        {
+            helper::run_update_run().expect("update-run failed");
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            eprintln!("update-run 仅 Windows 使用（计划任务 HapFQUpdate 调用）");
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("tun-helper") {
         helper::run_helper().expect("tun-helper failed");
         return;
@@ -6245,8 +7060,18 @@ async fn main() {
                 last_error: String::new(),
                 last_attempt_at: last_attempt,
                 last_success_at: last_success,
+                asset: meta.get("asset").and_then(|a| {
+                    Some(ReleaseAsset {
+                        name: a.get("name")?.as_str()?.to_string(),
+                        size: a.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                        url: a.get("url")?.as_str()?.to_string(),
+                        digest: a.get("digest").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    })
+                }),
             }
         }),
+        selfupdate: Mutex::new(SelfUpdateState::from_meta()),
+        selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if let Some(e) = bind_err {
         eprintln!("hapfq: {e}，已回退默认监听 127.0.0.1:2017");
@@ -6353,6 +7178,23 @@ mod tests {
     }
 
     #[test]
+    fn mirror_candidates_ordering() {
+        // 无镜像：只有官方一个候选
+        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", "");
+        assert_eq!(c, vec![("https://github.com/a/b/releases/download/v1/x.zip".to_string(), false)]);
+        // 有镜像：镜像在前、官方回退在后
+        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", "https://gh-proxy.com/");
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0], ("https://gh-proxy.com/https://github.com/a/b/releases/download/v1/x.zip".to_string(), true));
+        assert_eq!(c[1].1, false);
+        // API 与非 GitHub 不产生镜像候选
+        let c = super::mirror_candidates("https://api.github.com/repos/a/b/releases/latest", "https://gh-proxy.com/");
+        assert_eq!(c.len(), 1);
+        let c = super::mirror_candidates("https://example.com/sub", "https://gh-proxy.com/");
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
     fn win_install_script_shape() {
         let script = super::build_install_script_win(
             std::path::Path::new(r"C:\Program Files\HapFQ\hapfq.exe"),
@@ -6365,6 +7207,13 @@ mod tests {
         assert!(!script.contains("/SD "), "不允许区域相关日期格式 /SD");
         assert!(!script.contains("'{exe}'") && !script.contains("/TR"), "不允许 /TR 单引号路径");
         assert!(script.contains("tun-run"), "任务须运行 tun-run 子命令");
+        // 在线更新任务：同 SD 模式建 HapFQUpdate，标记在任务建好后才写
+        assert!(script.contains("schtasks /Create /TN HapFQUpdate /XML"), "须创建在线更新任务");
+        assert!(script.contains("update-run"), "更新任务须运行 update-run 子命令");
+        assert!(script.contains("schtasks update task create failed"), "更新任务创建失败必须抛错");
+        let upd_create_at = script.find("schtasks /Create /TN HapFQUpdate").expect("须有更新任务创建");
+        let upd_marker_at = script.find("update-task.txt").expect("须写更新任务标记");
+        assert!(upd_marker_at > upd_create_at, "更新任务标记须在任务创建之后写");
         assert!(script.contains("hapfq-sing-box.exe") && script.contains("wintun.dll"), "须复制 sing-box 与 wintun");
         // 安全描述符：SYSTEM 建的任务默认拒绝普通用户查询/运行，须给 Authenticated Users 读+执行
         assert!(script.contains("<SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor>"), "任务须带普通用户可运行的安全描述符");

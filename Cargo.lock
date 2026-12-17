@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "hapfq-core"
-version = "2.0.0"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -445,13 +445,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tokio",
  "url",
 ]
 
 [[package]]
 name = "hapfq-server"
-version = "2.0.0"
+version = "2.2.2"
 dependencies = [
  "anyhow",
  "argon2",

@@ -62,8 +62,9 @@ Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.
 [Run]
 ; 装 TUN 计划任务（安装器已是管理员权限，直接运行）
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\tun-setup.ps1"""; Flags: runhidden waituntilterminated; StatusMsg: "正在安装 TUN 辅助服务…"
-; 启动守护并打开页面
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; Flags: nowait postinstall skipifsilent; Description: "启动 HapFQ"
+; 启动守护并打开页面（守护启动不带 skipifsilent：在线更新走静默安装时也要把新守护拉起来，
+; 否则更新完页面探活不到新守护；打开页面保持 skipifsilent，静默更新时已有页面在探活）
+Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; Flags: nowait postinstall; Description: "启动 HapFQ"
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\open-page.ps1"""; Flags: nowait postinstall skipifsilent; Description: "打开 HapFQ 页面"
 
 [UninstallRun]

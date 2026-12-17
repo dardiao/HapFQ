@@ -5,7 +5,10 @@
 //! 协议：一行一个 JSON 请求、一行一个 JSON 响应。
 //!   {"cmd":"start","config":{...sing-box 配置...}} -> {"ok":true,"running":true}
 //!   {"cmd":"stop"}  -> {"ok":true,"running":false}
-//!   {"cmd":"status"} -> {"ok":true,"running":bool,"pid":123}
+//!   {"cmd":"status"} -> {"ok":true,"running":bool,"pid":123,"caps":["gateway","update"]}
+//!   {"cmd":"update","pkg":"<数据目录>/updates/*.pkg"} -> {"ok":true,"started":true}
+//!     （macOS 本体在线更新：root 运行 installer；路径须过 validate_installer_path，
+//!      旧版 helper 无此命令且 status 不带 caps，守护据此提示先手动装一次）
 //!
 //! 传输：Unix socket（0660 root:admin）。
 //!
@@ -418,6 +421,38 @@ impl HelperState {
     }
 }
 
+/// macOS 本体在线更新：以 root 运行系统 installer 安装守护已下载校验好的 .pkg。
+/// 路径先过 validate_installer_path（只接受数据目录 updates/ 下的 .pkg，防路径注入）。
+/// installer 以忽略 SIGTERM 的方式脱离启动：postinstall 会 bootout 本 helper，
+/// 若 installer 随 helper 一起被终止，安装会半途而废。日志写 helper 目录 update.log；
+/// 安装结果由守护/页面探活新守护版本判定，这里只负责把 installer 拉起来。
+fn run_pkg_installer(pkg: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pkg;
+        return Err("当前系统不支持经 helper 安装（仅 macOS）".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let override_dir = std::env::var("HAPFQ_UPDATE_DIR").ok().map(PathBuf::from);
+        let canon = hapfq_core::selfupdate::validate_installer_path(std::path::Path::new(pkg), "pkg", override_dir.as_deref())?;
+        let log_path = helper_dir().join("update.log");
+        let _ = std::fs::create_dir_all(helper_dir());
+        // sh 单引号转义：' -> '\''
+        let pkg_s = canon.display().to_string().replace('\'', "'\\''");
+        let log_s = log_path.display().to_string().replace('\'', "'\\''");
+        let script = format!("trap '' TERM; exec /usr/sbin/installer -pkg '{pkg_s}' -target / >>'{log_s}' 2>&1");
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 installer 失败: {e}"))?;
+        Ok(())
+    }
+}
+
 fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
     let mut st = state.lock().unwrap();
     match req.get("cmd").and_then(|v| v.as_str()) {
@@ -450,12 +485,21 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
                 }
             }
         }
+        Some("update") => {
+            let pkg = req.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
+            match run_pkg_installer(pkg) {
+                Ok(()) => json!({"ok": true, "started": true}),
+                Err(e) => json!({"ok": false, "error": e}),
+            }
+        }
         Some("status") => {
             let running = st.running();
             let pid = st.child.as_ref().map(|c| c.id());
             // 带上 helper 自身版本：守护升级后特权目录里的 helper 副本不会自动更新，
-            // 守护靠这个字段发现版本不一致并提示重新安装（旧 helper 无此字段同样视为旧版）
-            json!({"ok": true, "running": running, "pid": pid, "version": env!("CARGO_PKG_VERSION"), "gateway": st.gateway_json()})
+            // 守护靠这个字段发现版本不一致并提示重新安装（旧 helper 无此字段同样视为旧版）。
+            // caps 列出本 helper 支持的扩展命令：在线更新要求 "update"，
+            // 旧 helper 无 caps 字段，守护据此提示先手动装一次新版包。
+            json!({"ok": true, "running": running, "pid": pid, "version": env!("CARGO_PKG_VERSION"), "caps": ["gateway", "update"], "gateway": st.gateway_json()})
         }
         _ => json!({"ok": false, "error": "未知命令"}),
     }
@@ -1032,6 +1076,89 @@ pub fn win_clear_version_marker() {
     let _ = std::fs::remove_file(helper_dir().join("helper-version.txt"));
 }
 
+// ---------- Windows 本体在线更新：计划任务 HapFQUpdate + update-run 子命令 ----------
+// 与 TUN 同模式：任务以 SYSTEM 运行 `hapfq.exe update-run`，XML 带安全描述符
+// （AU 可运行）；守护（普通用户）把请求写到 %ProgramData%\HapFQ\update-request.json
+// 再 schtasks /Run 触发；update-run 校验安装包路径后静默运行 setup.exe 并写状态文件。
+// 任务由 tun-setup.ps1 / 页面安装 TUN 辅助服务时一并创建，标记 update-task.txt
+// 在任务建好后才写（守护靠它判定通道可用，不靠 schtasks 查询）。
+
+#[cfg(target_os = "windows")]
+pub const UPDATE_TASK: &str = "HapFQUpdate";
+
+#[cfg(target_os = "windows")]
+fn win_update_request_path() -> PathBuf {
+    helper_dir().join("update-request.json")
+}
+
+#[cfg(target_os = "windows")]
+fn win_update_state_path() -> PathBuf {
+    helper_dir().join("update-state.json")
+}
+
+/// 更新任务通道是否可用（标记文件存在 = 任务已由安装脚本建好）
+#[cfg(target_os = "windows")]
+pub fn win_update_task_ready() -> bool {
+    helper_dir().join("update-task.txt").exists()
+}
+
+/// 守护侧触发在线更新：写请求文件 + schtasks /Run（普通用户靠任务 SD 的 AU GRGX 可运行）
+#[cfg(target_os = "windows")]
+pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), String> {
+    std::fs::write(win_update_request_path(), json!({"setup": setup, "targetVersion": target_version, "at": 0}).to_string())
+        .map_err(|e| format!("写更新请求失败: {e}"))?;
+    let out = Command::new("schtasks").args(["/Run", "/TN", UPDATE_TASK]).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("触发更新任务失败: {}{}", msg, if err.is_empty() { String::new() } else { format!(" {err}") }))
+    }
+}
+
+/// update-run 主体（SYSTEM 运行）：读请求、校验路径、静默运行 setup.exe、写状态。
+/// setup.exe 的 PrepareToInstall 会杀掉守护与核心并覆盖安装，装完由安装器拉起新守护。
+#[cfg(target_os = "windows")]
+pub fn run_update_run() -> anyhow::Result<()> {
+    let write_state = |state: &str, code: Option<i32>, err: &str| {
+        let _ = std::fs::write(win_update_state_path(), json!({"state": state, "exitCode": code, "error": err}).to_string());
+    };
+    let text = std::fs::read_to_string(win_update_request_path()).map_err(|e| anyhow::anyhow!("读更新请求失败: {e}"))?;
+    let req: Value = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("更新请求解析失败: {e}"))?;
+    let setup = req.get("setup").and_then(|v| v.as_str()).unwrap_or("");
+    let override_dir = std::env::var("HAPFQ_UPDATE_DIR").ok().map(PathBuf::from);
+    let canon = match hapfq_core::selfupdate::validate_installer_path(std::path::Path::new(setup), "exe", override_dir.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            write_state("failed", None, &e);
+            return Err(anyhow::anyhow!(e));
+        }
+    };
+    write_state("running", None, "");
+    let log_path = helper_dir().join("update-install.log");
+    let status = Command::new(&canon)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+        .arg(format!("/LOG={}", log_path.display()))
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            write_state("done", s.code(), "");
+            Ok(())
+        }
+        Ok(s) => {
+            let e = format!("setup.exe 退出码 {:?}", s.code());
+            write_state("failed", s.code(), &e);
+            Err(anyhow::anyhow!(e))
+        }
+        Err(e) => {
+            let msg = format!("运行 setup.exe 失败: {e}");
+            write_state("failed", None, &msg);
+            Err(anyhow::anyhow!(msg))
+        }
+    }
+}
+
 pub fn installed() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -1086,6 +1213,24 @@ pub fn stop() -> Result<(), String> {
         Ok(())
     } else {
         Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("TUN 停止失败").to_string())
+    }
+}
+
+/// helper 支持的扩展命令列表（status 的 caps 字段）；旧版 helper 无此字段返回空
+pub fn caps() -> Vec<String> {
+    status_full()
+        .and_then(|v| v.get("caps").and_then(|c| c.as_array()).cloned())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
+
+/// macOS 在线更新：请 helper 以 root 运行 installer 安装已下载校验好的 .pkg
+pub fn update(pkg: &str) -> Result<(), String> {
+    let v = call(json!({"cmd": "update", "pkg": pkg}))?;
+    if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("在线安装启动失败").to_string())
     }
 }
 

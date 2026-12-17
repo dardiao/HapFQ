@@ -105,6 +105,26 @@ pub struct Setting {
     pub allow_lan_ui: bool,
     /// 定时自动真测速间隔（小时）：0=关（默认），可选 1/3/6/12/24。
     pub auto_speedtest_interval_hours: i64,
+    /// GitHub 下载加速镜像前缀（如 https://gh-proxy.com/）：非空时全部 GitHub
+    /// 文件下载（本体/核心/Geo/规则集/GFWList）改走镜像，API 检查不改写。
+    /// 空 = 直连官方。校验与改写见 netroute。
+    pub github_mirror: String,
+    /// 应用内代理模式：auto（默认，核心在跑经核心、没跑直连）| none（始终直连）
+    /// | manual（手动代理优先）。作用于守护自身请求：版本检查、全部下载、订阅更新。
+    pub app_proxy_mode: String,
+    /// 手动代理类型：socks5 | http
+    pub app_proxy_kind: String,
+    /// 手动代理地址（主机名或 IP，不带协议）
+    pub app_proxy_host: String,
+    /// 手动代理端口（1–65535）
+    pub app_proxy_port: u16,
+    /// 手动代理用户名（可选）
+    pub app_proxy_username: String,
+    /// 手动代理密码（可选）
+    pub app_proxy_password: String,
+    /// 自动升级：true 时守护发现新版自动后台下载校验，下载完成后等用户点
+    /// 「重启并安装」才安装（默认 false，手动点「立即更新」）。
+    pub auto_update_download: bool,
 }
 
 impl Setting {
@@ -125,6 +145,23 @@ impl Setting {
         } else {
             Err(format!("定时自动测速间隔 {} 不合法：只能选关/1/3/6/12/24 小时", self.auto_speedtest_interval_hours))
         }
+    }
+
+    /// 下载加速与应用内代理校验（保存前调用）：镜像前缀须合法 URL；
+    /// 手动代理模式下类型/地址/端口须合法。返回归一化后的镜像前缀。
+    pub fn validate_net_settings(&self) -> Result<String, String> {
+        let mirror = crate::netroute::validate_github_mirror(&self.github_mirror)?;
+        crate::netroute::validate_app_proxy(&self.app_proxy_mode, &self.app_proxy_kind, &self.app_proxy_host, self.app_proxy_port)?;
+        Ok(mirror)
+    }
+
+    /// 手动代理 URL（manual 模式且字段合法时 Some）；auto/none 或字段非法为 None
+    /// （保存时已校验，运行期非法只可能是旧数据，路线选择回退直连）。
+    pub fn manual_proxy_url(&self) -> Option<String> {
+        if self.app_proxy_mode != "manual" {
+            return None;
+        }
+        crate::netroute::manual_proxy_url(&self.app_proxy_kind, &self.app_proxy_host, self.app_proxy_port, &self.app_proxy_username, &self.app_proxy_password).ok()
     }
 
     /// 自动组负载策略归一化：非法/空值回退 leastPing（旧 state 无此字段时 serde default 给 leastPing）。
@@ -228,6 +265,14 @@ impl Default for Setting {
             core_type: "xray".into(),
             allow_lan_ui: false,
             auto_speedtest_interval_hours: 0,
+            github_mirror: String::new(),
+            app_proxy_mode: "auto".into(),
+            app_proxy_kind: "socks5".into(),
+            app_proxy_host: String::new(),
+            app_proxy_port: 0,
+            app_proxy_username: String::new(),
+            app_proxy_password: String::new(),
+            auto_update_download: false,
         }
     }
 }
@@ -254,6 +299,35 @@ mod tests {
         assert_eq!(s.auto_speedtest_interval_hours, 0);
         assert_eq!(v["allowLanUi"], false);
         assert_eq!(v["autoSpeedtestIntervalHours"], 0);
+        // 2.2.0 新字段：旧 JSON 缺失时镜像空、代理自动、自动升级关
+        assert_eq!(s.github_mirror, "");
+        assert_eq!(s.app_proxy_mode, "auto");
+        assert_eq!(s.auto_update_download, false);
+        assert_eq!(v["githubMirror"], "");
+        assert_eq!(v["appProxyMode"], "auto");
+        assert_eq!(v["autoUpdateDownload"], false);
+    }
+
+    #[test]
+    fn net_settings_validation() {
+        let mut s = Setting::default();
+        assert_eq!(s.validate_net_settings().unwrap(), "");
+        s.github_mirror = "https://gh-proxy.com".into();
+        assert_eq!(s.validate_net_settings().unwrap(), "https://gh-proxy.com/");
+        s.github_mirror = "gh-proxy.com".into();
+        assert!(s.validate_net_settings().is_err());
+        s.github_mirror = String::new();
+        // manual 模式字段不全被拒；补全后通过且能拼出代理 URL
+        s.app_proxy_mode = "manual".into();
+        assert!(s.validate_net_settings().is_err());
+        assert!(s.manual_proxy_url().is_none());
+        s.app_proxy_host = "127.0.0.1".into();
+        s.app_proxy_port = 1080;
+        assert!(s.validate_net_settings().is_ok());
+        assert_eq!(s.manual_proxy_url().as_deref(), Some("socks5h://127.0.0.1:1080"));
+        // auto 模式不拼手动 URL
+        s.app_proxy_mode = "auto".into();
+        assert!(s.manual_proxy_url().is_none());
     }
 
     #[test]

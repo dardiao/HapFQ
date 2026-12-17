@@ -13,4 +13,5 @@ serde_yaml.workspace = true
 tokio.workspace = true
 url.workspace = true
 reqwest.workspace = true
+sha2.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
