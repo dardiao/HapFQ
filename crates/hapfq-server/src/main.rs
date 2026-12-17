@@ -18,7 +18,7 @@ use hapfq_core::{
     netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_mirrors, route_attempts, MirrorProbe},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_rules},
-    selfupdate::{asset_url_allowed, parse_release_assets, select_asset, update_transition, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
+    selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
     setting::{Ports, Setting},
     singbox_gen::{add_tun_inbound, generate_singbox, generate_singbox_auto, generate_singbox_tun_chain, CLASH_API_PORT},
     state::{data_dir, load_state, save_state, Account, OutboundGroup, State, Subscription},
@@ -43,12 +43,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!("ui.html");
 const APP_REPO: &str = "dardiao/HapFQ";
 const APP_RELEASE_URL: &str = "https://github.com/dardiao/HapFQ/releases/latest";
-
-/// 守护 UI 监听地址：HAPFQ_ADDR 环境变量优先（显式覆盖）；否则按 allowLanUi
-/// 选 0.0.0.0:2017（局域网可访问）或 127.0.0.1:2017（默认，只监听本机）。
-fn ui_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool) -> String {
-    resolve_bind_addr(env_addr, allow_lan_ui).0
-}
 
 /// 解析守护监听地址：返回 (地址, 是否由 HAPFQ_ADDR 决定, HAPFQ_ADDR 不合法时的错误说明)。
 /// HAPFQ_ADDR 必须能解析为 SocketAddr 且端口非 0；不合法时回退默认 127.0.0.1:2017
@@ -174,6 +168,7 @@ fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
 
 /// 诊断报告脱敏：抹掉订阅 URL、节点链接、UUID、密码/token 类键值与 Authorization 头。
 /// 只做文本级替换，宁可多抹不可漏：报告要能放心贴给别人看。
+#[cfg(test)]
 fn redact_sensitive(text: &str) -> String {
     redact_sensitive_with(text, &[])
 }
@@ -187,10 +182,6 @@ fn redact_sensitive_with(text: &str, known_addresses: &[String]) -> String {
         out.push('\n');
     }
     out
-}
-
-fn redact_line(line: &str) -> String {
-    redact_line_with(line, &[])
 }
 
 fn redact_line_with(line: &str, known_addresses: &[String]) -> String {
@@ -422,6 +413,35 @@ fn mask_ipv4s(s: &str, private_only: bool) -> String {
     out
 }
 
+/// 掩码文本中的 IPv6（方括号或裸写，含 :: 压缩；端口保留在括号外）：
+/// 判定为连续 hex 段与冒号组成的 token 且含至少两个冒号、能被 std 解析
+fn mask_ipv6s(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b':' || b[i - 1] == b'.' || b[i - 1] == b'[');
+        if boundary && (c.is_ascii_hexdigit() || c == b':') {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_hexdigit() || b[j] == b':' || b[j] == b'.') {
+                j += 1;
+            }
+            let tok = &s[i..j];
+            let trimmed = tok.trim_end_matches(':');
+            if trimmed.matches(':').count() >= 2 && trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+                out.push_str("[IP已隐藏]");
+                i += trimmed.len();
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// 掩码 marker 之后的主机名（保留 :端口 与后续标签）：tcp:example.com:443 -> tcp:[域名已隐藏]:443
 fn mask_host_after(s: &str, marker: &str) -> String {
     let mut out = s.to_string();
@@ -452,20 +472,33 @@ fn mask_host_after(s: &str, marker: &str) -> String {
 
 /// 核心日志行脱敏：通用脱敏之上，accepted/inbound/connection to 行再掩目标域名与来源 IP
 /// （保留出站标签与端口，日志仍可用于排障）；其余行只掩私网 IPv4。
+#[cfg(test)]
 fn redact_core_line(line: &str) -> String {
     redact_core_line_with(line, &[])
 }
 
 fn redact_core_line_with(line: &str, known_addresses: &[String]) -> String {
     let mut s = redact_line_with(line, known_addresses);
-    let sensitive = contains_ascii_ci(&s, "accepted") || contains_ascii_ci(&s, "inbound") || contains_ascii_ci(&s, "connection to");
+    // 含连接目标的行一律敏感：accepted/inbound/connection to 之外，
+    // 嗅探隧道行（tunneling request to tcp:域名）与拨号行（dial tcp 域名）同样含访问/节点域名
+    let sensitive = contains_ascii_ci(&s, "accepted")
+        || contains_ascii_ci(&s, "inbound")
+        || contains_ascii_ci(&s, "connection to")
+        || contains_ascii_ci(&s, "tcp:")
+        || contains_ascii_ci(&s, "udp:")
+        || contains_ascii_ci(&s, "dial ")
+        || contains_ascii_ci(&s, "tunneling");
     if sensitive {
         s = mask_host_after(&s, "tcp:");
         s = mask_host_after(&s, "udp:");
         s = mask_host_after(&s, "connection to ");
+        s = mask_host_after(&s, "dial tcp ");
+        s = mask_host_after(&s, "dial udp ");
         s = mask_ipv4s(&s, false);
+        s = mask_ipv6s(&s);
     } else {
         s = mask_ipv4s(&s, true);
+        s = mask_ipv6s(&s);
     }
     s
 }
@@ -499,9 +532,17 @@ struct App {
     install_step: Mutex<String>,
     /// start_core 进行中深度（巡检在此期间跳过，避免误杀启动中的 TUN/核心）
     starting: Mutex<u32>,
+    /// 守护重启恢复进行中阶段文案（None=未在恢复；状态接口 exposing 给页面显示「恢复中」，
+    /// 恢复窗口内用户点停核心走保留偏好路径，防误触清掉 TUN 偏好）
+    restoring: Mutex<Option<String>>,
+    /// 核心启停串行锁：start/stop 全程互斥，防并发启停竞态（回滚递归走 locked 变体）
+    core_op_lock: Mutex<()>,
     /// TUN 自动恢复重试状态：瞬时失败不清除偏好，看门狗退避重试（不放弃）；
     /// attempts=已失败次数，last_error=最近一次失败原因（状态接口与状态栏展示用）
     tun_retry: Mutex<TunRetryState>,
+    /// 系统代理待恢复模式：恢复时核心启动失败会回滚并清 State.sys_proxy_on，
+    /// 这里保留模式证据供看门狗下轮整轮恢复；恢复成功、TUN 接管或用户手动改系统代理时清除
+    sysproxy_restore_mode: Mutex<Option<String>>,
     /// 流量统计（本次运行累计 + 历史总量，见 traffic_loop）
     traffic: Mutex<TrafficState>,
     /// 流量历史采样（30 秒一轮按节点增量落库，见 sample_traffic_history）
@@ -603,6 +644,35 @@ impl Default for SelfUpdateState {
     }
 }
 
+/// current 是否已达到 target（相等或更新；任一解析失败按未达到处理，不误清状态）
+fn version_at_least(current: &str, target: &str) -> bool {
+    parse_semver(current).is_some() && parse_semver(target).is_some() && !version_newer(target, current)
+}
+
+/// 更新状态自愈：当前版本已 ≥ 目标版本时，残留的 failed/ready/downloading 等状态
+/// 不再有意义（本地装包升版后旧失败还挂在页面上就是这个坑）。
+/// 相等 → Done（确实更新到了该版）；当前更高 → Idle 并清目标/错误。返回是否改动。
+fn heal_selfupdate(s: &mut SelfUpdateState) -> bool {
+    if s.target_version.is_empty() || matches!(s.phase, UpdatePhase::Idle | UpdatePhase::Done | UpdatePhase::Installing) {
+        return false;
+    }
+    if !version_at_least(VERSION, &s.target_version) {
+        return false;
+    }
+    if s.target_version == VERSION {
+        s.phase = UpdatePhase::Done;
+        s.error = String::new();
+    } else {
+        s.phase = UpdatePhase::Idle;
+        s.target_version = String::new();
+        s.error = String::new();
+        s.downloaded_bytes = 0;
+        s.total_bytes = 0;
+    }
+    s.persist();
+    true
+}
+
 impl SelfUpdateState {
     /// 启动时从 self-update.json 恢复：下载/校验中途守护重启视为中断（删临时文件）；
     /// 待安装且安装包还在则恢复 Ready；安装中途重启时若版本已是目标版记 Done，否则 Failed。
@@ -610,7 +680,7 @@ impl SelfUpdateState {
         let meta = read_meta("self-update.json");
         let phase = UpdatePhase::parse(meta.get("phase").and_then(|v| v.as_str()).unwrap_or("idle"));
         let target = meta.get("targetVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let name = meta.get("installerName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let name = sanitize_asset_name(meta.get("installerName").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or_default();
         let mut s = Self { target_version: target.clone(), installer_name: name.clone(), ..Self::default() };
         match phase {
             UpdatePhase::Downloading | UpdatePhase::Verifying => {
@@ -644,6 +714,8 @@ impl SelfUpdateState {
             }
             _ => {}
         }
+        // 本地装包升版后旧目标已达成：残留 failed/ready 自愈清掉，不挂旧失败
+        heal_selfupdate(&mut s);
         s
     }
 
@@ -1004,7 +1076,9 @@ async fn get_traffic(AxState(app): AxState<Shared>) -> Response {
 
 /// GET /api/connections：当前连接列表。
 /// sing-box 模式经 clash_api /connections（逐连接字节与开始时间齐全，速率由总量差分算）；
-/// Xray 模式解析 core.log 的 access 行（最近连接事件，无逐连接字节，up/down 为 null）。
+/// Xray 模式解析 core.log 的 access 行（最近连接事件，无逐连接字节，up/down 为 null，
+/// 以 startTs/durationSecs 给持续时长，目标为 IP 时尽量用 [Info] 隧道日志的嗅探域名显示）。
+/// 两模式连接均按开始时间倒序；旧字段（up/down/start）保留，新增字段向后兼容。
 async fn get_connections(AxState(app): AxState<Shared>) -> Response {
     let source = app.traffic.lock().await.source;
     match source {
@@ -1032,45 +1106,156 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                 rates
             };
             let hist = app.hist.lock().await;
+            let now = now_secs();
             let mut conns: Vec<Value> = hapfq_core::traffic::parse_clash_connection_list(&v)
                 .into_iter()
                 .map(|c| {
                     let tag = c.chains.last().cloned().unwrap_or_default();
                     let (_, node_name) = hist.node_of(&tag);
+                    let start_ts = hapfq_core::traffic::parse_rfc3339_epoch(&c.start);
+                    let duration = start_ts.map(|t| (now - t).max(0) as u64);
                     json!({
                         "id": c.id, "source": c.source, "target": c.target,
                         "node": node_name, "outbound": tag,
                         "up": c.up, "down": c.down, "start": c.start, "status": "accepted",
+                        "startTs": start_ts, "durationSecs": duration,
                     })
                 })
                 .collect();
+            // 按开始时间倒序（与 Xray 模式一致）；无开始时间的按字节量兜底排序
             conns.sort_by(|a, b| {
-                let sa = a["up"].as_u64().unwrap_or(0) + a["down"].as_u64().unwrap_or(0);
-                let sb = b["up"].as_u64().unwrap_or(0) + b["down"].as_u64().unwrap_or(0);
-                sb.cmp(&sa)
+                let ta = a["startTs"].as_i64().unwrap_or(0);
+                let tb = b["startTs"].as_i64().unwrap_or(0);
+                tb.cmp(&ta).then_with(|| {
+                    let sa = a["up"].as_u64().unwrap_or(0) + a["down"].as_u64().unwrap_or(0);
+                    let sb = b["up"].as_u64().unwrap_or(0) + b["down"].as_u64().unwrap_or(0);
+                    sb.cmp(&sa)
+                })
             });
             let total = conns.len();
             conns.truncate(500);
-            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "note": ""}))
+            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "tunBytesAvailable": true, "note": ""}))
         }
         Some(TrafficSource::Xray) => {
             // 过滤 api 入站的噪音行：守护每 3 秒 statsquery 一次，access 日志里全是 api->api，
             // 不滤掉的话真实连接事件会被淹没（尾部 200 条全是统计查询）
-            let entries: Vec<_> = hapfq_core::traffic::parse_xray_access_tail(&read_core_log_tail(), 2000)
-                .into_iter()
-                .filter(|e| e.inbound != "api")
-                .take(200)
-                .collect();
+            let tail = read_core_log_tail();
+            let all_entries = hapfq_core::traffic::parse_xray_access_tail(&tail, 2000);
+            // 时长还原：access 时间是本地墙钟（naive），与尾条事件做差消时区，
+            // 再加 core.log mtime 到现在的真时间差（access_age_secs）
+            let last_naive = all_entries
+                .iter()
+                .filter_map(|e| hapfq_core::traffic::parse_xray_time_naive_epoch(&e.time))
+                .max()
+                .unwrap_or(0);
+            let mtime_epoch = std::fs::metadata(data_dir().join("core.log"))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let now = now_secs();
+            // 嗅探域名来源：同尾部 [Info] 隧道日志（目标为 IP 时按同网络/端口/±2 秒唯一匹配）
+            let infos: Vec<_> = tail.lines().filter_map(hapfq_core::traffic::parse_xray_info_tunnel_line).collect();
+            let entries: Vec<_> = all_entries.into_iter().filter(|e| e.inbound != "api").take(200).collect();
+            // TUN 链式时 TUN 层 sing-box 的 clash_api 有逐连接真字节：拉来与 access 事件匹配合并
+            let tun_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+            let tun_conns: Vec<hapfq_core::traffic::TunConnBytes> = if tun_running {
+                match fetch_clash_connections().await {
+                    Some(v) => hapfq_core::traffic::parse_clash_connection_list(&v)
+                        .into_iter()
+                        .map(|c| {
+                            let (host, port) = hapfq_core::traffic::split_host_port(&c.target);
+                            hapfq_core::traffic::TunConnBytes {
+                                host,
+                                port,
+                                start_ts: hapfq_core::traffic::parse_rfc3339_epoch(&c.start),
+                                up: c.up,
+                                down: c.down,
+                            }
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let tun_bytes_available = tun_running && !tun_conns.is_empty();
             let hist = app.hist.lock().await;
-            let conns: Vec<Value> = entries
+            // 先算每条的匹配键与展示字段，再统一匹配 TUN 字节（匹配需全表视角按时间配对）
+            struct Row {
+                id: String,
+                source: String,
+                target: String,
+                domain: Option<String>,
+                target_ip: Option<String>,
+                node: String,
+                outbound: String,
+                start: String,
+                status: String,
+                start_ts: i64,
+                duration: u64,
+                key: hapfq_core::traffic::AccessConnRef,
+            }
+            let rows: Vec<Row> = entries
                 .into_iter()
                 .map(|e| {
                     let (_, node_name) = hist.node_of(&e.outbound);
+                    let entry_naive = hapfq_core::traffic::parse_xray_time_naive_epoch(&e.time).unwrap_or(last_naive);
+                    let duration = hapfq_core::traffic::access_age_secs(entry_naive, last_naive, mtime_epoch, now);
+                    let start_ts = now - duration as i64;
+                    // 目标显示：access 目标已是域名直接用；是 IP 时找嗅探域名，命中则域名优先、IP 留作 targetIp
+                    let (host, port) = hapfq_core::traffic::split_host_port(&e.target);
+                    let domain = if hapfq_core::traffic::is_ip_host(&host) {
+                        hapfq_core::traffic::sniffed_domain_for(&e, &infos)
+                    } else {
+                        Some(host.clone())
+                    };
+                    let (target, target_ip) = match (&domain, port) {
+                        (Some(d), Some(p)) if hapfq_core::traffic::is_ip_host(&host) => {
+                            (format!("{}:{}:{}", e.network, d, p), Some(e.target.clone()))
+                        }
+                        _ => (format!("{}:{}", e.network, e.target), None),
+                    };
+                    // 匹配键 hosts 双形态：嗅探域名 + 原始 host（IP 或域名），任一命中即可
+                    let mut hosts = vec![host.clone()];
+                    if let Some(d) = &domain {
+                        if !hosts.contains(d) {
+                            hosts.push(d.clone());
+                        }
+                    }
+                    Row {
+                        id: format!("{}-{}-{}", e.time, e.source, e.target),
+                        source: e.source,
+                        target,
+                        domain,
+                        target_ip,
+                        node: node_name,
+                        outbound: e.outbound,
+                        start: e.time,
+                        status: e.status,
+                        start_ts,
+                        duration,
+                        key: hapfq_core::traffic::AccessConnRef { hosts, port, start_ts: Some(start_ts) },
+                    }
+                })
+                .collect();
+            let keys: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
+            let matched = hapfq_core::traffic::match_tun_bytes(&keys, &tun_conns, 180);
+            let conns: Vec<Value> = rows
+                .into_iter()
+                .zip(matched)
+                .map(|(r, m)| {
+                    let (up, down, src) = match m {
+                        Some((u, d)) => (json!(u), json!(d), "tun"),
+                        None => (Value::Null, Value::Null, ""),
+                    };
                     json!({
-                        "id": format!("{}-{}-{}", e.time, e.source, e.target),
-                        "source": e.source, "target": format!("{}:{}", e.network, e.target),
-                        "node": node_name, "outbound": e.outbound,
-                        "up": Value::Null, "down": Value::Null, "start": e.time, "status": e.status,
+                        "id": r.id,
+                        "source": r.source, "target": r.target, "domain": r.domain, "targetIp": r.target_ip,
+                        "node": r.node, "outbound": r.outbound,
+                        "up": up, "down": down, "bytesSource": src, "start": r.start, "status": r.status,
+                        "startTs": r.start_ts, "durationSecs": r.duration,
                     })
                 })
                 .collect();
@@ -1079,8 +1264,15 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                 (t.up_rate, t.down_rate)
             };
             let total = conns.len();
+            let note = if tun_bytes_available {
+                "TUN 模式：逐连接字节来自 TUN 层统计，未匹配到的连接显示 —"
+            } else if tun_running {
+                "TUN 运行中但 TUN 层连接数据暂不可用（核心可能正在启动），先显示连接事件与时长"
+            } else {
+                "Xray 模式显示最近的连接事件与持续时长（access 日志）；开启 TUN 后可显示逐连接字节"
+            };
             ok(json!({"mode": "xray", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate,
-                "note": "Xray 模式显示最近的连接事件（access 日志），无逐连接字节数"}))
+                "tunBytesAvailable": tun_bytes_available, "note": note}))
         }
         None => ok(json!({"mode": "none", "connections": [], "total": 0, "upRate": 0, "downRate": 0, "note": "核心未运行"})),
     }
@@ -1162,6 +1354,16 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
     let setting: Setting = serde_json::from_value(v["setting"].clone()).map_err(|e| format!("setting 格式错误: {e}"))?;
     setting.dns_hosts_entries().map_err(|e| format!("备份里的 DNS hosts 不合法: {e}"))?;
     setting.validate_auto_speedtest_interval().map_err(|e| format!("备份里的定时测速间隔不合法: {e}"))?;
+    setting.validate_enums().map_err(|e| format!("备份里的设置不合法: {e}"))?;
+    setting.validate_net_settings().map_err(|e| format!("备份里的下载加速/应用内代理设置不合法: {e}"))?;
+    if nodes.len() > 2000 || subscriptions.len() > 100 {
+        return Err("备份里的节点/订阅数量超出上限".into());
+    }
+    for n in &nodes {
+        if n.port == 0 || n.address.trim().is_empty() || n.name.chars().count() > 256 {
+            return Err("备份里有字段不合法的节点（端口/地址/名称）".into());
+        }
+    }
     let ports: Ports = serde_json::from_value(v["ports"].clone()).map_err(|e| format!("ports 格式错误: {e}"))?;
     ports.validate().map_err(|e| format!("备份里的端口不合法: {e}"))?;
     let outbounds: Vec<OutboundGroup> =
@@ -1210,6 +1412,7 @@ fn yyyymmdd(unix_secs: i64) -> String {
 
 /// GET /api/backup：直接返回备份 JSON 文件体（带 Content-Disposition），UI 用 fetch 带 token 下载
 async fn get_backup(AxState(app): AxState<Shared>) -> Response {
+    log(&app, "已导出配置备份".into()).await;
     let backup = build_backup(&*app.state.lock().await);
     let filename = format!("hapfq-backup-{}.json", yyyymmdd(now_secs()));
     (
@@ -1302,6 +1505,13 @@ fn append_daemon_log(line: &str) {
 }
 
 async fn log(app: &Shared, line: String) {
+    // 日志落盘前统一脱敏：订阅链接（含 token）与节点链接不以明文进 daemon.log。
+    // try_lock 取订阅地址表：调用方可能正持 state 锁，拿不到就只走通用脱敏，绝不死锁
+    let known: Vec<String> = match app.state.try_lock() {
+        Ok(st) => st.subscriptions.iter().map(|s| s.address.clone()).collect(),
+        Err(_) => Vec::new(),
+    };
+    let line = redact_line_with(&line, &known);
     let entry = format!("[{}] {}", chrono_like(), line);
     {
         let mut logs = app.logs.lock().await;
@@ -1380,9 +1590,10 @@ fn register_login_failure(map: &mut HashMap<IpAddr, (u32, i64)>, ip: IpAddr, now
     }
     e.0 += 1;
     if e.0 >= 5 {
-        e.1 = now + 60;
-        e.0 = 0;
-        Some(60)
+        // 退避递增：锁定次数越多锁越久（60→300→900 秒），计数不清零以便累计
+        let lock_secs = if e.0 >= 15 { 900 } else if e.0 >= 10 { 300 } else { 60 };
+        e.1 = now + lock_secs;
+        Some(lock_secs)
     } else {
         None
     }
@@ -1402,9 +1613,36 @@ fn origin_host_ok(headers: &axum::http::HeaderMap) -> bool {
     !auth.is_empty() && auth.eq_ignore_ascii_case(host.trim())
 }
 
+/// Host 白名单（防 DNS rebinding）：Host 头的主机部分只认回环名与实际绑定地址主机；
+/// 恶意域名 rebinding 到 127.0.0.1 时 Host 是攻击者域名，在此拒绝（Origin 校验挡不住它）。
+/// 无 Host 头（HTTP/1.0 客户端）放行——rebinding 攻击必须带浏览器生成的 Host。
+fn host_allowed(headers: &axum::http::HeaderMap, bind_addr: &str) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let h = host.trim();
+    let hostname = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.rsplit_once(':').map(|(n, _)| n).unwrap_or(h)
+    };
+    let bind_host = bind_addr.rsplit_once(':').map(|(n, _)| n.trim_matches(['[', ']'])).unwrap_or("");
+    // 绑定 0.0.0.0/::（局域网模式）时放行 IP 字面量 Host（手机/电脑用局域网 IP 访问）；
+    // rebinding 的 Host 是攻击者域名而非 IP 字面量，仍被挡
+    let wildcard_bind = bind_host == "0.0.0.0" || bind_host == "::";
+    hostname.eq_ignore_ascii_case("localhost")
+        || hostname == "127.0.0.1"
+        || hostname == "::1"
+        || (wildcard_bind && hostname.parse::<std::net::IpAddr>().is_ok())
+        || (!bind_host.is_empty() && hostname.eq_ignore_ascii_case(bind_host))
+}
+
 async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Response {
+    if !host_allowed(req.headers(), &app.bind_addr) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请求 Host 不在允许范围内，已拒绝"}))).into_response();
+    }
     let path = req.uri().path().to_string();
-    let public = path == "/" || path.starts_with("/api/version") || path.starts_with("/api/account") || path.starts_with("/api/login");
+    let public = path == "/" || path == "/api/version" || path == "/api/account" || path == "/api/login";
     if public {
         return next.run(req).await;
     }
@@ -1459,6 +1697,8 @@ async fn post_account(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectI
     if let Err(e) = save_state(&st) {
         return fail(e.to_string());
     }
+    drop(st);
+    log(&app, "已创建账号（首次注册）".into()).await;
     ok(json!({}))
 }
 
@@ -1471,19 +1711,25 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     if let Some(remain) = login_locked_remaining(&*app.login_attempts.lock().await, ip, now) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response();
     }
-    let mut st = app.state.lock().await;
-    let Some(acc) = &st.account else {
+    // 先克隆账号出锁再做 Argon2 校验（数十毫秒级），不占 state 锁阻塞全站请求
+    let acc = app.state.lock().await.account.clone();
+    let Some(acc) = acc else {
         register_login_failure(&mut *app.login_attempts.lock().await, ip, now);
-        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "no account yet; register first"}))).into_response();
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "还没有账号，请先注册"}))).into_response();
     };
-    let (pw_ok, needs_upgrade) = verify_password(acc, &c.password);
+    let (pw_ok, needs_upgrade) = verify_password(&acc, &c.password);
     if acc.username != c.username || !pw_ok {
+        log(&app, format!("登录失败（来源 {ip}）")).await;
         return match register_login_failure(&mut *app.login_attempts.lock().await, ip, now) {
-            Some(remain) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response(),
-            None => fail("wrong username or password"),
+            Some(remain) => {
+                log(&app, format!("登录失败次数过多，来源 {ip} 已锁定 {remain} 秒")).await;
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response()
+            }
+            None => fail("用户名或密码不正确"),
         };
     }
     app.login_attempts.lock().await.remove(&ip);
+    let mut st = app.state.lock().await;
     // 旧 SHA-256 账号：登录成功后透明升级为 Argon2id 并清空旧哈希
     if needs_upgrade {
         if let Some(a) = st.account.as_mut() {
@@ -1495,6 +1741,7 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     }
     let token = random_hex(32);
     st.token_hashes.insert(sha256_hex(&token), c.username.clone());
+    log(&app, format!("登录成功（来源 {ip}）")).await;
     // 只保留最近 20 个 token，避免无限增长
     while st.token_hashes.len() > 20 {
         let k = st.token_hashes.keys().next().cloned().unwrap();
@@ -1522,6 +1769,7 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
         "bootId": app.boot_id, "envOverride": env_override,
         "restartNeeded": !env_override && allow_lan_ui != lan_ui,
         "latestVersion": upd.latest, "updateAvailable": update_available,
+        "localAhead": upd.latest.as_deref().map(|l| version_newer(VERSION, l)).unwrap_or(false),
         "updateReady": su.phase == UpdatePhase::Ready, "updateReadyVersion": su.target_version,
         "releaseUrl": APP_RELEASE_URL, "updateCheckedAt": upd.checked_at
     }))
@@ -1586,15 +1834,19 @@ fn state_value(st: &State, running: bool) -> Value {
 }
 
 async fn get_state(AxState(app): AxState<Shared>) -> Response {
+    let running = core_running(&app).await;
     let mut v = {
         let st = app.state.lock().await;
-        let running = core_running(&app).await;
         state_value(&st, running)
     };
     // 桌面紧急恢复入口自检自愈（设置页按状态显示，缺失时指向 /Applications 保底入口）
     let re = rescue_entry_status(&app).await;
+    // 守护重启恢复进度：页面核心开关据此显示「恢复中」并置灰，防恢复窗口误触
+    let restore_stage_text = app.restoring.lock().await.clone();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("rescueEntry".into(), re);
+        obj.insert("restoring".into(), json!(restore_stage_text.is_some()));
+        obj.insert("restoreStage".into(), json!(restore_stage_text.unwrap_or_default()));
     }
     ok(v)
 }
@@ -1647,6 +1899,9 @@ fn import_response_counts(st: &State, imported: usize, skipped: &[String], kind:
 /// 过滤后为 0 而解析结果非空时报错（调用方保留旧列表，避免误操作清仓）。
 /// 返回 (入库节点, 去重去掉数, 过滤去掉数)。
 fn prepare_subscription_nodes(nodes: Vec<Node>, include: &str, exclude: &str) -> Result<(Vec<Node>, usize, usize), String> {
+    if nodes.len() > 5000 {
+        return Err(format!("订阅节点数 {} 超出上限（5000），已拒绝导入", nodes.len()));
+    }
     let parsed = nodes.len();
     let (nodes, deduped) = dedupe_nodes(nodes);
     let (nodes, filtered) = filter_nodes(nodes, include, exclude);
@@ -1800,7 +2055,10 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
     st.remap_locators_by_identity(&loc_snap, &sub_addrs);
     st.apply_latency_snapshot(&lat_snap);
     let _ = save_state(&st);
-    ok(state_value(&st, false))
+    let v = state_value(&st, false);
+    drop(st);
+    log(&app, format!("已删除节点/订阅：{loc}")).await;
+    ok(v)
 }
 
 #[derive(Deserialize)]
@@ -1847,10 +2105,17 @@ fn rename_in_state(st: &mut State, locator: &str, subscription_id: Option<usize>
 
 async fn put_rename(AxState(app): AxState<Shared>, Json(b): Json<RenameBody>) -> Response {
     let mut st = app.state.lock().await;
+    if b.name.chars().count() > 64 {
+        return fail("名称太长（最多 64 字）");
+    }
     if let Err(e) = rename_in_state(&mut st, &b.locator, b.subscription_id, &b.name) {
         return fail(e);
     }
     let _ = save_state(&st);
+    let renamed_name = b.name.clone();
+    drop(st);
+    log(&app, format!("已改名为「{renamed_name}」")).await;
+    let st = app.state.lock().await;
     ok(state_value(&st, false))
 }
 
@@ -2056,6 +2321,24 @@ fn core_bin_name(name: &str) -> String {
     }
 }
 
+/// curl 退出码翻译成人话（页面错误摘要用，路线名由调用方保留）
+fn curl_exit_human(code: Option<i32>) -> &'static str {
+    match code {
+        Some(6) => "DNS 解析失败",
+        Some(7) => "连接被拒（无法连接到服务器）",
+        Some(18) => "传输中断（文件不完整）",
+        Some(22) => "服务器返回 HTTP 错误",
+        Some(23) => "写文件失败（磁盘空间或权限）",
+        Some(28) => "超时",
+        Some(35) => "SSL 连接失败",
+        Some(47) => "重定向过多",
+        Some(56) => "接收数据中断",
+        Some(60) => "证书校验失败",
+        Some(92) => "HTTP/2 连接异常",
+        _ => "下载失败",
+    }
+}
+
 /// Windows curl 附加参数：schannel 吊销检查在吊销服务器不可达时会误杀下载
 /// （CRYPT_E_REVOCATION_OFFLINE），--ssl-revoke-best-effort 只在吊销检查本身
 /// 失败时放行，证书校验照常。非 Windows 为空。
@@ -2140,7 +2423,11 @@ async fn run_tool_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -
         } else {
             err
         };
-        Err(format!("{} 退出码 {}: {}", args[0], out.status, tail))
+        if args[0] == "curl" {
+            Err(format!("{}（curl 退出码 {:?}）: {}", curl_exit_human(out.status.code()), out.status.code(), tail))
+        } else {
+            Err(format!("{} 退出码 {}: {}", args[0], out.status, tail))
+        }
     }
 }
 
@@ -2181,6 +2468,7 @@ fn is_hapfq_proxy_url(url: &str, ports: &Ports) -> bool {
 
 /// 当前系统代理（可能是用户已开的其他 VPN 的系统代理模式）。
 /// 若系统代理指向 HapFQ 自己的端口但核心没运行，那是死端口，跳过。
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 async fn macos_system_proxy_url(app: &Shared) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -2332,13 +2620,37 @@ async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(Strin
     let client = b.build().map_err(|e| e.to_string())?;
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
     let userinfo = resp.headers().get("subscription-userinfo").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    Ok((resp.text().await.map_err(|e| e.to_string())?, userinfo))
+    // 响应大小上限 16MB：防异常订阅源撑爆内存（正常订阅远小于此）
+    const MAX_SUB_BYTES: usize = 16 * 1024 * 1024;
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_SUB_BYTES {
+            return Err("订阅响应过大（超过 16MB），已拒绝".into());
+        }
+    }
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if text.len() > MAX_SUB_BYTES {
+        return Err("订阅响应过大（超过 16MB），已拒绝".into());
+    }
+    Ok((text, userinfo))
 }
 
 /// 确保 sing-box 二进制就绪：本地包优先，否则分段并行+断点续传下载固定版本到数据目录。
 /// 失败时给出含手动放置路径的中文错误。
 /// 固定 sing-box 版本：省掉查 latest 的一次网络往返，升级时改这里即可
 const SINGBOX_TAG: &str = "v1.14.9";
+
+/// 含凭据的文件（核心配置等）unix 下收紧为 0600
+fn restrict_file_perms(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
 
 fn file_size(p: &std::path::Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
@@ -2436,7 +2748,7 @@ async fn strip_quarantine(path: &std::path::Path) {
 
 /// HEAD 拿总大小（跟重定向取最后一个 content-length）
 async fn remote_size(extra: &[String], url: &str) -> Option<u64> {
-    let mut args: Vec<String> = vec!["curl".into(), "-sSIL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "30".into()];
+    let mut args: Vec<String> = vec!["curl".into(), "-sSIL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "30".into()];
     args.extend(win_curl_extra());
     args.extend(extra.iter().cloned());
     args.push(url.to_string());
@@ -2459,7 +2771,7 @@ async fn download_segment(url: String, extra: Vec<String>, seg_path: PathBuf, st
             return Ok(());
         }
         let range = format!("{}-{}", start + cur, end);
-        let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
+        let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
         args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push("-r".into());
@@ -2688,7 +3000,7 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
             }
             _ => {
                 // 拿不到总大小：单流断点续传
-                let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "-C".into(), "-".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
+                let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "-C".into(), "-".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "900".into(), "--speed-time".into(), "60".into(), "--speed-limit".into(), "5120".into()];
                 args.extend(win_curl_extra());
                 args.extend(extra.iter().cloned());
                 args.push("-o".into());
@@ -3008,6 +3320,9 @@ async fn ensure_pin(app: &Shared, locator: &str, node: &mut hapfq_core::Node) {
         return;
     }
     let expected_identity = node.identity_key();
+    // 抓指纹是启动路径上唯一的网络等待（单节点上限 8 秒）：先记日志再抓，
+    // 恢复/启动期间不留静默空窗（抓到后回写复用，后续启动零等待）
+    log(app, format!("抓取证书指纹：{}（skip-cert-verify 节点，最多等 8 秒）", node.name)).await;
     match fetch_cert_pin(node).await {
         Some(pin) => {
             node.cert_pin = pin.clone();
@@ -3042,7 +3357,8 @@ async fn ensure_pin(app: &Shared, locator: &str, node: &mut hapfq_core::Node) {
 
 /// 核心是否在运行：TUN 原生模式下核心在特权 helper 里，问 helper；否则看 CoreManager。
 async fn core_running(app: &Shared) -> bool {
-    if *app.tun_native.lock().await {
+    let native = *app.tun_native.lock().await;
+    if native {
         return tokio::task::spawn_blocking(helper::status).await.ok().flatten().unwrap_or(false);
     }
     app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false)
@@ -3123,6 +3439,22 @@ fn tun_watchdog_should_retry(tun_pref: bool, core_alive: bool, helper_running: b
     tun_pref && core_alive && !helper_running
 }
 
+/// 看门狗「核心不在册」整轮恢复的触发条件（纯函数）：核心不在册且非原生 TUN、
+/// TUN 或系统代理偏好开、无抑制标记、不在恢复窗口、不在在线更新安装中。
+/// 补 2.3.5 真机坑：旧守护未写意图时新守护跳过恢复，TUN 对账重试又要求核心
+/// 活着（tun_watchdog_should_retry 的 core_alive 门控），核心不在册时看门狗
+/// 3 分钟毫无动作、TUN 一直「待启动」。手动停核心清活动偏好并写抑制标记，
+/// 这里恒为 false——看门狗不得擅自重开；核心在册已死走死亡清理分支，不走这里。
+fn core_absent_watchdog_should_restore(core_present: bool, tun_native: bool, tun_pref: bool, sys_pref: bool, suppressed: bool, restoring: bool, installing: bool) -> bool {
+    !core_present && !tun_native && (tun_pref || sys_pref) && !suppressed && !restoring && !installing
+}
+
+/// 看门狗系统代理待恢复重试条件（纯函数）：核心活着、纯系统代理模式（TUN 偏好关）、
+/// 有待恢复模式、TUN 没在跑、无抑制标记。TUN 偏好开时系统代理让位于 TUN 重试。
+fn sysproxy_watchdog_should_retry(core_alive: bool, tun_pref: bool, pending: bool, helper_running: bool, suppressed: bool) -> bool {
+    core_alive && !tun_pref && pending && !helper_running && !suppressed
+}
+
 /// 记录一次 TUN 恢复失败：计数 +1、记原因与时刻（状态接口/状态栏据此展示）。
 async fn tun_retry_note_failure(app: &Shared, reason: &str) {
     let mut rt = app.tun_retry.lock().await;
@@ -3163,9 +3495,10 @@ fn balancer_has_live_exit(text: &str) -> bool {
 
 /// 自动组 TUN 探测前等 observatory 有活出口：核心刚启动时 balancer 还没探测数据，
 /// 此时经 socks 探测可能打到未就绪的出口而误判不通（更新恢复冷启动的典型失败环）。
-/// 经 Xray stats API（`xray api bi -tag proxy`）每 2 秒查一次、最多等 60 秒；
-/// bi 命令本身跑不通（旧核心/无 API）时不阻塞，直接放行走探测。
-async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Setting, ports: &hapfq_core::setting::Ports) {
+/// 经 Xray stats API（`xray api bi -tag proxy`）每 2 秒查一次、最多等 cap_secs 秒
+/// （常规 60 秒；守护重启恢复路径传 15 秒——恢复要快，超时先按缓存选出口直接探测，
+/// 探测本身是最终判据，observatory 后台继续预热）；bi 查不通时不阻塞直接放行。
+async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Setting, ports: &hapfq_core::setting::Ports, cap_secs: u64) {
     let xray = {
         let t = app.traffic.lock().await;
         t.xray_path.clone()
@@ -3173,7 +3506,7 @@ async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Set
     .or_else(|| find_xray(setting));
     let Some(xray) = xray else { return };
     let server = format!("127.0.0.1:{}", stats_api_port(ports));
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(cap_secs);
     let mut waited = false;
     loop {
         let fut = tokio::process::Command::new(&xray)
@@ -3195,7 +3528,7 @@ async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Set
             }
         }
         if std::time::Instant::now() >= deadline {
-            log(app, "TUN 恢复：等 observatory 活出口 60 秒未果，直接探测（探测结果为准）".into()).await;
+            log(app, format!("TUN 恢复：等 observatory 活出口 {cap_secs} 秒未果，直接探测（探测结果为准）")).await;
             return;
         }
         waited = true;
@@ -3228,10 +3561,11 @@ async fn start_tun_chain(
     rules: &hapfq_core::rules::Rules,
     ext_outbounds: &[hapfq_core::rules::ExtOutbound],
     auto_group: bool,
+    obs_cap_secs: u64,
 ) -> Result<(), String> {
     let probe_url = setting.node_probe_url.clone();
     if auto_group {
-        wait_observatory_alive(app, setting, ports).await;
+        wait_observatory_alive(app, setting, ports, obs_cap_secs).await;
     }
     if let Err(e) = hapfq_core::speedtest::probe_urls_dual(Some(ports.socks5), &probe_url, Duration::from_secs(5), 4, Duration::from_secs(2)).await {
         let reason = format!("节点经 socks 探测不通，未开启 TUN（{e}）");
@@ -3295,7 +3629,7 @@ async fn start_tun_chain(
 /// 原生家族 TUN 与核心一体，整轮 start_core。成功（helper 确认 TUN 在跑）返回 Ok；
 /// 失败返回 Err(原因)——链式路径的失败已由 tun_rollback 记入重试状态，
 /// 原生整轮的 core 级失败在这里补记，保证状态接口永远有最近失败原因。
-async fn tun_retry_once(app: &Shared) -> Result<(), String> {
+async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
     let (candidates, setting, ports, rules_text, native, auto_group) = {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
@@ -3331,7 +3665,10 @@ async fn tun_retry_once(app: &Shared) -> Result<(), String> {
                 return Err(reason);
             }
         };
-        start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto_group).await?;
+        let _op = app.core_op_lock.lock().await;
+        let chain_result = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto_group, obs_cap_secs).await;
+        drop(_op);
+        chain_result?;
     }
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
         Ok(())
@@ -3350,10 +3687,27 @@ async fn start_core(app: &Shared) -> Result<(), String> {
 
 /// allow_tun=false 时本轮不尝试 TUN（原生 TUN 回滚后以非 TUN 模式重启核心用，
 /// 避免回滚保留偏好后递归无限重试；偏好保留由看门狗有限重试兜底）
+/// starting 计数 RAII 守卫：Drop 时递减，panic 也不漏（看门狗不会被永久跳过）
+struct StartingGuard(Shared);
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        let app = self.0.clone();
+        tokio::spawn(async move {
+            let mut g = app.starting.lock().await;
+            *g = g.saturating_sub(1);
+        });
+    }
+}
+
 async fn start_core_tun(app: &Shared, allow_tun: bool) -> Result<(), String> {
+    let _op = app.core_op_lock.lock().await;
+    start_core_tun_locked(app, allow_tun).await
+}
+
+async fn start_core_tun_locked(app: &Shared, allow_tun: bool) -> Result<(), String> {
     *app.starting.lock().await += 1;
+    let _starting = StartingGuard(app.clone());
     let result = start_core_inner(app, allow_tun).await;
-    *app.starting.lock().await -= 1;
     if result.is_err() {
         // 启动失败不留 juicity 链式客户端占端口（TUN 回滚递归的内层失败同理，
         // 外层成功路径会在 start_core_inner 里重新拉起）
@@ -3390,6 +3744,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     if auto {
         log(app, format!("auto group {locator}: {} candidates, fastest {}", candidates.len(), node.name)).await;
     }
+    restore_stage_if_active(app, &format!("正在启动核心（出口 {}）…", node.name)).await;
     // Juicity 链式转换：juicity 节点替换为本地 socks 节点并拉起 juicity-client 组；
     // 候选原列表保留给 TUN 节点 IP 快照（快照须用真实节点地址）
     let cand_nodes: Vec<Node> = candidates.iter().map(|(_, n)| n.clone()).collect();
@@ -3415,17 +3770,19 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             generate_singbox(&node, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
         };
         let cfg_path = data_dir().join("singbox.json");
+
         if tun_enabled {
             // TUN 原生模式：整套 sing-box 配置（含 TUN 入站）交给特权 helper 以 root 运行
             let cfg = add_tun_inbound(cfg, &setting, &rules_dir(), &rules);
             std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+            restrict_file_perms(&cfg_path);
             // helper 启动失败（如 TUN 设备创建被拒）不能把核心留在停机状态：
             // 回滚 TUN 并以非 TUN 模式重启核心，socks 照常可用
             match helper_start_tun(app, cfg).await {
                 Ok(()) => {}
                 Err(e) => {
                     tun_rollback(app, &format!("TUN 启动失败: {e}")).await;
-                    return Box::pin(start_core_tun(app, false)).await;
+                    return Box::pin(start_core_tun_locked(app, false)).await;
                 }
             }
             *app.tun_native.lock().await = true;
@@ -3436,7 +3793,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                 }
                 if std::time::Instant::now() > deadline {
                     tun_rollback(app, &format!("TUN 核心 socks 端口 {} 8 秒内未就绪", ports.socks5)).await;
-                    return Box::pin(start_core_tun(app, false)).await;
+                    return Box::pin(start_core_tun_locked(app, false)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -3454,7 +3811,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                     Ok(()) => tun_check.unwrap_err(),
                 };
                 tun_rollback(app, &reason).await;
-                return Box::pin(start_core_tun(app, false)).await;
+                return Box::pin(start_core_tun_locked(app, false)).await;
             }
             log(app, "TUN self-check passed (traffic captured)".into()).await;
             log(app, format!("core started (TUN native): {} via sing-box helper (socks {})", node_name, ports.socks5)).await;
@@ -3463,6 +3820,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             return Ok(());
         }
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+        restrict_file_perms(&cfg_path);
         (cfg_path, core_path)
     } else {
         let cfg = if auto {
@@ -3480,6 +3838,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         };
         let cfg_path = data_dir().join("core.json");
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+        restrict_file_perms(&cfg_path);
         let core_path = find_xray(&setting).ok_or_else(|| {
             format!("core binary not found (looked for xray). Config written to {}. Put xray next to the daemon or set setting.corePath.", cfg_path.display())
         })?;
@@ -3499,7 +3858,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         }
         if !mgr.running() {
             let tail = mgr.log_tail(20);
-            return Err(format!("core exited during startup. core.log tail:\n{tail}"));
+            return Err(format!("核心启动后立即退出，请看日志页的核心日志找原因。核心日志尾部：\n{tail}"));
         }
         if std::time::Instant::now() > deadline {
             let tail = mgr.log_tail(20);
@@ -3515,8 +3874,9 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         traffic_set_source(app, TrafficSource::Xray, Some(core_path.clone()), stats_api_port(&ports), node_tags.clone()).await;
     }
     if tun_enabled {
+        restore_stage_if_active(app, "核心已起，正在开启 TUN…").await;
         // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试
-        let _ = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto).await;
+        let _ = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto, 60).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -3569,6 +3929,11 @@ async fn rollback_sysproxy_if_down(app: &Shared) {
 /// 停核心。clear_tun_pref=true 时连 TUN 开关一并关掉（用户点「停止」的语义：
 /// 全关，与系统代理停核自动关一致）；TUN 开关切换引起的内部重启传 false 保留新值。
 async fn stop_core(app: &Shared, clear_tun_pref: bool) {
+    let _op = app.core_op_lock.lock().await;
+    stop_core_locked(app, clear_tun_pref).await
+}
+
+async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
     // 停核前冲刷最后一截流量增量进历史（核心还活着时采样才有数）
     sample_traffic_inner(app, true).await;
     // TUN 先停（sing-box 退出时恢复路由），再停核心；helper stop 内含网关恢复
@@ -3610,6 +3975,34 @@ async fn post_core(AxState(app): AxState<Shared>) -> Response {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
         return fail("在线更新安装中，核心将在新守护起来后自动恢复");
     }
+    // 手动启动核心即解除自动恢复抑制：标记带手动停核心快照时，先按快照回写
+    // TUN/网关/系统代理偏好再整轮恢复（核心开关关→开 = 重启，TUN 随之回来）；
+    // rescue 标记不带快照，只清标记，TUN 仍需用户手动开启。
+    let marker = read_no_auto_restore_in(&data_dir());
+    let snapshot = marker.as_ref().filter(|m| m.restore_on_manual_start && m.prefs.any()).map(|m| m.prefs.clone());
+    if marker.is_some() {
+        clear_no_auto_restore();
+    }
+    if let Some(snap) = snapshot {
+        {
+            let mut st = app.state.lock().await;
+            st.tun_enabled = snap.tun_enabled;
+            st.gateway_enabled = snap.gateway_enabled;
+            st.sys_proxy_on = snap.sys_proxy_on;
+            st.sys_proxy_mode = snap.sys_proxy_mode.clone();
+            let _ = save_state(&st);
+        }
+        return match run_restore(&app, snap.sys_proxy_on, &snap.sys_proxy_mode, format!("手动启动核心：按停核心前状态恢复（TUN={} 系统代理={} {}）", snap.tun_enabled, snap.sys_proxy_on, snap.sys_proxy_mode)).await {
+            Ok(()) => get_state(AxState(app)).await,
+            Err(e) => fail(e),
+        };
+    }
+    // 核心已在跑时再次启动 = 重启：保留 TUN/网关偏好，核心起来后按偏好恢复 TUN
+    // （start_core_inner 停旧 TUN→起新核→按 tun_enabled 重开 TUN 链，全程不清偏好；
+    // 只有 DELETE「关核心」才清活动偏好并留手动启动快照）。明说一句，免得用户以为重启会关 TUN。
+    if core_start_action(core_running(&app).await) == CoreStartAction::RestartPreservePrefs {
+        log(&app, "核心已在运行：按重启处理（保留 TUN/网关偏好，TUN 随核心重启恢复）".into()).await;
+    }
     match start_core(&app).await {
         Ok(()) => get_state(AxState(app)).await,
         Err(e) => fail(e),
@@ -3619,7 +4012,28 @@ async fn delete_core(AxState(app): AxState<Shared>) -> Response {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
         return fail("在线更新安装中，核心将在新守护起来后自动恢复");
     }
-    stop_core(&app, true).await;
+    // 手动停核心：活动 TUN/系统代理偏好照常清（停核一步全关、看门狗与守护
+    // 重启都不擅自重开），但停核心前的 TUN/网关/系统代理状态留进抑制标记
+    // 快照——下次手动启动核心时按快照一起带回，核心开关关→开即重启语义。
+    // 恢复窗口内停核心同理（误触也不丢状态）：快照照留，恢复意图清掉。
+    let restoring = app.restoring.lock().await.is_some();
+    let snapshot = {
+        let st = app.state.lock().await;
+        let pending_mode = app.sysproxy_restore_mode.lock().await.clone();
+        let sys_on = st.sys_proxy_on || pending_mode.is_some();
+        let sys_mode = pending_mode.unwrap_or_else(|| st.sys_proxy_mode.clone());
+        manual_stop_restore_prefs(st.tun_enabled, st.gateway_enabled, sys_on, &sys_mode)
+    };
+    if let Some(snap) = snapshot {
+        let reason = if restoring { "恢复窗口内手动停核心" } else { "手动停核心" };
+        suppress_auto_restore_with_prefs(reason, snap);
+        log(&app, format!("{reason}：已保存 TUN/系统代理状态并写自动恢复抑制标记（守护重启不擅自恢复，下次手动启动核心时一起带回）")).await;
+    }
+    *app.sysproxy_restore_mode.lock().await = None;
+    if restoring {
+        *app.restoring.lock().await = None;
+    }
+    stop_core(&app, stop_clear_pref_during_restore(restoring)).await;
     get_state(AxState(app)).await
 }
 
@@ -3956,6 +4370,9 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
     if let Err(e) = s.validate_auto_speedtest_interval() {
         return fail(e);
     }
+    if let Err(e) = s.validate_enums() {
+        return fail(e);
+    }
     // 下载加速/应用内代理校验并归一化镜像前缀（高级设置保存会原样带回这些字段）
     match s.validate_net_settings() {
         Ok(mirror) => s.github_mirror = mirror,
@@ -3967,6 +4384,7 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
     drop(st);
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
+    log(&app, "设置已保存".into()).await;
     restart_if_running(&app).await;
     get_settings(AxState(app)).await
 }
@@ -4062,6 +4480,7 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
     st.setting.pac_mode = "rules".into();
     let _ = save_state(&st);
     drop(st);
+    log(&app, "分流规则已保存".into()).await;
     restart_if_running(&app).await;
     get_rules(AxState(app)).await
 }
@@ -4159,7 +4578,7 @@ async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
     let attempts = download_proxy_attempts(app).await;
     for (_label, extra) in &attempts {
         let mut args: Vec<String> = vec![
-            "curl".into(), "-sS".into(), "-fL".into(),
+            "curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(),
             "--connect-timeout".into(), "5".into(), "--max-time".into(), "5".into(),
             "-r".into(), "0-65535".into(),
             "-o".into(), null_dev().into(),
@@ -4275,7 +4694,7 @@ async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path,
         }
         for (label, extra) in &attempts {
             // 速度下限：30 秒内平均低于 10KB/s 判死换路线，死路线不再烧满 --max-time
-            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
+            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--http1.1".into(), "--max-time".into(), timeout_secs.to_string(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
             args.extend(win_curl_extra());
             args.extend(extra.iter().cloned());
             args.push("-o".into());
@@ -4289,7 +4708,10 @@ async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path,
                         errs.push(format!("{label}: 下载结果为空"));
                         continue;
                     }
-                    std::fs::rename(&tmp, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
+                    if let Err(e) = std::fs::rename(&tmp, dest) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!("保存下载文件失败: {e}"));
+                    }
                     let via = mirror_name.clone().unwrap_or_else(|| "官方".to_string());
                     log(app, format!("download ok via {label}（{via}）: {url} ({size} B)")).await;
                     return Ok((size, via));
@@ -4313,7 +4735,7 @@ async fn fetch_text_via_attempts(app: &Shared, url: &str) -> Result<String, Stri
             log(app, format!("镜像抓取失败，已回退官方地址重试: {url}")).await;
         }
         for (label, extra) in &attempts {
-            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "30".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
+            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "30".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
             args.extend(win_curl_extra());
             args.extend(extra.iter().cloned());
             args.push(cand_url.clone());
@@ -4980,14 +5402,14 @@ async fn install_channel(app: &Shared) -> &'static str {
         if caps.iter().any(|c| c == "update") {
             return "macos-helper";
         }
-        return "manual";
+        "manual"
     }
     #[cfg(target_os = "windows")]
     {
         if helper::win_update_task_ready() {
             return "windows-task";
         }
-        return "windows-uac";
+        "windows-uac"
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -5017,6 +5439,7 @@ fn update_status_value(u: &UpdateCheckState) -> Value {
         "current": VERSION,
         "latest": u.latest,
         "updateAvailable": u.latest.as_deref().map(|l| version_newer(l, VERSION)).unwrap_or(false),
+        "localAhead": u.latest.as_deref().map(|l| version_newer(VERSION, l)).unwrap_or(false),
         "releaseUrl": APP_RELEASE_URL,
         "checkedAt": u.checked_at,
         "lastAttemptAt": u.last_attempt_at,
@@ -5028,6 +5451,8 @@ fn update_status_value(u: &UpdateCheckState) -> Value {
 }
 
 async fn get_update_status(AxState(app): AxState<Shared>) -> Response {
+    // 运行时自愈：本地装包升版后旧 failed/ready 残留，状态查询时即清
+    heal_selfupdate(&mut *app.selfupdate.lock().await);
     let mut v = update_status_value(&app.update_check.lock().await.clone());
     let channel = install_channel(&app).await;
     v["selfUpdate"] = selfupdate_value(&app.selfupdate.lock().await.clone(), channel);
@@ -5158,7 +5583,7 @@ async fn post_net_proxy_test(AxState(app): AxState<Shared>, Json(b): Json<AppPro
         Err(e) => return fail(e),
     };
     let target = format!("{}/zen", github_api_base());
-    let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "15".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
+    let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "15".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
     args.extend(win_curl_extra());
     args.extend(curl_proxy_args(Some(&url)));
     args.push(target);
@@ -5268,14 +5693,18 @@ async fn selfupdate_download_task(app: Shared) {
         fail(&app, format!("创建更新目录失败: {e}")).await;
         return;
     }
-    let part = dir.join(format!("{}.part", asset.name));
-    let dest = dir.join(&asset.name);
+    let Some(asset_name) = sanitize_asset_name(&asset.name) else {
+        fail(&app, "更新资产文件名不合法，已拒绝下载".into()).await;
+        return;
+    };
+    let part = dir.join(format!("{asset_name}.part"));
+    let dest = dir.join(&asset_name);
     {
         let mut s = app.selfupdate.lock().await;
         s.target_version = ver.clone();
         s.total_bytes = asset.size;
         s.downloaded_bytes = 0;
-        s.installer_name = asset.name.clone();
+        s.installer_name = asset_name.clone();
         s.error = String::new();
         s.persist();
     }
@@ -5311,6 +5740,15 @@ async fn selfupdate_download_task(app: Shared) {
                 }
                 let _ = selfupdate_advance(&app, UpdateEvent::VerifyOk).await;
                 log(&app, format!("在线更新：校验通过，{} 已就绪，等待安装", asset.name)).await;
+                // 清理 updates/ 里旧版本的安装包（只留当前就绪的这个），防逐版累积
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n != asset_name && (n.ends_with(".pkg") || n.ends_with("setup.exe") || n.ends_with(".part")) {
+                            let _ = std::fs::remove_file(e.path());
+                        }
+                    }
+                }
                 return;
             }
             DlOutcome::Cancelled => {
@@ -5351,7 +5789,7 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
         let _ = std::fs::remove_file(part);
         app.selfupdate.lock().await.downloaded_bytes = 0;
         // 速度下限同通用下载：30 秒内平均低于 10KB/s 判死换路线/镜像
-        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
+        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
         args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push("-o".into());
@@ -5395,7 +5833,7 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
                 log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
                 break;
             }
-            Some(st) => last_err = format!("{label}: curl 退出码 {:?}", st.code()),
+            Some(st) => last_err = format!("{label}: {}（curl 退出码 {:?}）", curl_exit_human(st.code()), st.code()),
             None => {}
         }
     }
@@ -5495,7 +5933,7 @@ async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, t
             return Err("TUN 辅助服务是旧版本，不支持在线安装：请点「手动打开安装包」装一次新版，之后即可在线更新".into());
         }
         let pkg = installer.display().to_string();
-        return helper_call(move || helper::update(&pkg)).await.ok_or_else(|| "辅助服务无响应".to_string()).and_then(|r| r);
+        helper_call(move || helper::update(&pkg)).await.ok_or_else(|| "辅助服务无响应".to_string()).and_then(|r| r)
     }
     #[cfg(target_os = "windows")]
     {
@@ -5510,7 +5948,7 @@ async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, t
         if out.status.success() {
             return Ok(());
         }
-        return Err("以管理员身份启动安装器失败（UAC 被取消？），可点「手动打开安装包」重试".into());
+        Err("以管理员身份启动安装器失败（UAC 被取消？），可点「手动打开安装包」重试".into())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -5536,12 +5974,7 @@ async fn selfupdate_install_task(app: Shared) {
         }
     }
     // 恢复意图快照（与守护重启同语义）：新守护起来后 restore_after_restart 自动恢复
-    let running = core_running(&app).await;
-    let (tun_enabled, gateway_enabled, sys_on, sys_mode) = {
-        let st = app.state.lock().await;
-        (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
-    };
-    write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "gatewayEnabled": gateway_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+    let (running, tun_enabled, sys_on, sys_mode) = write_restart_intent(&app).await;
     log(&app, format!("在线更新：安装包已就绪，停核心/关系统代理后安装 v{target}（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
     stop_core(&app, false).await;
     turn_off_sysproxy_now(&app).await;
@@ -5588,10 +6021,14 @@ async fn post_update_open_installer(AxState(app): AxState<Shared>) -> Response {
     if name.is_empty() {
         return fail("还没有已下载的安装包");
     }
-    let path = updates_dir().join(&name);
-    if !path.exists() {
-        return fail("安装包文件不存在，请重新下载");
-    }
+    let Some(safe_name) = sanitize_asset_name(&name) else {
+        return fail("安装包文件名不合法");
+    };
+    let ext = if cfg!(target_os = "windows") { "exe" } else { "pkg" };
+    let path = match validate_installer_path(&updates_dir().join(&safe_name), ext, None) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("安装包不可用：{e}")),
+    };
     #[cfg(target_os = "macos")]
     {
         match tokio::process::Command::new("open").arg(&path).status().await {
@@ -5656,12 +6093,7 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
         // 重启前快照运行状态落盘：新守护 bind 成功后按它自动恢复核心/TUN/系统代理
-        let running = core_running(&app2).await;
-        let (tun_enabled, gateway_enabled, sys_on, sys_mode) = {
-            let st = app2.state.lock().await;
-            (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
-        };
-        write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "gatewayEnabled": gateway_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+        let (running, tun_enabled, sys_on, sys_mode) = write_restart_intent(&app2).await;
         log(&app2, format!("守护重启：停核心、关系统代理后重启守护进程（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
         // 保留 TUN 偏好停核心（不像用户点「停止」那样清掉开关），新守护起核心时 TUN 随之恢复
         stop_core(&app2, false).await;
@@ -5670,6 +6102,74 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
         std::process::exit(0);
     });
     ok(json!({"restarting": true}))
+}
+
+/// 恢复意图快照 JSON（纯函数）：coreRunning/tunEnabled/gatewayEnabled/sysProxyOn/sysProxyMode/at。
+fn restart_intent_json(running: bool, tun: bool, gw: bool, sys_on: bool, sys_mode: &str, at: i64) -> Value {
+    json!({"coreRunning": running, "tunEnabled": tun, "gatewayEnabled": gw, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": at})
+}
+
+/// 写恢复意图：快照当前运行状态落盘，新守护起来后 restore_after_restart 按它自动恢复。
+/// 三处共用：在线更新安装、守护重启接口、SIGTERM 优雅停机（手动 .pkg 安装时 postinstall
+/// bootout 旧守护走 SIGTERM——此前这条路不写意图，新守护无意图静默返回，核心永不自启，
+/// 用户等 9 分钟后手动点开关又误关核心连 TUN 偏好一起清掉，2026-12-17 23:09 真机事故）。
+/// 返回 (核心运行中, TUN 偏好, 系统代理开, 系统代理模式) 供调用方记日志。
+async fn write_restart_intent(app: &Shared) -> (bool, bool, bool, String) {
+    let running = core_running(app).await;
+    let (tun_enabled, gateway_enabled, sys_on, sys_mode) = {
+        let st = app.state.lock().await;
+        (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+    };
+    write_meta("restart-intent.json", &restart_intent_json(running, tun_enabled, gateway_enabled, sys_on, &sys_mode, now_secs()));
+    (running, tun_enabled, sys_on, sys_mode)
+}
+
+/// 恢复阶段文案更新（状态接口与页面「恢复中」显示用）。
+async fn restore_stage(app: &Shared, stage: &str) {
+    *app.restoring.lock().await = Some(stage.to_string());
+}
+
+/// 恢复进行中才更新阶段（start_core 内部钩子用：手动启动不误标「恢复中」）。
+async fn restore_stage_if_active(app: &Shared, stage: &str) {
+    let mut g = app.restoring.lock().await;
+    if g.is_some() {
+        *g = Some(stage.to_string());
+    }
+}
+
+/// 恢复守卫：Drop 时清 restoring（panic/早退也不让页面永远卡在「恢复中」）。
+struct RestoreGuard(Shared);
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        let app = self.0.clone();
+        tokio::spawn(async move {
+            *app.restoring.lock().await = None;
+        });
+    }
+}
+
+/// 停核心是否清 TUN/网关偏好（纯函数）：恢复窗口内用户点停核心多为误触
+/// （以为核心还没起来），保留偏好只停本次运行；恢复完成后的手动停核心仍清偏好。
+fn stop_clear_pref_during_restore(restoring: bool) -> bool {
+    !restoring
+}
+
+/// 手动启动核心的语义（纯函数）：核心已在跑时再次启动 = 重启，保留 TUN/网关偏好
+/// 并在核心起来后按偏好恢复 TUN；只有明确点「关核心」（DELETE）才清偏好。
+/// 2026-12-17 23:20 真机：恢复尾巴用户点开关想开核心，重启路径清了 TUN 偏好，
+/// 随后核心起来 TUN 不起。重启路径全程 stop_core(false) 语义，偏好不动。
+#[derive(Debug, PartialEq)]
+enum CoreStartAction {
+    Start,
+    RestartPreservePrefs,
+}
+
+fn core_start_action(core_running_now: bool) -> CoreStartAction {
+    if core_running_now {
+        CoreStartAction::RestartPreservePrefs
+    } else {
+        CoreStartAction::Start
+    }
 }
 
 /// 恢复意图有效期：在线更新的下载+安装在慢网络下可能超过 10 分钟，
@@ -5681,12 +6181,286 @@ fn intent_expired(at: i64, now: i64) -> bool {
     now - at > RESTART_INTENT_TTL_SECS
 }
 
+/// 自动恢复抑制标记：rescue 紧急恢复、手动停核心时写入。标记存在即抑制
+/// 守护启动隐式恢复与看门狗整轮恢复，直到用户下次手动启动核心或手动开 TUN
+/// 时清除——不用时间过期兜底，避免 rescue 后超过时限又擅自把 TUN 带回来。
+/// 手动停核心的标记可带停核心前偏好快照：核心停着时不自动恢复，用户下次
+/// 手动启动核心时按快照把 TUN/网关/系统代理一起带回（核心开关关→开即重启语义）；
+/// rescue 标记不带可恢复快照，手动启动核心只清标记，TUN 仍需用户手动开启。
+const NO_AUTO_RESTORE_FILE: &str = "no-auto-restore.json";
+
+/// 停核心前偏好快照（手动停核心标记与手动启动恢复共用）。
+#[derive(Clone, Debug, PartialEq)]
+struct RestorePrefsSnapshot {
+    tun_enabled: bool,
+    gateway_enabled: bool,
+    sys_proxy_on: bool,
+    sys_proxy_mode: String,
+}
+
+impl RestorePrefsSnapshot {
+    fn any(&self) -> bool {
+        self.tun_enabled || self.sys_proxy_on
+    }
+}
+
+/// 手动停核心是否值得留快照（纯函数）：TUN 或系统代理开着才留，
+/// 网关只随 TUN 恢复；两者都关时停核心就是全关，不写标记。
+fn manual_stop_restore_prefs(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str) -> Option<RestorePrefsSnapshot> {
+    let snap = RestorePrefsSnapshot {
+        tun_enabled,
+        gateway_enabled: gateway_enabled && tun_enabled,
+        sys_proxy_on,
+        sys_proxy_mode: if sys_proxy_mode.is_empty() { "global".to_string() } else { sys_proxy_mode.to_string() },
+    };
+    snap.any().then_some(snap)
+}
+
+/// 自动恢复抑制标记（文件内容）：at/reason 供日志与诊断辨认来源，
+/// restore_on_manual_start + prefs 只给手动停核心用。
+#[derive(Clone, Debug, PartialEq)]
+struct NoAutoRestoreMarker {
+    at: i64,
+    reason: String,
+    restore_on_manual_start: bool,
+    prefs: RestorePrefsSnapshot,
+}
+
+/// 抑制标记 JSON（纯函数）。
+fn no_auto_restore_json(marker: &NoAutoRestoreMarker) -> Value {
+    json!({
+        "at": marker.at,
+        "reason": marker.reason,
+        "restoreOnManualStart": marker.restore_on_manual_start,
+        "tunEnabled": marker.prefs.tun_enabled,
+        "gatewayEnabled": marker.prefs.gateway_enabled,
+        "sysProxyOn": marker.prefs.sys_proxy_on,
+        "sysProxyMode": marker.prefs.sys_proxy_mode,
+    })
+}
+
+/// 从 JSON 还原抑制标记（纯函数）：旧版标记只有 at/reason，按 rescue 语义
+/// （不带手动启动快照）兼容；字段缺失取安全默认值。
+fn no_auto_restore_from_value(v: &Value) -> NoAutoRestoreMarker {
+    let mode = v.get("sysProxyMode").and_then(|x| x.as_str()).unwrap_or("global");
+    NoAutoRestoreMarker {
+        at: v.get("at").and_then(|x| x.as_i64()).unwrap_or(0),
+        reason: v.get("reason").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        restore_on_manual_start: v.get("restoreOnManualStart").and_then(|x| x.as_bool()).unwrap_or(false),
+        prefs: RestorePrefsSnapshot {
+            tun_enabled: v.get("tunEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            gateway_enabled: v.get("gatewayEnabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            sys_proxy_on: v.get("sysProxyOn").and_then(|x| x.as_bool()).unwrap_or(false),
+            sys_proxy_mode: if mode.is_empty() { "global".to_string() } else { mode.to_string() },
+        },
+    }
+}
+
+/// 抑制标记文件路径（纯函数，入参为数据目录便于单测）。
+fn no_auto_restore_path_in(dir: &Path) -> PathBuf {
+    dir.join(NO_AUTO_RESTORE_FILE)
+}
+
+/// 隐式恢复判定（纯函数）：无恢复意图时是否按 TUN/系统代理偏好自动恢复。
+/// 依据：手动停核心会清活动偏好并写抑制标记、手动关 TUN/系统代理会清对应偏好，
+/// 偏好开着出现在守护启动时只可能是升级装包（旧守护未写意图）、强杀或崩溃，
+/// 自动恢复符合用户预期；抑制标记存在则尊重 rescue/手动停核心的明确意图，不恢复。
+#[derive(Debug, PartialEq)]
+enum ImplicitRestore {
+    Restore,
+    SkipNoPref,
+    SkipSuppressed,
+}
+
+fn implicit_restore_decision(tun_pref: bool, sys_pref: bool, marker_present: bool) -> ImplicitRestore {
+    if !tun_pref && !sys_pref {
+        return ImplicitRestore::SkipNoPref;
+    }
+    if marker_present {
+        ImplicitRestore::SkipSuppressed
+    } else {
+        ImplicitRestore::Restore
+    }
+}
+
+/// 隐式恢复意图构造（纯函数）：无显式意图时按偏好拼与显式意图同形状的快照，
+/// coreRunning 恒 true（TUN/系统代理开着必然伴随核心曾运行）；两者都关返回 None。
+fn implicit_restart_intent(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str, at: i64) -> Option<Value> {
+    if !tun_enabled && !sys_proxy_on {
+        return None;
+    }
+    let mode = if sys_proxy_mode.is_empty() { "global" } else { sys_proxy_mode };
+    Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on, mode, at))
+}
+
+/// 写抑制标记到指定目录（文件操作，可测）。
+fn write_no_auto_restore_in(dir: &Path, marker: &NoAutoRestoreMarker) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(no_auto_restore_path_in(dir), serde_json::to_string(&no_auto_restore_json(marker)).unwrap_or_default());
+}
+
+/// 读抑制标记：文件不存在返回 None；存在但内容损坏时仍返回标记
+/// （at=0、reason 空、按 rescue 语义不带快照）——标记存在即抑制，
+/// 坏内容不能让 rescue 停掉的 TUN 被自动带回来。
+fn read_no_auto_restore_in(dir: &Path) -> Option<NoAutoRestoreMarker> {
+    let path = no_auto_restore_path_in(dir);
+    if !path.is_file() {
+        return None;
+    }
+    let v: Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+    Some(no_auto_restore_from_value(&v))
+}
+
+/// 清抑制标记：返回标记此前是否存在（调用方决定要不要记日志）。
+fn clear_no_auto_restore_in(dir: &Path) -> bool {
+    std::fs::remove_file(no_auto_restore_path_in(dir)).is_ok()
+}
+
+/// 写抑制标记并删恢复意图：rescue 共用（不带手动启动快照）。
+/// 同步文件操作，rescue 的同步上下文也能直接调用。
+fn suppress_auto_restore(reason: &str) {
+    let marker = NoAutoRestoreMarker {
+        at: now_secs(),
+        reason: reason.to_string(),
+        restore_on_manual_start: false,
+        prefs: RestorePrefsSnapshot { tun_enabled: false, gateway_enabled: false, sys_proxy_on: false, sys_proxy_mode: "global".to_string() },
+    };
+    write_no_auto_restore_in(&data_dir(), &marker);
+    let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
+}
+
+/// 写带偏好快照的抑制标记并删恢复意图：手动停核心共用，
+/// 下次手动启动核心时按快照恢复 TUN/网关/系统代理。
+fn suppress_auto_restore_with_prefs(reason: &str, prefs: RestorePrefsSnapshot) {
+    let marker = NoAutoRestoreMarker { at: now_secs(), reason: reason.to_string(), restore_on_manual_start: true, prefs };
+    write_no_auto_restore_in(&data_dir(), &marker);
+    let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
+}
+
+/// 清抑制标记（数据目录版）：手动启动核心、手动开 TUN、显式意图恢复时调用。
+fn clear_no_auto_restore() -> bool {
+    clear_no_auto_restore_in(&data_dir())
+}
+
+/// 自动恢复当前是否被抑制（标记存在即抑制）：隐式恢复与看门狗共用。
+fn auto_restore_suppressed() -> bool {
+    read_no_auto_restore_in(&data_dir()).is_some()
+}
+
+/// 恢复执行体（显式意图恢复、隐式恢复、看门狗整轮恢复、手动启动快照恢复共用）：
+/// 置恢复阶段、起核心、TUN 未随核心恢复时立即重试一次、按需恢复系统代理，全程日志带耗时。
+/// sys_on=true 时先把模式记入 sysproxy_restore_mode：核心启动失败的回滚会清
+/// State.sys_proxy_on，待恢复证据保留在运行时字段里供看门狗下轮继续恢复。
+/// 返回核心是否启动成功（系统代理恢复失败不算核心失败，日志明说且保留待恢复模式）。
+async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: String) -> Result<(), String> {
+    // 恢复全程可见：阶段文案进状态接口（页面核心开关显示「恢复中」），每步日志带耗时，
+    // 杜绝 9 分钟静默让用户以为卡死（2026-12-17 23:09 真机事故）。
+    let restore_t0 = std::time::Instant::now();
+    restore_stage(app, "正在恢复核心…").await;
+    let _restore_guard = RestoreGuard(app.clone());
+    if sys_on {
+        let mode = if sys_mode == "rule" { "rule" } else { "global" };
+        *app.sysproxy_restore_mode.lock().await = Some(mode.to_string());
+    }
+    log(app, begin_log).await;
+    let result = match start_core(app).await {
+        Ok(()) => {
+            log(app, format!("守护重启恢复：核心已启动（耗时 {} 秒）", restore_t0.elapsed().as_secs())).await;
+            // TUN 偏好开但没随核心恢复（冷启动探测瞬时失败）：不等看门狗 30 秒节拍，
+            // 立即补开一次（observatory 等待缩短到 15 秒 + 双目标探测）；仍失败则看门狗退避重试
+            let tun_pref = app.state.lock().await.tun_enabled;
+            if tun_pref && !helper_call(helper::status).await.flatten().unwrap_or(false) {
+                restore_stage(app, "核心已起，正在恢复 TUN…").await;
+                log(app, "守护重启恢复：TUN 未随核心恢复，立即重试开启".into()).await;
+                match tun_retry_once(app, 15).await {
+                    Ok(()) => {
+                        tun_retry_reset(app).await;
+                        log(app, "守护重启恢复：TUN 立即重试成功，已恢复".into()).await;
+                    }
+                    Err(e) => log(app, format!("守护重启恢复：TUN 立即重试未成功（{e}），看门狗将退避重试")).await,
+                }
+            }
+            if sys_on {
+                if helper_call(helper::status).await.flatten().unwrap_or(false) {
+                    // TUN 已接管全机流量：系统代理待恢复证据作废，状态同步为关（互斥）
+                    *app.sysproxy_restore_mode.lock().await = None;
+                    let mut st = app.state.lock().await;
+                    if st.sys_proxy_on {
+                        st.sys_proxy_on = false;
+                        let _ = save_state(&st);
+                    }
+                    drop(st);
+                    log(app, "守护重启恢复：TUN 已恢复，系统代理不重复开启".into()).await;
+                } else {
+                    let mode = if sys_mode == "rule" { "rule" } else { "global" };
+                    let ports = app.state.lock().await.ports.clone();
+                    match set_system_proxy(true, mode, &ports).await {
+                        Ok(()) => {
+                            let mut st = app.state.lock().await;
+                            st.sys_proxy_on = true;
+                            st.sys_proxy_mode = mode.to_string();
+                            let _ = save_state(&st);
+                            drop(st);
+                            *app.sysproxy_restore_mode.lock().await = None;
+                            log(app, format!("守护重启恢复：系统代理已恢复（{mode}）")).await;
+                        }
+                        Err(e) => log(app, format!("守护重启恢复：系统代理恢复失败: {e}（待恢复模式已保留，看门狗将重试）")).await,
+                    }
+                }
+            }
+            log(app, format!("守护重启恢复完成（总耗时 {} 秒）", restore_t0.elapsed().as_secs())).await;
+            Ok(())
+        }
+        Err(e) => {
+            log(app, format!("守护重启恢复：核心自动启动失败: {e}（可点页面核心开关手动启动；偏好保留时看门狗将退避重试）")).await;
+            Err(e)
+        }
+    };
+    *app.restoring.lock().await = None;
+    result
+}
+
 /// 新守护启动后的重启恢复：按重启前快照自动起核心并恢复系统代理模式，完成后清意图。
 /// 意图超过 30 分钟视为过期（守护长时间没起来时不擅自恢复旧状态）。
+/// 无意图时走隐式恢复：TUN 或系统代理偏好开着且无抑制标记则按偏好自动恢复（2.3.6，
+/// 补旧版守护未写意图的过渡坑）；两者都关的冷启动不恢复。
 async fn restore_after_restart(app: &Shared) {
     let intent = read_meta("restart-intent.json");
     let at = intent.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
     if at <= 0 {
+        // 无恢复意图：正常冷启动（TUN 与系统代理偏好都关）不恢复。任一偏好开着
+        // 却没有意图时，只可能是旧版守护被 bootout/强杀未写意图（2.3.4 及更早
+        // 手动装包、Windows 安装器强杀）或守护崩溃——手动停核心会清活动偏好并写
+        // 抑制标记、手动关 TUN/系统代理会清对应偏好，偏好开着就是「升级前在用
+        // 代理」的证据，按隐式意图恢复，核心数秒起，不等看门狗慢带；
+        // 抑制标记存在（rescue/手动停核心）则跳过，尊重明确意图。
+        // 系统代理证据以 State.sys_proxy_on 为准：旧守护优雅停机会关系统代理并清
+        // 该状态，纯系统代理模式从旧版优雅停机过渡时无证据可恢复（2.3.5 起的
+        // 显式意图路径覆盖此情形）；强杀/崩溃时状态仍在，隐式恢复照常带回。
+        let (tun_pref, gw_pref, sys_pref, sys_mode) = {
+            let st = app.state.lock().await;
+            (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+        };
+        let marker = read_no_auto_restore_in(&data_dir());
+        match implicit_restore_decision(tun_pref, sys_pref, marker.is_some()) {
+            ImplicitRestore::SkipNoPref => return,
+            ImplicitRestore::SkipSuppressed => {
+                let reason = marker.as_ref().map(|m| m.reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("未注明原因");
+                log(app, format!("隐式恢复：无恢复意图但存在自动恢复抑制标记（{reason}），跳过自动恢复（点页面核心开关手动启动即可）")).await;
+                return;
+            }
+            ImplicitRestore::Restore => {}
+        }
+        let implicit = implicit_restart_intent(tun_pref, gw_pref, sys_pref, &sys_mode, now_secs());
+        let Some(implicit) = implicit else { return };
+        let sys_on = implicit.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mode = implicit.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
+        let begin_log = match (tun_pref, sys_on) {
+            (true, true) => "隐式恢复：无意图但 TUN 与系统代理偏好开，按偏好自动恢复核心、TUN 与系统代理（旧版守护未写意图/强杀场景）".to_string(),
+            (true, false) => "隐式恢复：无意图但 TUN 偏好开，按偏好自动恢复核心与 TUN（旧版守护未写意图/强杀场景）".to_string(),
+            _ => format!("隐式恢复：无意图但系统代理偏好开，按偏好自动恢复核心与系统代理（{mode}，旧版守护未写意图/强杀场景）"),
+        };
+        let _ = run_restore(app, sys_on, &mode, begin_log).await;
         return;
     }
     let clear = || {
@@ -5700,6 +6474,10 @@ async fn restore_after_restart(app: &Shared) {
     if !intent.get("coreRunning").and_then(|v| v.as_bool()).unwrap_or(false) {
         clear();
         return;
+    }
+    // 显式意图恢复不受抑制标记影响（意图是更新/重启流程的明确快照），但顺手清标记
+    if clear_no_auto_restore() {
+        log(app, "守护重启恢复：显式恢复意图优先，已清除自动恢复抑制标记".into()).await;
     }
     let sys_on = intent.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
     let sys_mode = intent.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
@@ -5723,45 +6501,7 @@ async fn restore_after_restart(app: &Shared) {
             log(app, format!("守护重启恢复：按恢复意图回写 TUN 偏好（TUN={tun_intent} 网关={gw_intent}）")).await;
         }
     }
-    log(app, "守护重启恢复：自动启动核心…".into()).await;
-    match start_core(app).await {
-        Ok(()) => {
-            // TUN 偏好开但没随核心恢复（冷启动探测瞬时失败）：不等看门狗 30 秒节拍，
-            // 立即补开一次（带 observatory 等待与双目标探测）；仍失败则看门狗退避重试
-            let tun_pref = app.state.lock().await.tun_enabled;
-            if tun_pref && !helper_call(helper::status).await.flatten().unwrap_or(false) {
-                log(app, "守护重启恢复：TUN 未随核心恢复，立即重试开启".into()).await;
-                match tun_retry_once(app).await {
-                    Ok(()) => {
-                        tun_retry_reset(app).await;
-                        log(app, "守护重启恢复：TUN 立即重试成功，已恢复".into()).await;
-                    }
-                    Err(e) => log(app, format!("守护重启恢复：TUN 立即重试未成功（{e}），看门狗将退避重试")).await,
-                }
-            }
-            if sys_on {
-                if helper_call(helper::status).await.flatten().unwrap_or(false) {
-                    log(app, "守护重启恢复：TUN 已恢复，系统代理不重复开启".into()).await;
-                } else {
-                    let mode = if sys_mode == "rule" { "rule" } else { "global" };
-                    let ports = app.state.lock().await.ports.clone();
-                    match set_system_proxy(true, mode, &ports).await {
-                        Ok(()) => {
-                            let mut st = app.state.lock().await;
-                            st.sys_proxy_on = true;
-                            st.sys_proxy_mode = mode.to_string();
-                            let _ = save_state(&st);
-                            drop(st);
-                            log(app, format!("守护重启恢复：系统代理已恢复（{mode}）")).await;
-                        }
-                        Err(e) => log(app, format!("守护重启恢复：系统代理恢复失败: {e}")).await,
-                    }
-                }
-            }
-            log(app, "守护重启恢复完成".into()).await;
-        }
-        Err(e) => log(app, format!("守护重启恢复：核心自动启动失败: {e}（可点页面核心开关手动启动）")).await,
-    }
+    let _ = run_restore(app, sys_on, &sys_mode, format!("守护重启恢复：开始恢复（意图：核心运行中 TUN={} 系统代理={sys_on} {sys_mode}），用已存测速结果选出口立即启动", intent.get("tunEnabled").and_then(|v| v.as_bool()).unwrap_or(false))).await;
     clear();
 }
 
@@ -5828,7 +6568,7 @@ async fn get_diagnostics(AxState(app): AxState<Shared>) -> Response {
     let upd = app.update_check.lock().await.clone();
     // rescue 自检项（只读版）：守护响应、直连连通、系统代理读回
     let direct_code = {
-        let mut args: Vec<String> = vec!["curl".into(), "-s".into(), "--max-time".into(), "5".into()];
+        let mut args: Vec<String> = vec!["curl".into(), "-s".into(), "--http1.1".into(), "--max-time".into(), "5".into()];
         args.extend(win_curl_extra());
         args.extend(["https://www.baidu.com".into(), "-o".into(), if cfg!(target_os = "windows") { "NUL".into() } else { "/dev/null".into() }, "-w".into(), "%{http_code}".into()]);
         let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
@@ -5912,7 +6652,7 @@ fn tun_singbox_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
-        return PathBuf::from(base).join("HapFQ").join("hapfq-sing-box.exe");
+        PathBuf::from(base).join("HapFQ").join("hapfq-sing-box.exe")
     }
     #[cfg(not(target_os = "windows"))]
     PathBuf::from("/Library/PrivilegedHelperTools/hapfq-sing-box")
@@ -6175,7 +6915,23 @@ async fn restart_if_running(app: &Shared) {
 async fn get_outbounds(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"outbounds": app.state.lock().await.outbounds}))
 }
+fn validate_outbound(g: &OutboundGroup) -> Result<(), String> {
+    if g.name.trim().is_empty() || g.name.chars().count() > 64 {
+        return Err("出站组名称不能为空且最多 64 字".into());
+    }
+    if !matches!(g.strategy.as_str(), "leastPing" | "pinned") {
+        return Err(format!("出站组策略不合法：{}（应为 leastPing 或 pinned）", g.strategy));
+    }
+    if g.members.len() > 500 {
+        return Err("出站组成员数量超出上限".into());
+    }
+    Ok(())
+}
+
 async fn post_outbound(AxState(app): AxState<Shared>, Json(g): Json<OutboundGroup>) -> Response {
+    if let Err(e) = validate_outbound(&g) {
+        return fail(e);
+    }
     let mut st = app.state.lock().await;
     if st.outbounds.iter().any(|o| o.name == g.name) {
         return fail(format!("outbound {} already exists", g.name));
@@ -6185,6 +6941,9 @@ async fn post_outbound(AxState(app): AxState<Shared>, Json(g): Json<OutboundGrou
     ok(json!({"outbounds": st.outbounds}))
 }
 async fn put_outbound(AxState(app): AxState<Shared>, Json(g): Json<OutboundGroup>) -> Response {
+    if let Err(e) = validate_outbound(&g) {
+        return fail(e);
+    }
     let mut st = app.state.lock().await;
     if let Some(o) = st.outbounds.iter_mut().find(|o| o.name == g.name) {
         *o = g;
@@ -6476,17 +7235,23 @@ async fn core_watchdog_loop(app: Shared) {
             continue;
         }
         // 原生 TUN 的 sing-box 死亡 / 残留 TUN（helper 在跑但核心不在册）
-        let helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+        let mut helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
         if helper_running {
             let native = *app.tun_native.lock().await;
             let core_present = app.core.lock().await.is_some();
             if !native && !core_present && *app.starting.lock().await == 0 {
                 log(&app, "检测到残留 TUN（核心未运行）：自动停止".into()).await;
                 let _ = helper_call(helper::stop).await;
+                helper_running = false;
             }
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;
             app.gateway.lock().await.active = false;
+            if auto_restore_suppressed() {
+                // rescue 刚停掉 TUN：抑制标记在有效期内，看门狗不许把 TUN 带回来
+                // （原生 TUN 模式下 rescue 停 helper 后本分支否则会整轮重启核心复活 TUN）
+                log(&app, "TUN sing-box 已退出：存在自动恢复抑制标记（rescue），不自动重试（手动启动核心后恢复正常）".into()).await;
+            } else {
             // 不清偏好：sing-box 异常退出多为瞬时故障，保留偏好并退避重试整轮重启（不限次）
             log(&app, "TUN sing-box 已退出（异常）：保留 TUN 偏好，看门狗将自动重试".into()).await;
             let (attempts, last) = {
@@ -6510,6 +7275,56 @@ async fn core_watchdog_loop(app: Shared) {
                     }
                 }
             }
+            }
+        }
+        // 核心不在册整轮恢复：核心不在册、TUN/系统代理偏好开、无抑制标记时直接
+        // run_restore 整轮恢复（起核心 + TUN 立即重试 + 系统代理），退避沿用 TUN
+        // 重试节拍（前 8 次 30 秒、之后 2 分钟、不限次）。补旧守护未写意图时
+        // 启动恢复被跳过、TUN 对账重试又因核心未活着永不触发的坑（2.3.5 真机：
+        // TUN「待启动」3 分钟核心一直不起）。恢复窗口/在线更新安装中不抢跑。
+        {
+            let core_present_now = app.core.lock().await.is_some();
+            let native_now = *app.tun_native.lock().await;
+            let (tun_pref_now, sys_state_now, sys_mode_now) = {
+                let st = app.state.lock().await;
+                (st.tun_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+            };
+            let pending_mode = app.sysproxy_restore_mode.lock().await.clone();
+            let sys_pref_now = sys_state_now || pending_mode.is_some();
+            let sys_mode_now = pending_mode.unwrap_or(sys_mode_now);
+            let restoring_now = app.restoring.lock().await.is_some();
+            let installing_now = app.selfupdate.lock().await.phase == UpdatePhase::Installing;
+            if core_absent_watchdog_should_restore(core_present_now, native_now, tun_pref_now, sys_pref_now, auto_restore_suppressed(), restoring_now, installing_now) {
+                let (attempts, last) = {
+                    let rt = app.tun_retry.lock().await;
+                    (rt.attempts, rt.last)
+                };
+                if tun_retry_due(attempts, last, std::time::Instant::now()) {
+                    let what = match (tun_pref_now, sys_pref_now) {
+                        (true, true) => "TUN 与系统代理",
+                        (true, false) => "TUN",
+                        _ => "系统代理",
+                    };
+                    let begin = format!("看门狗恢复：核心未运行但{what}偏好开着，整轮恢复（第 {} 次）", attempts + 1);
+                    match run_restore(&app, sys_pref_now, &sys_mode_now, begin).await {
+                        Ok(()) => {
+                            let tun_up = helper_call(helper::status).await.flatten().unwrap_or(false);
+                            if !tun_pref_now || tun_up {
+                                tun_retry_reset(&app).await;
+                                log(&app, "看门狗恢复成功：核心已恢复".into()).await;
+                            } else {
+                                log(&app, "看门狗恢复：核心已恢复，TUN 仍未起来（失败原因已记录，看门狗继续退避重试 TUN）".into()).await;
+                            }
+                        }
+                        Err(e) => {
+                            let reason = format!("核心未运行整轮恢复失败: {e}");
+                            tun_retry_note_failure(&app, &reason).await;
+                            log(&app, format!("看门狗恢复失败: {e}")).await;
+                        }
+                    }
+                }
+                continue;
+            }
         }
         // TUN 对账重试：偏好开、核心在跑、TUN 却没起来（更新后恢复瞬时失败等）时退避重试：
         // 前 8 次每 30 秒、之后每 2 分钟、不限次（旧版 8 次上限真机实证会放弃恢复）；
@@ -6519,7 +7334,47 @@ async fn core_watchdog_loop(app: Shared) {
         {
             let tun_pref = app.state.lock().await.tun_enabled;
             let core_alive2 = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false) || *app.tun_native.lock().await;
-            if tun_watchdog_should_retry(tun_pref, core_alive2, helper_running) {
+            // 系统代理待恢复重试：恢复时核心已起但系统代理设置失败（待恢复模式保留），
+            // 纯系统代理模式下退避重试设置；TUN 已接管时待恢复证据作废并同步状态为关
+            let pending_mode = app.sysproxy_restore_mode.lock().await.clone();
+            if helper_running && pending_mode.is_some() {
+                *app.sysproxy_restore_mode.lock().await = None;
+                let mut st = app.state.lock().await;
+                if st.sys_proxy_on {
+                    st.sys_proxy_on = false;
+                    let _ = save_state(&st);
+                }
+            } else if sysproxy_watchdog_should_retry(core_alive2, tun_pref, pending_mode.is_some(), helper_running, auto_restore_suppressed()) {
+                let (attempts, last) = {
+                    let rt = app.tun_retry.lock().await;
+                    (rt.attempts, rt.last)
+                };
+                if tun_retry_due(attempts, last, std::time::Instant::now()) {
+                    let mode = pending_mode.as_deref().unwrap_or("global");
+                    let ports = app.state.lock().await.ports.clone();
+                    log(&app, format!("看门狗恢复：系统代理待恢复，自动重试开启（第 {} 次）", attempts + 1)).await;
+                    match set_system_proxy(true, mode, &ports).await {
+                        Ok(()) => {
+                            let mut st = app.state.lock().await;
+                            st.sys_proxy_on = true;
+                            st.sys_proxy_mode = mode.to_string();
+                            let _ = save_state(&st);
+                            drop(st);
+                            *app.sysproxy_restore_mode.lock().await = None;
+                            tun_retry_reset(&app).await;
+                            log(&app, "看门狗恢复成功：系统代理已恢复".into()).await;
+                        }
+                        Err(e) => {
+                            let reason = format!("系统代理恢复失败: {e}");
+                            tun_retry_note_failure(&app, &reason).await;
+                            log(&app, format!("看门狗恢复失败: {e}")).await;
+                        }
+                    }
+                }
+            }
+            // 抑制标记存在（rescue/手动停核心）看门狗同样不重试 TUN：
+            // 触发条件纯函数不变，标记只作额外闸门，手动启动核心/开 TUN 清标记后恢复正常
+            if tun_watchdog_should_retry(tun_pref, core_alive2, helper_running) && !auto_restore_suppressed() {
                 let (attempts, last) = {
                     let rt = app.tun_retry.lock().await;
                     (rt.attempts, rt.last)
@@ -6542,7 +7397,7 @@ async fn core_watchdog_loop(app: Shared) {
                         }
                     } else {
                         log(&app, format!("TUN 对账重试：偏好开但 TUN 未运行，自动重试开启（第 {} 次）", attempts + 1)).await;
-                        if tun_retry_once(&app).await.is_ok() {
+                        if tun_retry_once(&app, 60).await.is_ok() {
                             tun_retry_reset(&app).await;
                             log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
                         }
@@ -6570,6 +7425,22 @@ async fn core_watchdog_loop(app: Shared) {
             }
         }
     }
+}
+
+/// 启动对账是否应暂缓系统代理回滚：无显式意图且隐式恢复将按偏好恢复时，
+/// State.sys_proxy_on 是隐式恢复的唯一证据，回滚会先把它清掉、恢复无从谈起；
+/// 暂缓到 restore_after_restart 执行（核心启动失败时 start_core 自带回滚兜底）。
+/// 有显式意图时不暂缓：意图快照自带系统代理状态，回滚不丢证据。
+async fn startup_sysproxy_rollback_deferred(app: &Shared) -> bool {
+    let intent = read_meta("restart-intent.json");
+    if intent.get("at").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+        return false;
+    }
+    let (tun_pref, sys_pref) = {
+        let st = app.state.lock().await;
+        (st.tun_enabled, st.sys_proxy_on)
+    };
+    implicit_restore_decision(tun_pref, sys_pref, auto_restore_suppressed()) == ImplicitRestore::Restore
 }
 
 /// 启动对账：清掉上一守护进程留下的孤儿——残留 TUN 停掉、
@@ -6618,7 +7489,11 @@ async fn startup_reconcile(app: &Shared) {
             }
         }
     }
-    rollback_sysproxy_if_down(app).await;
+    if startup_sysproxy_rollback_deferred(app).await {
+        log(app, "启动对账：无恢复意图但 TUN/系统代理偏好开，暂缓系统代理回滚，交隐式恢复处理".into()).await;
+    } else {
+        rollback_sysproxy_if_down(app).await;
+    }
 }
 
 /// 停机信号：Ctrl-C 或 SIGTERM（launchd bootout 发 SIGTERM）
@@ -6682,6 +7557,7 @@ fn is_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
 }
 
 /// 解析 macOS `scutil --nwi`：按接口块收集 IPv4 地址，跳过 utun*（TUN 接口）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_scutil_nwi(out: &str) -> Vec<std::net::Ipv4Addr> {
     let mut v = Vec::new();
     let mut skip = false;
@@ -6704,6 +7580,7 @@ fn parse_scutil_nwi(out: &str) -> Vec<std::net::Ipv4Addr> {
 }
 
 /// 解析 macOS `ifconfig`：只收 en* 物理接口（Wi-Fi/有线）的 inet 地址
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_ifconfig_en(out: &str) -> Vec<std::net::Ipv4Addr> {
     let mut v = Vec::new();
     let mut in_en = false;
@@ -6726,6 +7603,7 @@ fn parse_ifconfig_en(out: &str) -> Vec<std::net::Ipv4Addr> {
 }
 
 /// 解析 Windows Get-NetIPAddress 的 JSON：排除 wintun/sing-box/HapFQ TUN 网卡
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_win_netip_json(out: &str) -> Vec<std::net::Ipv4Addr> {
     let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return Vec::new() };
     let items: Vec<&Value> = match &v {
@@ -6747,6 +7625,7 @@ fn parse_win_netip_json(out: &str) -> Vec<std::net::Ipv4Addr> {
 }
 
 /// 解析 Linux `ip -o -4 addr show scope global`：跳过 tun 接口
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
 fn parse_linux_ip_addr(out: &str) -> Vec<std::net::Ipv4Addr> {
     let mut v = Vec::new();
     for line in out.lines() {
@@ -7051,6 +7930,12 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
             return fail(e.to_string());
         }
     }
+    if req.on {
+        // 手动开 TUN：清自动恢复抑制标记（用户明确要 TUN，守护重启后应按偏好恢复），
+        // 系统代理待恢复证据一并作废（TUN 接管全机流量，互斥）
+        clear_no_auto_restore();
+        *app.sysproxy_restore_mode.lock().await = None;
+    }
     if !req.on {
         app.gateway.lock().await.active = false;
         // 用户手动关 TUN：清重试状态，看门狗不擅自重开
@@ -7100,6 +7985,7 @@ fn tail_file(path: &str, max_chars: usize) -> String {
     tail.trim().to_string()
 }
 
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 async fn install_helper(app: &Shared) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -7166,6 +8052,7 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
 /// 任务用 XML 创建：schtasks /TR 的引号与 /SD 日期格式都受区域设置影响（中文 Windows 上
 /// /SD 01/01/2099 可能被拒、单引号路径会建出无法启动的任务），XML 的 ISO 日期与
 /// Command 元素无此问题；ExecutionTimeLimit PT0S 取消默认 72 小时上限（tun-run 常驻）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
     format!(
         "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks update task create failed: $LASTEXITCODE\" }}\r\n         try {{\r\n           $owner = $null\r\n           $exp = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1\r\n           if ($exp) {{ $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; if ($o.User) {{ $owner = if ($o.Domain) {{ \"$($o.Domain)\\$($o.User)\" }} else {{ $o.User }} }} }}\r\n           if ($owner) {{\r\n             $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\\wscript.exe'))\r\n             $vEsc = [System.Security.SecurityElement]::Escape((Join-Path '{workdir}' 'run-hidden.vbs'))\r\n             $uEsc = [System.Security.SecurityElement]::Escape($owner)\r\n             $lxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$wEsc</Command><Arguments>\"$vEsc\"</Arguments></Exec></Actions>`r`n</Task>\"\r\n             Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode\r\n             schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null\r\n           }}\r\n         }} catch {{ Write-Warning \"HapFQLaunch setup failed: $_\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
@@ -7261,12 +8148,12 @@ async fn post_tun_install(AxState(app): AxState<Shared>) -> Response {
 
 async fn get_logs(AxState(app): AxState<Shared>) -> Response {
     let logs = app.logs.lock().await;
-    let core_lines: Vec<String> = std::fs::read_to_string(data_dir().join("core.log"))
-        .map(|s| {
-            let all: Vec<&str> = s.lines().collect();
-            all[all.len().saturating_sub(100)..].iter().map(|l| l.to_string()).collect()
-        })
-        .unwrap_or_default();
+    // 只读尾部（core.log 长跑可达数百 MB，全量读入会卡页面）
+    let tail = read_core_log_tail();
+    let core_lines: Vec<String> = {
+        let all: Vec<&str> = tail.lines().collect();
+        all[all.len().saturating_sub(100)..].iter().map(|l| l.to_string()).collect()
+    };
     ok(json!({"lines": logs.iter().cloned().collect::<Vec<_>>(), "coreLines": core_lines}))
 }
 
@@ -7412,14 +8299,17 @@ fn sysproxy_commands(services: &[String], ports: &Ports, on: bool, mode: &str) -
 
 // ---------- 系统代理（Windows 注册表）----------
 /// Windows 系统代理注册表键（WinINet 按用户设置）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const WIN_INET_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 /// 本地/内网绕过列表（ProxyOverride）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const WIN_PROXY_OVERRIDE: &str = "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*";
 
 /// 构造 Windows 系统代理命令序列（纯函数，可测）：reg add 写注册表 + PowerShell 广播
 /// WinINet 设置变更（InternetSetOption 39/37），让已打开的浏览器立即生效。
 /// mode="rule"：ProxyServer=http=规则口;https=规则口；mode="global"：socks= socks 口；
 /// on=false：ProxyEnable=0（保留 ProxyServer 值，与系统设置关代理一致）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn win_sysproxy_commands(ports: &Ports, on: bool, mode: &str) -> Vec<Vec<String>> {
     let reg = |args: Vec<String>| -> Vec<String> { std::iter::once("reg".to_string()).chain(args).collect() };
     let mut cmds = Vec::new();
@@ -7440,6 +8330,7 @@ fn win_sysproxy_commands(ports: &Ports, on: bool, mode: &str) -> Vec<Vec<String>
 }
 
 /// WinINet 刷新命令（纯函数）：广播设置变更，浏览器无需重启即生效
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn win_wininet_refresh_command() -> Vec<String> {
     let script = "Add-Type -Namespace WinINet -Name Native -MemberDefinition '[DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l);'; [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [WinINet.Native]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null";
     vec!["powershell".into(), "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()]
@@ -7448,6 +8339,7 @@ fn win_wininet_refresh_command() -> Vec<String> {
 /// 解析 `reg query ... /v ProxyEnable` 与 `/v ProxyServer` 输出（纯函数，可测）。
 /// 返回 (是否启用, ProxyServer 原值)。端口必须精确等于 HapFQ 的才算 HapFQ 开启，
 /// 别软件写的本机代理（如 127.0.0.1:3067）归 external。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_win_proxy(enable_out: &str, server_out: &str) -> (bool, String) {
     let enabled = enable_out.lines().any(|l| {
         let l = l.trim();
@@ -7466,6 +8358,7 @@ fn parse_win_proxy(enable_out: &str, server_out: &str) -> (bool, String) {
 }
 
 /// 由 ProxyServer 值判定 HapFQ 模式（纯函数）：rule/global/None（非 HapFQ 或未启用）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn win_proxy_mode(enabled: bool, server: &str, ports: &Ports) -> Option<&'static str> {
     if !enabled {
         return None;
@@ -7496,7 +8389,9 @@ async fn run_cmd_timeout(args: &[String], timeout: Duration) -> Result<String, S
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let out_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Err(if err.is_empty() { out_s } else { err })
+        let detail = if err.is_empty() { out_s } else { err };
+        let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "被信号终止".into());
+        Err(format!("{} 执行失败（退出码 {code}）：{}", args[0], detail.chars().take(300).collect::<String>()))
     }
 }
 
@@ -7511,6 +8406,7 @@ async fn list_network_services() -> Result<Vec<String>, String> {
         .collect())
 }
 
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 async fn set_system_proxy(on: bool, mode: &str, ports: &Ports) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -7540,6 +8436,7 @@ async fn set_system_proxy(on: bool, mode: &str, ports: &Ports) -> Result<(), Str
     Ok(())
 }
 
+#[allow(unreachable_code, unused_variables)] // 同上；state_on 仅非 Windows 分支使用
 async fn system_proxy_status(app: &Shared) -> Value {
     let (state_on, state_mode) = {
         let st = app.state.lock().await;
@@ -7622,6 +8519,8 @@ async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
                 }
                 let _ = save_state(&st);
             }
+            // 用户手动改系统代理：待恢复证据作废，以本次操作为准
+            *app.sysproxy_restore_mode.lock().await = None;
             log(app, format!("system proxy {} ({mode})", if on { "enabled" } else { "disabled" })).await;
             ok(system_proxy_status(app).await)
         }
@@ -7715,7 +8614,6 @@ fn rescue() {
     #[cfg(target_os = "windows")]
     {
         rescue_win();
-        return;
     }
     #[cfg(not(target_os = "windows"))]
     rescue_unix();
@@ -7735,6 +8633,9 @@ fn rescue_win() {
         let _ = std::process::Command::new("taskkill").args(["/IM", image, "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
     println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
+    suppress_auto_restore("rescue 紧急恢复");
+    println!("✓ 已写自动恢复抑制标记（守护重启后不自动恢复核心/TUN，手动启动核心后自动清除）");
     // 1) TUN：helper stop（写停止标志 + 结束任务 + 终止 sing-box），复查进程
     let _ = helper::stop();
     std::thread::sleep(std::time::Duration::from_millis(800));
@@ -7812,6 +8713,9 @@ fn rescue_unix() {
         std::process::Command::new("pgrep").args(["-f", pat]).stdout(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
     }
     println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
+    suppress_auto_restore("rescue 紧急恢复");
+    println!("✓ 已写自动恢复抑制标记（守护重启后不自动恢复核心/TUN，手动启动核心后自动清除）");
     // 1) TUN：先经 helper 正规停；复查 root 的 sing-box 还在则 sudo 终止
     let _ = helper::stop();
     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -7947,6 +8851,20 @@ async fn main() {
         }
     };
     let local_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.clone());
+    // 启动清扫上次中断的下载临时文件（.dl-tmp 与 .geo-dl 目录；sing-box 续传分段保留）
+    {
+        let d = data_dir();
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".dl-tmp") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(d.join(".geo-dl"));
+        let _ = std::fs::remove_dir_all(d.join(".core-dl"));
+    }
     // 0.2 迁移：旧版默认「不自动更新 + 间隔 0」视为未配置，启用自动更新（24h）
     if initial_state.setting.subscription_auto_update_interval_hour == 0 {
         initial_state.setting.subscription_auto_update_mode = "autoUpdate".into();
@@ -7965,8 +8883,11 @@ async fn main() {
         logs: Mutex::new(VecDeque::new()),
         tun_native: Mutex::new(false),
         tun_retry: Mutex::new(TunRetryState::default()),
+        sysproxy_restore_mode: Mutex::new(None),
         install_step: Mutex::new(String::new()),
         starting: Mutex::new(0),
+        restoring: Mutex::new(None),
+        core_op_lock: Mutex::new(()),
         traffic: Mutex::new(TrafficState::load()),
         hist: Mutex::new(HistState::default()),
         gateway: Mutex::new(GatewayRuntimeState::default()),
@@ -8037,6 +8958,13 @@ async fn main() {
             // 看门狗看偏好），TUN 更新后永远不自恢复——2026-12-17 真机根因。偏好只由用户
             // 手动关 TUN/停核心清除；守护下次启动无恢复意图时不会擅自起核心，保留偏好无害。
             log(&app, "收到停机信号，优雅停机：停核心、停 TUN、关系统代理（保留 TUN 偏好）".into()).await;
+            // 停机前写恢复意图：手动 .pkg 安装时 postinstall bootout 本守护走 SIGTERM，
+            // 不写意图的话新守护无从恢复、核心永不自启（2026-12-17 23:09 真机事故）。
+            // 核心没在跑时意图里 coreRunning=false，新守护读到直接丢弃，无副作用。
+            let (was_running, was_tun, was_sys, was_mode) = write_restart_intent(&app).await;
+            if was_running {
+                log(&app, format!("停机：已写入恢复意图（核心运行中 TUN={was_tun} 系统代理={was_sys} {was_mode}），新守护将自动恢复")).await;
+            }
             stop_core(&app, false).await;
             turn_off_sysproxy_now(&app).await;
             log(&app, "hapfq 已停机".into()).await;
@@ -8210,6 +9138,151 @@ mod tests {
         assert!(!intent_expired(1000, 1000 + 600));
         assert!(!intent_expired(1000, 1000 + 1800));
         assert!(intent_expired(1000, 1000 + 1801));
+    }
+
+    #[test]
+    fn restart_intent_snapshot_fields() {
+        // SIGTERM 停机/在线更新/守护重启三处共用的意图快照：字段与恢复读取端对齐
+        let v = super::restart_intent_json(true, true, false, true, "rule", 12345);
+        assert_eq!(v["coreRunning"], true);
+        assert_eq!(v["tunEnabled"], true);
+        assert_eq!(v["gatewayEnabled"], false);
+        assert_eq!(v["sysProxyOn"], true);
+        assert_eq!(v["sysProxyMode"], "rule");
+        assert_eq!(v["at"], 12345);
+        let v2 = super::restart_intent_json(false, false, false, false, "global", 1);
+        assert_eq!(v2["coreRunning"], false);
+    }
+
+    #[test]
+    fn restore_window_stop_preserves_pref() {
+        // 恢复窗口内停核心保留 TUN/网关偏好；恢复完成后的手动停核心仍清偏好
+        assert!(!super::stop_clear_pref_during_restore(true));
+        assert!(super::stop_clear_pref_during_restore(false));
+    }
+
+    #[test]
+    fn core_restart_preserves_tun_pref() {
+        // 核心运行中再次启动 = 重启保留偏好（TUN 随核心重启恢复）；未运行时 = 普通启动
+        assert_eq!(super::core_start_action(true), super::CoreStartAction::RestartPreservePrefs);
+        assert_eq!(super::core_start_action(false), super::CoreStartAction::Start);
+    }
+
+    #[test]
+    fn implicit_restore_decision_matrix() {
+        use super::ImplicitRestore::*;
+        // 两偏好都关：冷启动不恢复（标记无/有都不恢复）
+        assert_eq!(super::implicit_restore_decision(false, false, false), SkipNoPref);
+        assert_eq!(super::implicit_restore_decision(false, false, true), SkipNoPref);
+        // TUN 开 + 无标记：隐式恢复（旧守护未写意图/强杀场景）
+        assert_eq!(super::implicit_restore_decision(true, false, false), Restore);
+        // 系统代理开 + TUN 关 + 无标记：同样隐式恢复（系统代理开着必然伴随核心曾运行）
+        assert_eq!(super::implicit_restore_decision(false, true, false), Restore);
+        assert_eq!(super::implicit_restore_decision(true, true, false), Restore);
+        // 任一偏好开 + 标记存在：抑制（rescue/手动停核心，标记存在即抑制不看时间）
+        assert_eq!(super::implicit_restore_decision(true, false, true), SkipSuppressed);
+        assert_eq!(super::implicit_restore_decision(false, true, true), SkipSuppressed);
+        assert_eq!(super::implicit_restore_decision(true, true, true), SkipSuppressed);
+    }
+
+    #[test]
+    fn implicit_restart_intent_construction() {
+        // TUN 开：意图 coreRunning=true、TUN 与网关随偏好、系统代理关
+        let v = super::implicit_restart_intent(true, true, false, "global", 777).unwrap();
+        assert_eq!(v["coreRunning"], true);
+        assert_eq!(v["tunEnabled"], true);
+        assert_eq!(v["gatewayEnabled"], true);
+        assert_eq!(v["sysProxyOn"], false);
+        assert_eq!(v["at"], 777);
+        // 纯系统代理：网关不随（网关只随 TUN），模式原样带回
+        let v = super::implicit_restart_intent(false, true, true, "rule", 778).unwrap();
+        assert_eq!(v["tunEnabled"], false);
+        assert_eq!(v["gatewayEnabled"], false);
+        assert_eq!(v["sysProxyOn"], true);
+        assert_eq!(v["sysProxyMode"], "rule");
+        // 两者都开：全带回；空模式归一 global
+        let v = super::implicit_restart_intent(true, false, true, "", 779).unwrap();
+        assert_eq!(v["sysProxyMode"], "global");
+        // 两者都关：无隐式意图
+        assert!(super::implicit_restart_intent(false, false, false, "global", 780).is_none());
+        assert!(super::implicit_restart_intent(false, true, false, "global", 780).is_none());
+    }
+
+    #[test]
+    fn core_absent_watchdog_decisions() {
+        // 核心不在册 + TUN 偏好开：整轮恢复（补 TUN 对账重试 core_alive 门控的坑）
+        assert!(super::core_absent_watchdog_should_restore(false, false, true, false, false, false, false));
+        // 纯系统代理偏好开：同样整轮恢复
+        assert!(super::core_absent_watchdog_should_restore(false, false, false, true, false, false, false));
+        // 两偏好都关（手动停核心已清活动偏好）：不擅自重开
+        assert!(!super::core_absent_watchdog_should_restore(false, false, false, false, false, false, false));
+        // 抑制标记（rescue/手动停核心）：不恢复
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, true, false, false));
+        // 恢复窗口 / 在线更新安装中：不抢跑
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, true, false));
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, false, true));
+        // 核心在册（活着或已死走死亡清理）/ 原生 TUN 在跑：不走不在册分支
+        assert!(!super::core_absent_watchdog_should_restore(true, false, true, false, false, false, false));
+        assert!(!super::core_absent_watchdog_should_restore(false, true, true, false, false, false, false));
+        // 系统代理待恢复重试：核心活 + 纯系统代理模式 + 有待恢复模式
+        assert!(super::sysproxy_watchdog_should_retry(true, false, true, false, false));
+        assert!(!super::sysproxy_watchdog_should_retry(true, true, true, false, false));
+        assert!(!super::sysproxy_watchdog_should_retry(false, false, true, false, false));
+        assert!(!super::sysproxy_watchdog_should_retry(true, false, false, false, false));
+        assert!(!super::sysproxy_watchdog_should_retry(true, false, true, true, false));
+        assert!(!super::sysproxy_watchdog_should_retry(true, false, true, false, true));
+    }
+
+    #[test]
+    fn manual_stop_snapshot_and_marker_roundtrip() {
+        // 快照判定：TUN 或系统代理开着才留；网关只随 TUN；空模式归一 global
+        let snap = super::manual_stop_restore_prefs(true, true, false, "").unwrap();
+        assert!(snap.tun_enabled && snap.gateway_enabled && !snap.sys_proxy_on);
+        assert_eq!(snap.sys_proxy_mode, "global");
+        let snap = super::manual_stop_restore_prefs(false, true, true, "rule").unwrap();
+        assert!(!snap.tun_enabled && !snap.gateway_enabled && snap.sys_proxy_on);
+        assert_eq!(snap.sys_proxy_mode, "rule");
+        assert!(super::manual_stop_restore_prefs(false, false, false, "global").is_none());
+        assert!(super::manual_stop_restore_prefs(false, true, false, "global").is_none());
+
+        let dir = std::env::temp_dir().join(format!("hapfq-nar-test-{}-{}", std::process::id(), super::now_secs()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 无标记：None
+        assert_eq!(super::read_no_auto_restore_in(&dir), None);
+        // 手动停核心标记：快照字段完整往返
+        let marker = super::NoAutoRestoreMarker {
+            at: 4242,
+            reason: "手动停核心".to_string(),
+            restore_on_manual_start: true,
+            prefs: super::RestorePrefsSnapshot { tun_enabled: true, gateway_enabled: false, sys_proxy_on: true, sys_proxy_mode: "rule".to_string() },
+        };
+        super::write_no_auto_restore_in(&dir, &marker);
+        assert_eq!(super::read_no_auto_restore_in(&dir), Some(marker));
+        // rescue 标记：不带手动启动快照
+        let rescue = super::NoAutoRestoreMarker {
+            at: 4243,
+            reason: "rescue 紧急恢复".to_string(),
+            restore_on_manual_start: false,
+            prefs: super::RestorePrefsSnapshot { tun_enabled: false, gateway_enabled: false, sys_proxy_on: false, sys_proxy_mode: "global".to_string() },
+        };
+        super::write_no_auto_restore_in(&dir, &rescue);
+        assert_eq!(super::read_no_auto_restore_in(&dir), Some(rescue));
+        // 旧版标记（只有 at/reason）：按 rescue 语义兼容（不带快照）
+        std::fs::write(super::no_auto_restore_path_in(&dir), r#"{"at":99,"reason":"rescue 紧急恢复"}"#).unwrap();
+        let old = super::read_no_auto_restore_in(&dir).unwrap();
+        assert_eq!(old.at, 99);
+        assert!(!old.restore_on_manual_start);
+        assert!(!old.prefs.any());
+        // 内容损坏：标记仍存在（存在即抑制，坏内容不放行自动恢复）
+        std::fs::write(super::no_auto_restore_path_in(&dir), "not json").unwrap();
+        let bad = super::read_no_auto_restore_in(&dir).unwrap();
+        assert_eq!(bad.at, 0);
+        assert!(!bad.restore_on_manual_start);
+        // 清除：第一次 true（此前存在），第二次 false（已无）
+        assert!(super::clear_no_auto_restore_in(&dir));
+        assert!(!super::clear_no_auto_restore_in(&dir));
+        assert_eq!(super::read_no_auto_restore_in(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8542,9 +9615,7 @@ mod tests {
 
     #[test]
     fn preserve_custom_only_in_custom_mode() {
-        let mut st = super::State::default();
-        st.custom_rules_text = "旧自定义\n".into();
-        st.rules_text = "新文本\n".into();
+        let mut st = super::State { custom_rules_text: "旧自定义\n".into(), rules_text: "新文本\n".into(), ..Default::default() };
         // 非自定义模式：不覆盖已有自定义存档
         st.setting.pac_mode = "whitelist".into();
         super::preserve_custom(&mut st);
@@ -8799,12 +9870,12 @@ mod tests {
     }
 
     #[test]
-    fn ui_bind_addr_selection() {
+    fn bind_addr_selection() {
         // 默认只监听本机；开局域网开关绑 0.0.0.0；环境变量优先且空串不算覆盖
-        assert_eq!(super::ui_bind_addr(None, false), "127.0.0.1:2017");
-        assert_eq!(super::ui_bind_addr(None, true), "0.0.0.0:2017");
-        assert_eq!(super::ui_bind_addr(Some("127.0.0.1:9999"), true), "127.0.0.1:9999");
-        assert_eq!(super::ui_bind_addr(Some("  "), false), "127.0.0.1:2017");
+        assert_eq!(super::resolve_bind_addr(None, false).0, "127.0.0.1:2017");
+        assert_eq!(super::resolve_bind_addr(None, true).0, "0.0.0.0:2017");
+        assert_eq!(super::resolve_bind_addr(Some("127.0.0.1:9999"), true).0, "127.0.0.1:9999");
+        assert_eq!(super::resolve_bind_addr(Some("  "), false).0, "127.0.0.1:2017");
         // HAPFQ_ADDR 不合法（无法解析/端口 0）：回退默认 127.0.0.1:2017 并报错误，不 panic
         let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true);
         assert_eq!(a, "127.0.0.1:2017");
@@ -8925,11 +9996,39 @@ mod tests {
         assert!(!out.contains("secret.example.com") && !out.contains("192.168.1.20"), "{out}");
         assert!(out.contains("[proxy]") && out.contains(":443"), "{out}");
         // 非 accepted 行只掩私网 IP，公网 IP 保留
+        let out = super::redact_core_line("[Info] sniffing: tunneling request to tcp:visit.example.org:443");
+        assert!(!out.contains("visit.example.org"), "{out}");
+        assert!(out.contains(":443"), "{out}");
+        let out = super::redact_core_line("[Warning] observatory: dial tcp node.airport.example.com:443: i/o timeout");
+        assert!(!out.contains("airport.example.com"), "{out}");
+        let out = super::redact_core_line("accepted tcp:[240e:960:1234::1]:443 [proxy]");
+        assert!(!out.contains("240e:960"), "{out}");
+        // dial 行含节点地址，敏感行全掩 IP；普通行只掩私网
         let out = super::redact_core_line("dial 8.8.8.8:53 via 10.0.0.5 ok");
+        assert!(!out.contains("8.8.8.8") && !out.contains("10.0.0.5"), "{out}");
+        let out = super::redact_core_line("dns upstream 8.8.8.8 via 10.0.0.5 ok");
         assert!(out.contains("8.8.8.8") && !out.contains("10.0.0.5"), "{out}");
         // sing-box connection to 行掩域名保留标签
         let out = super::redact_core_line("INFO outbound/vless[proxy]: outbound connection to hidden.example.com:443");
         assert!(!out.contains("hidden.example.com") && out.contains("[proxy]"), "{out}");
+    }
+
+    #[test]
+    fn host_whitelist_blocks_rebinding() {
+        use axum::http::{header, HeaderMap, HeaderValue};
+        let mk = |h: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::HOST, HeaderValue::from_str(h).unwrap());
+            m
+        };
+        assert!(super::host_allowed(&mk("127.0.0.1:2017"), "127.0.0.1:2017"));
+        assert!(super::host_allowed(&mk("localhost:2017"), "127.0.0.1:2017"));
+        assert!(super::host_allowed(&mk("[::1]:2017"), "127.0.0.1:2017"));
+        assert!(super::host_allowed(&mk("192.168.1.5:2017"), "0.0.0.0:2017"));
+        assert!(!super::host_allowed(&mk("192.168.1.5:2017"), "127.0.0.1:2017"));
+        assert!(super::host_allowed(&mk("192.168.1.5:2017"), "192.168.1.5:2017"));
+        assert!(!super::host_allowed(&mk("evil.example.com:2017"), "127.0.0.1:2017"));
+        assert!(!super::host_allowed(&mk("evil.example.com"), "127.0.0.1:2017"));
     }
 
     #[test]

@@ -149,6 +149,23 @@ impl Setting {
 
     /// 下载加速与应用内代理校验（保存前调用）：镜像前缀须合法 URL；
     /// 手动代理模式下类型/地址/端口须合法。返回归一化后的镜像前缀。
+    /// 枚举字段校验：非法值在保存时就报人话，不等启核时核心原始报错
+    pub fn validate_enums(&self) -> Result<(), String> {
+        if !matches!(self.pac_mode.as_str(), "whitelist" | "blacklist" | "gfwlist" | "rules") {
+            return Err(format!("分流模式不合法：{}", self.pac_mode));
+        }
+        if !matches!(self.dns_mode.as_str(), "system" | "remote" | "custom") {
+            return Err(format!("DNS 模式不合法：{}", self.dns_mode));
+        }
+        if !matches!(self.log_level.as_str(), "debug" | "info" | "warning" | "error" | "none") {
+            return Err(format!("日志级别不合法：{}", self.log_level));
+        }
+        if !matches!(self.dns_hijack.as_str(), "yes" | "no" | "") {
+            return Err(format!("DNS 劫持设置不合法：{}", self.dns_hijack));
+        }
+        Ok(())
+    }
+
     pub fn validate_net_settings(&self) -> Result<String, String> {
         // 多镜像：分号/逗号/换行分隔，逐项校验后以 ';' 连接归一（旧单镜像值兼容）
         let mirror = crate::netroute::normalize_github_mirrors(&self.github_mirror)?;
@@ -348,27 +365,22 @@ mod tests {
     fn ports_validate_rules() {
         assert!(Ports::default().validate().is_ok());
         // 小于 1024
-        let mut p = Ports::default();
-        p.socks5 = 80;
+        let p = Ports { socks5: 80, ..Default::default() };
         assert!(p.validate().unwrap_err().contains("1024"));
         // UI 端口冲突
-        let mut p = Ports::default();
-        p.http = 2017;
+        let p = Ports { http: 2017, ..Default::default() };
         assert!(p.validate().unwrap_err().contains("2017"));
         // 内部 API 端口冲突
-        let mut p = Ports::default();
-        p.http_with_pac = 20173;
+        let p = Ports { http_with_pac: 20173, ..Default::default() };
         assert!(p.validate().unwrap_err().contains("内部"));
-        let mut p = Ports::default();
-        p.socks5 = 20174;
+        let p = Ports { socks5: 20174, ..Default::default() };
         assert!(p.validate().is_err());
         // 三者重复
         let mut p = Ports::default();
         p.http = p.socks5;
         assert!(p.validate().unwrap_err().contains("不能相同"));
         // api 自定义合法 / 冲突
-        let mut p = Ports::default();
-        p.api = 21073;
+        let mut p = Ports { api: 21073, ..Default::default() };
         assert!(p.validate().is_ok());
         p.api = 20170;
         assert!(p.validate().is_err());

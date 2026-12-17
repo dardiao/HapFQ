@@ -481,9 +481,7 @@ mod tests {
         assert_eq!(peer["preSharedKey"], "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=");
         assert!(ob.get("streamSettings").is_none(), "WG 不挂 streamSettings");
         // mux/TFO 设置不落到 WG（UDP 隧道无意义）
-        let mut setting = Setting::default();
-        setting.mux_on = "yes".into();
-        setting.tcp_fast_open = "yes".into();
+        let setting = Setting { mux_on: "yes".into(), tcp_fast_open: "yes".into(), ..Default::default() };
         let v = generate_xray(&wg_node(), &setting, &Ports::default(), &parse_rules(DEFAULT_RULES).unwrap(), &[]).unwrap();
         let proxy = &v["outbounds"][0];
         assert_eq!(proxy["protocol"], "wireguard");
@@ -493,8 +491,7 @@ mod tests {
 
     #[test]
     fn inbounds_and_rules_shape() {
-        let mut setting = Setting::default();
-        setting.pac_mode = "rules".into();
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let ra = parse_rules(DEFAULT_RULES).unwrap();
         // 自定义端口：三个入站跟随 Ports 设置值（api 入站仍走内部端口）
         let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
@@ -671,8 +668,7 @@ mod tests {
     fn preset_modes_and_dns_modes_shape() {
         let rules = parse_rules(DEFAULT_RULES).unwrap();
         // blacklist 预设：境外走 proxy、默认直连（兜底 network 规则）
-        let mut s = Setting::default();
-        s.pac_mode = "blacklist".into();
+        let mut s = Setting { pac_mode: "blacklist".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         let rs = v["routing"]["rules"].as_array().unwrap();
         assert!(rs.iter().any(|r| r["outboundTag"] == "proxy" && r["domain"][0] == "geosite:geolocation-!cn"));
@@ -694,8 +690,7 @@ mod tests {
         let v = generate_xray(&sample(), &Setting::default(), &Ports::default(), &rules, &[]).unwrap();
         assert!(v.get("dns").is_none());
         // DNS remote：国内域名走 223.5.5.5，其余 1.1.1.1 DoH（IP 形式免引导解析），dns 带 tag 供路由引用
-        let mut s = Setting::default();
-        s.dns_mode = "remote".into();
+        let mut s = Setting { dns_mode: "remote".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["dns"]["tag"], "hapfq-dns");
         assert_eq!(v["dns"]["servers"][0]["address"], "223.5.5.5");
@@ -707,9 +702,7 @@ mod tests {
         assert!(v.get("dns").is_none());
 
         // DNS hosts：remote/custom 注入 dns.hosts；system 写 hosts+localhost；hijack=no 不写
-        let mut s = Setting::default();
-        s.dns_mode = "remote".into();
-        s.dns_hosts = "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into();
+        let mut s = Setting { dns_mode: "remote".into(), dns_hosts: "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["dns"]["hosts"]["example.com"][0], "1.2.3.4");
         assert_eq!(v["dns"]["hosts"]["example.com"][1], "5.6.7.8");
@@ -734,9 +727,7 @@ mod tests {
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert!(v.get("dns").is_none());
         // DNS custom：IP 与 DoH 逐条写入，非法条目过滤；空回退默认
-        let mut s = Setting::default();
-        s.dns_mode = "custom".into();
-        s.dns_servers = "119.29.29.29, https://dns.google/dns-query, bad entry".into();
+        let mut s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29, https://dns.google/dns-query, bad entry".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["dns"]["servers"][0], "119.29.29.29");
         assert_eq!(v["dns"]["servers"][1], "https://dns.google/dns-query");
@@ -753,8 +744,7 @@ mod tests {
     #[test]
     fn gfwlist_uses_downloaded_rules_text() {
         // GFWList 更新把下载清单写进 rules_text：生成必须用清单而不是预设文本
-        let mut s = Setting::default();
-        s.pac_mode = "gfwlist".into();
+        let s = Setting { pac_mode: "gfwlist".into(), ..Default::default() };
         let downloaded = parse_rules("suffix:example-gfw.com -> proxy\ndefault -> direct\n").unwrap();
         let v = generate_xray(&sample(), &s, &Ports::default(), &downloaded, &[]).unwrap();
         let rs = v["routing"]["rules"].as_array().unwrap();
@@ -777,8 +767,7 @@ mod tests {
     #[test]
     fn remote_dns_routes_doh_via_proxy() {
         let rules = parse_rules(DEFAULT_RULES).unwrap();
-        let mut s = Setting::default();
-        s.dns_mode = "remote".into();
+        let mut s = Setting { dns_mode: "remote".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["dns"]["tag"], "hapfq-dns");
         assert_eq!(v["dns"]["servers"][1], "https://1.1.1.1/dns-query");
@@ -821,8 +810,7 @@ mod tests {
             assert_eq!(ib["listen"], "127.0.0.1");
         }
         // 开：局域网共享（api 入站恒为 127.0.0.1，不参与共享）
-        let mut s = Setting::default();
-        s.port_sharing = true;
+        let s = Setting { port_sharing: true, ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         for ib in v["inbounds"].as_array().unwrap() {
             if ib["tag"] == "api" { continue; }
@@ -844,9 +832,7 @@ mod tests {
         let v = generate_xray(&sample(), &Setting::default(), &Ports::default(), &rules, &[]).unwrap();
         assert!(v["outbounds"][0].get("mux").is_none());
         // 开：proxy 有 mux，direct/block 没有
-        let mut s = Setting::default();
-        s.mux_on = "yes".into();
-        s.mux = 16;
+        let mut s = Setting { mux_on: "yes".into(), mux: 16, ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["outbounds"][0]["mux"]["enabled"], true);
         assert_eq!(v["outbounds"][0]["mux"]["concurrency"], 16);
@@ -872,8 +858,7 @@ mod tests {
     fn mux_skipped_for_vision_flow() {
         // mux 与 xtls-rprx-vision 不兼容：带 vision 的节点即使开 mux 也不写
         let node = crate::parse_link("vless://u1@1.2.3.4:443?flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&pbk=PK&sid=01&type=tcp#R").unwrap();
-        let mut s = Setting::default();
-        s.mux_on = "yes".into();
+        let s = Setting { mux_on: "yes".into(), ..Default::default() };
         let v = generate_xray(&node, &s, &Ports::default(), &parse_rules(DEFAULT_RULES).unwrap(), &[]).unwrap();
         assert!(v["outbounds"][0].get("mux").is_none());
     }
@@ -885,8 +870,7 @@ mod tests {
         let v = generate_xray(&sample(), &Setting::default(), &Ports::default(), &rules, &[]).unwrap();
         assert!(v["outbounds"][0]["streamSettings"].get("sockopt").is_none());
         // yes：streamSettings.sockopt.tcpFastOpen=true
-        let mut s = Setting::default();
-        s.tcp_fast_open = "yes".into();
+        let s = Setting { tcp_fast_open: "yes".into(), ..Default::default() };
         let v = generate_xray(&sample(), &s, &Ports::default(), &rules, &[]).unwrap();
         assert_eq!(v["outbounds"][0]["streamSettings"]["sockopt"]["tcpFastOpen"], true);
         assert!(v["outbounds"][1].get("streamSettings").is_none(), "direct 不动");

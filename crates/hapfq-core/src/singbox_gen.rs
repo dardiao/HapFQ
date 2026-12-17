@@ -895,6 +895,9 @@ pub fn generate_singbox_tun_chain(
         },
         "inbounds": [tun_inbound_excluding(exclude_cidrs)],
         "outbounds": chain_outbounds,
+        // clash_api 供连接页取 TUN 层逐连接字节（与 Xray access 事件匹配合并）；
+        // 流量历史采样仍走 Xray StatsService（TrafficSource::Xray），不会双计
+        "experimental": experimental_block(),
         "route": {
             "rules": rules,
             "rule_set": ruleset_entries(rules_dir, &rs),
@@ -1024,8 +1027,7 @@ mod tests {
     #[test]
     fn whitelist_route_and_dns() {
         let dir = rules_dir_with(&[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_GFW]);
-        let mut s = Setting::default();
-        s.dns_mode = "remote".into();
+        let s = Setting { dns_mode: "remote".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         let route = &v["route"];
         assert_eq!(route["final"], "proxy");
@@ -1044,8 +1046,7 @@ mod tests {
     #[test]
     fn dns_hosts_server_and_rule() {
         let dir = rules_dir_with(&[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_GFW]);
-        let mut s = Setting::default();
-        s.dns_hosts = "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into();
+        let s = Setting { dns_hosts: "example.com=1.2.3.4,5.6.7.8\nnas.home=192.168.1.10".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         // hosts server 在最前，predefined 带两条映射
         assert_eq!(v["dns"]["servers"][0]["type"], "hosts");
@@ -1092,9 +1093,7 @@ mod tests {
         assert_eq!(v["dns"]["servers"][0]["type"], "local");
         assert_eq!(v["dns"]["final"], "dns-local");
         // custom：首条 IP → dns-local udp，第二条 DoH → dns-remote https 经 proxy
-        let mut s = Setting::default();
-        s.dns_mode = "custom".into();
-        s.dns_servers = "119.29.29.29, https://dns.google/dns-query".into();
+        let mut s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29, https://dns.google/dns-query".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert_eq!(v["dns"]["servers"][0]["type"], "udp");
         assert_eq!(v["dns"]["servers"][0]["server"], "119.29.29.29");
@@ -1112,8 +1111,7 @@ mod tests {
         assert_eq!(v["dns"]["servers"][0]["server"], "223.5.5.5");
         assert_eq!(v["dns"]["servers"][1]["type"], "tcp");
         // blacklist 预设：geolocation-!cn 映射 geosite-gfw → proxy，其余 direct
-        let mut s = Setting::default();
-        s.pac_mode = "blacklist".into();
+        let mut s = Setting { pac_mode: "blacklist".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["rule_set"] == "geosite-gfw" && r["outbound"] == "proxy"));
@@ -1125,10 +1123,7 @@ mod tests {
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &custom, &[]).unwrap();
         assert!(v["route"]["rules"].as_array().unwrap().iter().any(|r| r["rule_set"] == "geosite-gfw" && r["outbound"] == "proxy"));
         // TUN 链式 custom：dns-local 用首选服务器；hijack 关时 DNS 直连不劫持
-        let mut s = Setting::default();
-        s.dns_mode = "custom".into();
-        s.dns_servers = "119.29.29.29, 223.5.5.5".into();
-        s.dns_hijack = "no".into();
+        let s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29, 223.5.5.5".into(), dns_hijack: "no".into(), ..Default::default() };
         let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
         let local = v["dns"]["servers"].as_array().unwrap().iter().find(|x| x["tag"] == "dns-local").unwrap();
         assert_eq!(local["server"], "119.29.29.29");
@@ -1154,8 +1149,7 @@ mod tests {
         }
         assert_eq!(pn["outbound"], "direct");
         // TUN 链式 remote：dns-remote 为 DoH
-        let mut s = Setting::default();
-        s.dns_mode = "remote".into();
+        let s = Setting { dns_mode: "remote".into(), ..Default::default() };
         let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
         let remote = v["dns"]["servers"].as_array().unwrap().iter().find(|x| x["tag"] == "dns-remote").unwrap();
         assert_eq!(remote["type"], "https");
@@ -1171,8 +1165,7 @@ mod tests {
         assert_eq!(v["route"]["final"], "proxy");
         assert_eq!(v["dns"]["rules"].as_array().unwrap().len(), 0);
         // gfwlist 缺 geosite-gfw：final 降级 proxy，不生成引用缺失规则集的规则
-        let mut s = Setting::default();
-        s.pac_mode = "gfwlist".into();
+        let mut s = Setting { pac_mode: "gfwlist".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert_eq!(v["route"]["final"], "proxy");
         // gfwlist 有规则集：gfw→proxy，其余 direct
@@ -1209,8 +1202,7 @@ mod tests {
     fn gfwlist_text_rules_reach_route_and_tun_chain() {
         // GFWList 下载清单在 rules_text 里：route_block 与 TUN chain 都必须用清单而不是预设
         let dir = rules_dir_tagged("gfwlist-text", &[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_GFW]);
-        let mut s = Setting::default();
-        s.pac_mode = "gfwlist".into();
+        let s = Setting { pac_mode: "gfwlist".into(), ..Default::default() };
         let downloaded = crate::rules::parse_rules("suffix:example-gfw.com -> proxy\ndefault -> direct\n").unwrap();
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &downloaded, &[]).unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
@@ -1236,8 +1228,7 @@ mod tests {
     fn gfwlist_text_geosite_gfw_degrades_without_ruleset() {
         // GFWList 文本含 geosite:gfw 但 geosite-gfw 规则集不可用：降级国内直连 + 其余代理
         let dir = rules_dir_tagged("gfwlist-degrade", &[RULESET_GEOSITE_CN, RULESET_GEOIP_CN]);
-        let mut s = Setting::default();
-        s.pac_mode = "gfwlist".into();
+        let s = Setting { pac_mode: "gfwlist".into(), ..Default::default() };
         let text = crate::rules::parse_rules("geosite:gfw -> proxy\nsuffix:example-gfw.com -> proxy\ndefault -> direct\n").unwrap();
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &text, &[]).unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
@@ -1324,8 +1315,7 @@ mod tests {
     #[test]
     fn custom_rules_translate_to_singbox() {
         let dir = rules_dir_with(&[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_GFW]);
-        let mut setting = Setting::default();
-        setting.pac_mode = "rules".into();
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let rules = crate::rules::parse_rules(
             "suffix:cn -> direct\ngeoip:private -> direct\ngeosite:gfw -> proxy\nkeyword:ads -> block\nport:8000-9000 -> office\ngeosite:category-ads-all -> block\ndefault -> direct\n",
         )
@@ -1407,8 +1397,7 @@ mod tests {
     fn log_level_validated() {
         let dir = rules_dir_with(&[]);
         // 合法值透传
-        let mut s = Setting::default();
-        s.log_level = "debug".into();
+        let mut s = Setting { log_level: "debug".into(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert_eq!(v["log"]["level"], "debug");
         // 非法值回退 info（sing-box 不认会拒收整份配置）
@@ -1431,9 +1420,10 @@ mod tests {
         assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
         let v = generate_singbox_auto(&[anytls_node()], &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
-        // TUN 链式不带 clash_api：链式流量在 Xray 侧统计，避免双计
+        // TUN 链式带 clash_api：连接页取 TUN 层逐连接字节与 Xray access 事件合并；
+        // 流量历史仍走 Xray StatsService 采样，不双计
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
-        assert!(v.get("experimental").is_none());
+        assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
         // hysteria2/tuic（QUIC）不得带 utls：sing-box 拨号时以 unsupported usage for uTLS 拒绝
         let hy2 = Node { protocol: Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, credential: "pw".into(), sni: "example.com".into(), ..Default::default() };
         let ob = outbound_json(&hy2, "proxy").unwrap();
@@ -1464,9 +1454,7 @@ mod tests {
         assert_eq!(rules[0]["action"], "sniff");
         assert_eq!(rules[0]["inbound"][2], "rule-http");
         // port_sharing 开 → 0.0.0.0；嗅探串清空 → 无 sniff 动作
-        let mut s = Setting::default();
-        s.port_sharing = true;
-        s.inbound_sniffing = String::new();
+        let s = Setting { port_sharing: true, inbound_sniffing: String::new(), ..Default::default() };
         let v = generate_singbox(&anytls_node(), &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         for ib in v["inbounds"].as_array().unwrap() {
             assert_eq!(ib["listen"], "0.0.0.0");
@@ -1487,8 +1475,7 @@ mod tests {
         let v = generate_singbox(&vless, &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert!(v["outbounds"][0].get("tcp_fast_open").is_none());
         // yes：代理 outbound 写，direct/block 不写
-        let mut s = Setting::default();
-        s.tcp_fast_open = "yes".into();
+        let s = Setting { tcp_fast_open: "yes".into(), ..Default::default() };
         let v = generate_singbox(&vless, &s, &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
         assert_eq!(v["outbounds"][0]["tcp_fast_open"], true);
         assert!(v["outbounds"][1].get("tcp_fast_open").is_none());
@@ -1506,8 +1493,7 @@ mod tests {
     #[test]
     fn tun_chain_exclude_processes_appended() {
         let dir = std::path::Path::new("/nonexistent-rules");
-        let mut s = Setting::default();
-        s.tun_exclude_processes = "WeChat, QQ,,WeChat, xray ".into();
+        let s = Setting { tun_exclude_processes: "WeChat, QQ,,WeChat, xray ".into(), ..Default::default() };
         let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], dir, &Rules::default(), &[]);
         let rules = v["route"]["rules"].as_array().unwrap();
         let pnames: Vec<&str> = rules[2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();

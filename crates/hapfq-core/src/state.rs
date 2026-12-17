@@ -641,7 +641,18 @@ pub fn db_path() -> PathBuf {
 
 fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
     std::fs::create_dir_all(dir)?;
+    // 数据目录含订阅 token 与节点凭据：unix 下收紧权限（目录 0700、库文件 0600）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let conn = rusqlite::Connection::open(dir.join("hapfq.db"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir.join("hapfq.db"), std::fs::Permissions::from_mode(0o600));
+    }
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;

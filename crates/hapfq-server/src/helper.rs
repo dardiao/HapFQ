@@ -41,13 +41,14 @@ fn helper_dir() -> PathBuf {
     {
         // Windows：%ProgramData%\HapFQ（安装器创建并给 Users 修改权限，守护以普通用户写配置、SYSTEM 的 tun-run 读）
         let base = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
-        return PathBuf::from(base).join("HapFQ");
+        PathBuf::from(base).join("HapFQ")
     }
     #[cfg(not(target_os = "windows"))]
     PathBuf::from("/var/root/hapfq-helper")
 }
 
 /// 把裸 OS 错误翻译成用户能照做的指引
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn exec_hint(e: &std::io::Error) -> String {
     #[cfg(target_os = "macos")]
     {
@@ -199,6 +200,7 @@ fn run_dns_relay(sock: UdpSocket, upstream: SocketAddr, stop: Arc<AtomicBool>) {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct GatewayRuntime {
     dns_stop: Arc<AtomicBool>,
     dns_thread: Option<std::thread::JoinHandle<()>>,
@@ -233,6 +235,7 @@ fn forwarding_key() -> &'static str {
 }
 
 /// 解析 sysctl 输出里的转发值：`sysctl -n key` 只回 "1"；`sysctl key` 回 "key: 1" / "key = 1"
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn parse_sysctl_forwarding(out: &str) -> Option<bool> {
     let v = out.trim().rsplit([':', '=']).next()?.trim();
     match v {
@@ -272,11 +275,13 @@ fn set_forwarding(on: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 struct HelperState {
     child: Option<Child>,
     gateway: Option<GatewayRuntime>,
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 impl HelperState {
     fn running(&mut self) -> bool {
         match &mut self.child {
@@ -426,6 +431,7 @@ impl HelperState {
 /// installer 以忽略 SIGTERM 的方式脱离启动：postinstall 会 bootout 本 helper，
 /// 若 installer 随 helper 一起被终止，安装会半途而废。日志写 helper 目录 update.log；
 /// 安装结果由守护/页面探活新守护版本判定，这里只负责把 installer 拉起来。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn run_pkg_installer(pkg: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -453,6 +459,7 @@ fn run_pkg_installer(pkg: &str) -> Result<(), String> {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
     let mut st = state.lock().unwrap();
     match req.get("cmd").and_then(|v| v.as_str()) {
@@ -471,6 +478,8 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
             let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             if on {
                 let lan_ip = req.get("lanIp").and_then(|v| v.as_str()).unwrap_or("");
+                #[cfg(target_os = "windows")]
+                let _ = lan_ip; // Windows 网关走计划任务通道，不用 lan_ip
                 #[cfg(not(target_os = "windows"))]
                 match st.gateway_on(lan_ip) {
                     Ok(g) => json!({"ok": true, "gateway": g}),
@@ -505,6 +514,7 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn serve_stream<S: Read + Write>(stream: S, state: Arc<Mutex<HelperState>>) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -520,6 +530,7 @@ fn serve_stream<S: Read + Write>(stream: S, state: Arc<Mutex<HelperState>>) {
 }
 
 /// helper 主循环（由 `hapfq tun-helper` 子命令进入，以管理员权限运行）。
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 pub fn run_helper() -> anyhow::Result<()> {
     let state = Arc::new(Mutex::new(HelperState { child: None, gateway: None }));
     #[cfg(unix)]
@@ -567,6 +578,7 @@ pub fn run_watchdog(singbox_pid: &str, helper_pid: &str) {
 
 // ---------- 守护进程侧客户端 ----------
 
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 fn call(req: Value) -> Result<Value, String> {
     #[cfg(target_os = "windows")]
     {
@@ -636,6 +648,7 @@ fn win_gateway_state_path() -> PathBuf {
 }
 
 /// 解析 `netsh interface ipv4 show interfaces`：每行 Idx Met MTU 状态 名称（名称可含空格）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_netsh_interfaces(out: &str) -> Vec<(u32, String)> {
     let mut v = Vec::new();
     for line in out.lines() {
@@ -653,6 +666,7 @@ fn parse_netsh_interfaces(out: &str) -> Vec<(u32, String)> {
 }
 
 /// 解析 `netsh interface ipv4 show interface <idx>` 的转发状态（英文/中文 Windows 都认）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_netsh_forwarding(out: &str) -> Option<bool> {
     for line in out.lines() {
         let lower = line.to_lowercase();
@@ -1254,6 +1268,7 @@ pub fn run_update_run() -> anyhow::Result<()> {
     }
 }
 
+#[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 pub fn installed() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -1312,6 +1327,7 @@ pub fn stop() -> Result<(), String> {
 }
 
 /// helper 支持的扩展命令列表（status 的 caps 字段）；旧版 helper 无此字段返回空
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn caps() -> Vec<String> {
     status_full()
         .and_then(|v| v.get("caps").and_then(|c| c.as_array()).cloned())
@@ -1320,6 +1336,7 @@ pub fn caps() -> Vec<String> {
 }
 
 /// macOS 在线更新：请 helper 以 root 运行 installer 安装已下载校验好的 .pkg
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn update(pkg: &str) -> Result<(), String> {
     let v = call(json!({"cmd": "update", "pkg": pkg}))?;
     if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {

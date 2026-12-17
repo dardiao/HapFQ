@@ -30,6 +30,19 @@ pub fn parse_release_assets(release: &Value) -> Vec<ReleaseAsset> {
         .collect()
 }
 
+/// 资产文件名净化：只接受纯文件名（无路径分隔、无 ..、非空、长度合理），
+/// 防 GitHub API 被污染时用 ../../ 之类名字穿越 updates/ 落盘
+pub fn sanitize_asset_name(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() || n.len() > 128 {
+        return None;
+    }
+    if n.contains('/') || n.contains('\\') || n.contains("..") || n.contains('\0') {
+        return None;
+    }
+    Some(n.to_string())
+}
+
 /// 按平台/架构选安装资产：macOS 选对应架构的 .pkg，Windows 选 setup.exe。
 /// arch 传 std::env::consts::ARCH（aarch64/x86_64）；资产名里的架构写法是 arm64/x86_64。
 pub fn select_asset(assets: &[ReleaseAsset], os: &str, arch: &str) -> Option<ReleaseAsset> {
@@ -205,6 +218,16 @@ pub fn validate_installer_path(path: &Path, ext: &str, override_dir: Option<&Pat
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sanitize_asset_name_rejects_traversal() {
+        assert_eq!(sanitize_asset_name("HapFQ-2.3.4-macos-arm64.pkg").as_deref(), Some("HapFQ-2.3.4-macos-arm64.pkg"));
+        assert!(sanitize_asset_name("../../macos-arm64.pkg").is_none());
+        assert!(sanitize_asset_name("a/b.pkg").is_none());
+        assert!(sanitize_asset_name("a\\b.pkg").is_none());
+        assert!(sanitize_asset_name("").is_none());
+        assert!(sanitize_asset_name("..pkg").is_none());
+    }
 
     fn sample_release() -> Value {
         json!({

@@ -140,7 +140,7 @@ body{padding-bottom:46px;overflow-x:hidden}
 .sb .cselbtn:hover{background:#f8fafc;border-color:#94a3b8}
 .sb .cselmenu{background:#ffffff;border-color:#e2e8f0}
 .sb .cselmenu button{color:#1e293b}
-.sb .cselmenu button:hover{background:#1e293b}
+.sb .cselmenu button:hover{background:#eef4ff}
 .sb .cselmenu button.on{color:#93c5fd}
 .autostrip{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
 .autostrip button{display:inline-flex;align-items:center;gap:6px;background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;border-radius:999px;padding:0 12px;height:28px;font-size:12.5px;cursor:pointer}
@@ -155,6 +155,7 @@ body{padding-bottom:46px;overflow-x:hidden}
 .coreswitch .track{width:44px;height:24px;border-radius:999px;background:#cbd5e1;position:relative;transition:background .2s;flex:none}
 .coreswitch .knob{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,23,42,.3);transition:left .2s}
 .st-ok{color:var(--ok);font-weight:600}
+.histRangeBtn.primary{background:#2563eb;color:#fff;border-color:#2563eb}
 .st-bad{color:var(--bad);font-weight:600}
 .st-info{color:var(--accent)}
 .st-warn{color:var(--warn);font-weight:600}
@@ -215,22 +216,22 @@ input,textarea{max-width:100%}
 <div class="card importcard"><div class="cardhead"><h3>导入</h3><span style="flex:1"></span><button class="chevbtn" id="importToggle" onclick="toggleImport()" title="折叠/展开"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button></div><div id="importBody">
 <textarea id="importText" placeholder="粘贴订阅链接或节点链接（可多行）"></textarea>
 <p class="row"><select id="importKind" style="width:auto"><option value="">自动识别</option><option value="subscription">订阅链接</option><option value="server">节点链接</option></select>
-<button onclick="doImport()">导入</button>
+<button onclick="withBusy(this,doImport)">导入</button>
 <button class="ghost" onclick="document.getElementById('qrFile').click()">二维码图片导入</button>
 <input type="file" id="qrFile" accept="image/png,image/jpeg,image/*" style="display:none" onchange="doImportQr(this)">
 <span class="muted" id="importMsg"></span></p></div></div>
 <div class="subtabs" id="subTabs"></div>
 <div class="toolbar">
-<input type="search" id="search" placeholder="搜索节点（名称 / 地址）" oninput="renderNodes()">
+<input type="search" id="search" placeholder="搜索节点（名称 / 地址）" oninput="debounceRenderNodes()">
 <select id="sortSel" onchange="renderNodes()"><option value="default">默认排序</option><option value="latency">按延迟（快→慢）</option><option value="name">按名称</option></select>
 <label class="muted"><input type="checkbox" id="hideTimeout" style="width:auto" onchange="renderNodes()"> 隐藏超时节点</label>
 <span style="flex:1"></span>
-<button onclick="pingAll('http')">全部真测速</button> <button class="ghost" onclick="pingAll('tcp')">全部 TCPing</button>
+<button onclick="withBusy(this,()=>pingAll('http'))">全部真测速</button> <button class="ghost" onclick="withBusy(this,()=>pingAll('tcp'))">全部 TCPing</button>
 <span class="muted" id="pingMsg"></span></div>
 <div class="subtools" id="subTools"></div>
-<div id="groups"></div>
+<div id="groups"><div class="card"><div class="empty">正在读取节点…</div></div></div>
 <div id="logPanel"><div class="row"><strong style="font-size:13.5px">日志</strong>
-<input id="logFilter" placeholder="过滤（关键字）" style="width:200px" oninput="loadLogs()">
+<input id="logFilter" placeholder="过滤（关键字）" style="width:200px" oninput="debounceLoadLogs()">
 <label class="muted"><input type="checkbox" id="logAuto" style="width:auto" checked> 自动刷新</label>
 <label class="muted"><input type="checkbox" id="logScroll" style="width:auto" checked> 自动滚动</label>
 <button class="ghost sm" onclick="loadLogs()">刷新</button>
@@ -254,7 +255,7 @@ input,textarea{max-width:100%}
 <div class="card"><h3>当前连接</h3>
 <p class="row"><input id="connFilter" type="search" placeholder="过滤（目标 / 节点）" style="width:240px" oninput="renderConns()">
 <span class="muted" id="connSummary">读取中…</span></p>
-<div class="tablewrap" style="max-height:46vh"><table class="nodes"><thead><tr><th>源</th><th>目标</th><th>出口节点</th><th>上传</th><th>下载</th><th>开始时间</th></tr></thead>
+<div class="tablewrap" style="max-height:46vh"><table class="nodes" style="min-width:680px"><thead id="connHead"></thead>
 <tbody id="connBody"></tbody></table></div>
 <p class="row"><span class="muted" id="connNote"></span></p></div>
 <div class="card"><h3>流量统计</h3>
@@ -329,7 +330,7 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <div class="subpage hidden" data-subpage="system">
 <div class="card"><h3>局域网访问管理页面</h3>
 <p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
-<button class="ghost" onclick="restartDaemon()">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
+<button class="ghost" onclick="withBusy(this,restartDaemon)">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
 <p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
 <p class="row"><button onclick="saveAdvSettings()">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
@@ -380,8 +381,8 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="row"><span class="muted">立即更新分两步：先下载并校验安装包（核心保持运行，不会自动安装），下载完成后点「重启并安装」才开始安装；安装时核心与 TUN 会短暂关闭，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版（自动升级开启时每小时查），有新版时页面顶部会出现「新版本」徽章。</span></p></div>
 <div class="card"><h3>核心更新</h3>
 <p class="carddesc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
-<p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="updateCore('xray')">更新 Xray</button></p>
-<p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="updateCore('sing-box')">更新 sing-box</button>
+<p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="withBusy(this,()=>updateCore('xray'))">更新 Xray</button></p>
+<p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="withBusy(this,()=>updateCore('sing-box'))">更新 sing-box</button>
 <button class="ghost" onclick="loadCoreUpdates(true)">检查更新</button> <span class="muted" id="coreMsg"></span></p>
 <p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p></div>
 <div class="card"><h3>数据更新</h3>
@@ -434,7 +435,7 @@ function toast(msg,kind='info',ms){const t=document.createElement('div');
 let token=localStorage.getItem('hapfq_token')||'';
 let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
-async function api(path,opt={}){const r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},...opt});const j=await r.json();
+async function api(path,opt={}){let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},...opt});}catch(e){throw new Error('连不上守护（页面或守护可能正在重启），稍后重试');}let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
  if(r.status===401){if(path==='login'||path==='account')throw new Error(j.error||'登录失败');
   token='';localStorage.removeItem('hapfq_token');$('app').classList.add('hidden');$('loginCard').classList.remove('hidden');throw new Error('登录已失效，请重新登录');}
  if(!j.ok)throw new Error(j.error||'error');return j.data;}
@@ -455,7 +456,7 @@ function autoExitText(){const cs=connInfo();if(!cs||!(cs.locator||'').startsWith
 let curTab='all';let latDesc=false;let importOpen=true;
 const TOUR=[
  {sel:'.importcard',title:'一、导入节点',text:'把机场订阅链接或节点链接粘贴到这里，点「导入」。也可以用二维码图片导入。'},
- {sel:'tr.autorow',fallback:'.tablewrap',title:'二、选自动选最快',text:'点这一行「自动选最快」，程序会实时探测候选节点、自动用当前最快的出口。也可以点任意单个节点固定使用。'},
+ {sel:'.autostrip button, tr.autorow',fallback:'.tablewrap',title:'二、选自动选最快',text:'点这一行「自动选最快」，程序会实时探测候选节点、自动用当前最快的出口。也可以点任意单个节点固定使用。'},
  {sel:'.coreswitch',title:'三、打开核心开关',text:'打开顶部的核心开关，代理核心开始运行。关掉它会一步关掉核心、TUN 和系统代理。'},
  {sel:'#sbTunBtn',selEnd:'#sbRuleMode',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'在底部状态栏二选一：开 TUN 让全机流量走代理，或开系统代理（规则/全局）。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
 let tourIdx=0;
@@ -474,7 +475,8 @@ function tourShow(){const s=TOUR[tourIdx];let el=document.querySelector(s.sel);i
   const tip=$('tourTip');const tw=300;let left=Math.min(Math.max(12,r.left),window.innerWidth-tw-12);
   let top=r.bottom+14;if(top+190>window.innerHeight)top=Math.max(12,r.top-190);
   tip.style.left=left+'px';tip.style.top=top+'px';},320);}
-function switchTab(name){document.querySelectorAll('#tabNav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
+let curMainTab='nodes';
+function switchTab(name){curMainTab=name;document.querySelectorAll('#tabNav button').forEach(x=>x.classList.toggle('active',x.dataset.tab===name));
  ['nodes','rules','traffic','settings','update'].forEach(t=>$('page-'+t).classList.toggle('hidden',t!==name));
  // 状态栏只在节点页显示（其余页面用不着）；隐藏时同步收回底部预留高度
  const sb=$('statusBar');const showSb=name==='nodes';sb.style.display=showSb?'':'none';
@@ -586,7 +588,7 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  let rows='';
  if(curTab==='all'){rows+='<tr><td colspan="10" style="padding:8px 10px;background:#f8fafc"><div class="autostrip" style="margin:0">'+segs.map(sg=>`<button class="${conn===sg.autoLoc?'on':''}" onclick="connect('${sg.autoLoc}')" title="连接该组的自动选最快">${BOLT_SVG} ${esc(sg.title)} · 自动选最快（${sg.nodes.length} 个候选）${conn===sg.autoLoc?' · 已连接':''}</button>`).join('')+'</div></td></tr>';
   const all=[];segs.forEach(sg=>sg.nodes.forEach(n=>all.push([n,sg.title])));
-  const shownPairs=sortNodes(filterNodes(all.map(x=>x[0]))).map(n=>all.find(x=>x[0]===n));
+  const titleByNode=new Map(all);const shownPairs=sortNodes(filterNodes(all.map(x=>x[0]))).map(n=>[n,titleByNode.get(n)]);
   rows+=shownPairs.map(([n,t])=>nodeRow(n,conn,t)).join('');}
  else{const sg=segs.find(x=>x.key===curTab);const shown=sortNodes(filterNodes(sg.nodes));
   rows+=autoRow(sg,conn);rows+=shown.map(n=>nodeRow(n,conn,sg.title)).join('');}
@@ -603,29 +605,45 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  updateStatusBits(conn);
 }
 function updateStatusBits(conn){
- const curNode=findNode(conn||connInfo());
+ const curNode=findNode(conn||(connInfo()||{}).locator);
  const autoName=(stateData.connectedServer&&stateData.connectedServer[0]&&stateData.connectedServer[0].name)||'';
  const exitTxt=autoExitText();
  const curTxt=autoName?('当前节点：'+autoName+(exitTxt?' · '+exitTxt:'')):(curNode?('当前节点：'+curNode.name):'未连接节点');
  $('sbNode').textContent=curTxt;$('sbNode').title=curTxt;
- const pill=$('corePill');pill.textContent=stateData.running?'核心运行中':'核心未运行';pill.className='pill'+(stateData.running?' on':'');const sw=$('coreSwitch');if(sw&&!sw.disabled)sw.checked=!!stateData.running;
+ const pill=$('corePill');const sw=$('coreSwitch');
+ if(stateData.restoring){pill.textContent='恢复中：'+(stateData.restoreStage||'正在恢复…');pill.className='pill';if(sw){sw.disabled=false;sw.checked=true;}}
+ else{pill.textContent=stateData.running?'核心运行中':'核心未运行';pill.className='pill'+(stateData.running?' on':'');if(sw){sw.disabled=false;sw.checked=!!stateData.running;}}
 }
 // 状态轮询：外部变化（rescue 停核、核心异常退出）也要反映到页面；运行状态翻转时全量刷新
 let lastRunning=null;
 let pollCount=0;
+let pollInFlight=false;
 async function pollStatus(){
- if(!token)return;
- pollCount++;if(pollCount%6===0)loadVersion();
+ if(!token||pollInFlight)return;pollInFlight=true;
+ try{await pollStatusInner();}finally{pollInFlight=false;}}
+async function pollStatusInner(){
+ pollCount++;if(pollCount%6===0||bootReloadPending)loadVersion();
+ if(document.hidden)return; // 页面不可见时只保 boot 自愈探测，跳过状态刷新省电省流量
  try{
   const d=await api('state');
   const was=lastRunning;lastRunning=!!d.running;
   stateData=d;renderRescueEntry(d.rescueEntry);
   if(was!==null&&was!==lastRunning){refresh();return;}
   updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();loadPorts();
- }catch(e){}
+ }catch(e){daemonDownUI();}
+}
+// 守护不可达（装包/重启窗口）：明示「守护重启中」，不保留旧状态误导用户
+function daemonDownUI(){
+ const pill=$('corePill');if(pill){pill.textContent='守护重启中…';pill.className='pill';}
+ const sb=$('sbTunBtn');if(sb){sb.textContent='守护重启中';sb.classList.remove('on','retrying');sb.title='守护正在重启/更新，状态恢复后自动刷新';}
+ const ts=$('tunState');if(ts)ts.textContent='守护重启中…';
 }
 setInterval(pollStatus,5000);
 let logOpen=true;
+async function withBusy(btn,fn){if(!btn)return fn();if(btn.disabled)return;btn.disabled=true;try{return await fn();}finally{btn.disabled=false;}}
+// 输入防抖：500 节点时逐键全量重绘会卡，停键 150ms 后再渲染
+let renderNodesTimer=null;function debounceRenderNodes(){clearTimeout(renderNodesTimer);renderNodesTimer=setTimeout(renderNodes,150);}
+let loadLogsTimer=null;function debounceLoadLogs(){clearTimeout(loadLogsTimer);loadLogsTimer=setTimeout(loadLogs,300);}
 if(/Win/.test(navigator.platform||navigator.userAgent)){$('rescueCmd').textContent='"C:\\Program Files\\HapFQ\\hapfq.exe" rescue';}
 function copyRescue(){const t=$('rescueCmd').textContent;const done=()=>{$('rescueMsg').textContent='已复制';};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(done).catch(()=>{$('rescueMsg').textContent='复制失败，请手动选中复制';});}else{const r=document.createRange();r.selectNodeContents($('rescueCmd'));const sel=getSelection();sel.removeAllRanges();sel.addRange(r);try{document.execCommand('copy');done();}catch(e){$('rescueMsg').textContent='已选中，按 ⌘C 复制';}}}
 // 桌面紧急恢复入口状态（守护自检自愈）：缺失/过期时指向 /Applications 保底入口并给下载按钮
@@ -660,9 +678,25 @@ async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
  try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:on?v:($('sysproxyMode').value||'rule')})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
 async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderNodes();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
+// 页面自愈：守护更新/重启后 bootId 变化，说明内存里跑的可能是旧前端 JS，
+// 自动刷新一次拿新页面（同 bootId 只刷一次防循环；更新安装流程进行中不抢刷，
+// 等它收尾后 loadVersion 再触发；焦点在表单字段时延迟到失焦后，避免丢未保存输入）。
+let pageBootId='';let bootReloadPending=false;
+function maybeBootReload(newBoot){
+ if(!newBoot)return;
+ if(!pageBootId){pageBootId=newBoot;return;}
+ if(newBoot===pageBootId){bootReloadPending=false;return;}
+ try{if(sessionStorage.getItem('hapfq_reloaded_boot')===newBoot){pageBootId=newBoot;bootReloadPending=false;return;}}catch(e){}
+ if(selfUpdPoll){bootReloadPending=true;return;}
+ const ae=document.activeElement;
+ if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName)){bootReloadPending=true;return;}
+ if((typeof rulesDirty!=='undefined'&&rulesDirty)||(typeof subAutoDirty!=='undefined'&&subAutoDirty)){bootReloadPending=true;return;}
+ try{sessionStorage.setItem('hapfq_reloaded_boot',newBoot);sessionStorage.setItem('hapfq_tab',curMainTab||'nodes');}catch(e){}
+ location.reload();
+}
 async function loadVersion(){try{const d=await api('version');$('verPill').textContent='v'+(d.version||'');
  const b=$('updBadge');if(b){if(d.updateReady){b.textContent='新版本 v'+d.updateReadyVersion+' 已下载，点击重启并安装';b.href='#';b.onclick=e=>{e.preventDefault();switchTab('update');};b.classList.remove('hidden');}else if(d.updateAvailable&&d.latestVersion){b.textContent='新版本 v'+d.latestVersion;b.href='#';b.onclick=e=>{e.preventDefault();switchTab('update');};b.classList.remove('hidden');}else b.classList.add('hidden');}
- serverAllowLanUi=d.allowLanUi;envOverrideFlag=!!d.envOverride;if(d.bootId)lastBootId=d.bootId;
+ serverAllowLanUi=d.allowLanUi;envOverrideFlag=!!d.envOverride;if(d.bootId){lastBootId=d.bootId;maybeBootReload(d.bootId);}
  const ls=$('lanUiState');if(ls)ls.textContent='当前监听 '+d.bindAddr+(d.envOverride?'（由 HAPFQ_ADDR 环境变量决定，改设置不生效）':d.restartNeeded?'（设置已改，重启守护后生效）':'');
  return d;}catch(e){return null;}}
 async function fetchVersionTimeout(ms){const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),ms||2500);try{const r=await fetch('/api/version',{headers:{Authorization:'Bearer '+token},signal:ctl.signal});const j=await r.json();if(!j.ok)throw new Error(j.error||'error');return j.data;}finally{clearTimeout(to);}}
@@ -713,7 +747,7 @@ function renderSelfUpdate(d){
  return su;
 }
 async function loadAppUpdate(){try{const d=await api('update/status');const el=$('appUpdVer');if(!el)return;
- el.textContent='当前 v'+d.current+(d.checking?' · 检查中…':d.latest?(' · 最新 v'+d.latest+(d.updateAvailable?'（可更新）':'（已是最新）')):' · 最新版未查到')+(d.asset?(' · 安装包 '+fmtBytes(d.asset.size)):'')+(d.checkedAt?(' · 检查于 '+fmtTs(d.checkedAt)):'')+(d.lastError&&!d.checking?(' · 上次检查失败：'+d.lastError):'');
+ el.textContent='当前 v'+d.current+(d.checking?' · 检查中…':d.localAhead?(' · 本地版高于已发布 v'+d.latest):d.latest?(' · 最新 v'+d.latest+(d.updateAvailable?'（可更新）':'（已是最新）')):' · 最新版未查到')+(d.asset?(' · 安装包 '+fmtBytes(d.asset.size)):'')+(d.checkedAt?(' · 检查于 '+fmtTs(d.checkedAt)):'')+(d.lastError&&!d.checking?(' · 上次检查失败：'+d.lastError):'');
  const btn=$('appUpdCheckBtn');if(btn)btn.disabled=!!d.checking;
  const su=renderSelfUpdate(d);
  const au=$('autoUpdSel');if(au&&document.activeElement!==au){au.value=d.autoUpdateDownload?'true':'false';syncCselLabels();}
@@ -823,15 +857,15 @@ function enhanceSelects(){document.querySelectorAll('select:not([data-csel])').f
  document.addEventListener('click',e=>{if(!e.target.closest('.cselwrap'))closeCselMenus()});}
 
 function closeOpsMenus(){document.querySelectorAll('.opsmenu.open').forEach(m=>m.classList.remove('open'))}
-function toggleOpsMenu(btn){const box=btn.closest('.opsmenu');const was=box.classList.contains('open');closeOpsMenus();closeCselMenus();if(was)return;box.classList.add('open');const menu=box.querySelector('.menu');const r=btn.getBoundingClientRect();menu.style.position='fixed';menu.style.right='auto';menu.style.left=Math.max(8,r.right-140)+'px';const mh=menu.offsetHeight||220;menu.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px'}
+function toggleOpsMenu(btn){const box=btn.closest('.opsmenu');const was=box.classList.contains('open');closeOpsMenus();closeCselMenus();if(was)return;box.classList.add('open');const menu=box.querySelector('.menu');const r=btn.getBoundingClientRect();menu.style.position='fixed';menu.style.right='auto';menu.style.left=Math.max(8,Math.min(r.right-140,innerWidth-170))+'px';const mh=menu.offsetHeight||220;menu.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px'}
 document.addEventListener('click',e=>{if(!e.target.closest('.opsmenu'))closeOpsMenus()});
 document.addEventListener('DOMContentLoaded',()=>{enhanceSelects();$('rulesText').addEventListener('input',()=>{rulesDirty=true;});$('advDnsMode').addEventListener('change',syncDnsCustomVis);syncDnsCustomVis();});
 async function connect(loc){const wasRunning=stateData&&stateData.running;const t=toast(wasRunning?'切换节点中…':'正在连接…');try{await api('connect',{method:'POST',body:JSON.stringify({locator:loc})});
  if(wasRunning){await api('core',{method:'POST',body:'{}'});t.update('已切换节点','ok');}else{t.update('已连接，打开顶部核心开关开始','ok');}
  refresh();}catch(e){t.update('连接失败：'+e.message,'err');refresh();}}
-async function delNode(loc){if(!confirm('删除 '+loc+'？'))return;try{await api('nodes',{method:'DELETE',body:JSON.stringify({locator:loc})});toast('已删除 '+loc,'ok');}catch(e){toast('删除失败：'+e.message,'err')}refresh();}
+async function delNode(loc){let label=loc;const sm=/^sub:(\d+)$/.exec(loc);if(sm){const sb=(stateData.subscriptions||[])[+sm[1]-1];if(sb)label='订阅「'+(sb.remarks||sb.host||loc)+'」及其全部节点';}else{const nd=findNode(loc);if(nd)label='节点「'+nd.name+'」';}if(!confirm('删除 '+label+'？'))return;try{await api('nodes',{method:'DELETE',body:JSON.stringify({locator:loc})});toast('已删除 '+loc,'ok');}catch(e){toast('删除失败：'+e.message,'err')}refresh();}
 async function moveNewToCurGroup(before){const gm=/^grp:(\d+)$/.exec(curTab||'');if(!gm||+gm[1]===0)return;const gname=(stateData.manualGroups||[])[+gm[1]-1];if(!gname)return;await refresh();const after=(stateData.servers||[]).length;for(let i=before;i<after;i++){try{await api('groups',{method:'POST',body:JSON.stringify({action:'move',locator:'server:'+(i+1),group:gname})});}catch(e){}}}
-async function doImport(){const t=$('importText').value.trim();if(!t)return;const kind=$('importKind').value;
+async function doImport(){const t=$('importText').value.trim();if(!t){toast('先粘贴订阅链接或节点链接再导入','err');return;}const kind=$('importKind').value;
  const before=(stateData.servers||[]).length;
  try{const d=await api('nodes/import',{method:'POST',body:JSON.stringify(kind?{url:t,kind}:{url:t})});
   let msg=`导入成功 ${d.imported??''} 个`;if(d.deduped)msg+=`，去重去掉 ${d.deduped} 个重复节点`;if(d.filtered)msg+=`，过滤去掉 ${d.filtered} 个`;if(d.skippedCount)msg+=`，跳过 ${d.skippedCount} 条：`+(d.skipped||[]).slice(0,3).join('；');if(d.cleaned)msg+=`，清理假节点 ${d.cleaned} 个`;
@@ -850,15 +884,15 @@ async function filterSub(idx){const s=(stateData.subscriptions||[])[idx-1];if(!s
  const t=toast('正在保存过滤设置…');try{const d=await api('subscriptions/filter',{method:'PUT',body:JSON.stringify({subscriptionId:idx,include:inc.trim(),exclude:exc.trim()})});
  if(d.filterWarning)t.update(d.filterWarning,'err',12000);else t.update(d.filtered?`过滤已生效：去掉 ${d.filtered} 个，剩 ${d.remaining} 个`:'过滤已保存，当前节点全部保留','ok');}catch(e){t.update('过滤设置失败：'+e.message,'err')}refresh();}
 async function updateAllSubs(){$('subMsg').textContent='更新中…';try{const d=await api('subscriptions/update-all',{method:'POST',body:'{}'});$('subMsg').textContent=d.results.map(r=>r.ok?`成功 ${r.nodes} 个节点`:'失败：'+r.error).join('；');}catch(e){$('subMsg').textContent=e.message}refresh();}
-async function coreToggle(el){el.disabled=true;try{if(el.checked){await startCore();}else{await stopCore();}}finally{el.disabled=false;refresh();}}
+async function coreToggle(el){el.disabled=true;try{if(el.checked){await startCore();}else{if(stateData&&stateData.restoring)toast('恢复期间停核心：TUN 偏好保留，下次开核心将连 TUN 一起开启','ok');await stopCore();}}finally{el.disabled=false;refresh();}}
 function toggleAvatarMenu(e){e.stopPropagation();$('avatarMenu').classList.toggle('open');}
 document.addEventListener('click',()=>{const m=$('avatarMenu');if(m)m.classList.remove('open');});
 async function startCore(){const t=toast('正在启动核心…');try{await api('core',{method:'POST',body:'{}'});t.update('核心已启动','ok');}catch(e){t.update('启动失败：'+e.message,'err')}refresh();}
-async function stopCore(){const wasTun=tunState&&(tunState.running||tunState.enabled);const t=toast('正在停止核心…');try{await api('core',{method:'DELETE'});t.update(wasTun?'核心已停止，TUN 已关闭':'核心已停止','ok');}catch(e){t.update('停止失败：'+e.message,'err')}refresh();}
+async function stopCore(){const wasTun=tunState&&(tunState.running||tunState.enabled);const t=toast('正在停止核心…');try{await api('core',{method:'DELETE'});t.update(wasTun?'核心已停止，TUN 状态已保存（下次启动核心时自动恢复）':'核心已停止','ok');}catch(e){t.update('停止失败：'+e.message,'err')}refresh();}
 let sysproxyOn=false;
 let tunState={enabled:false,installed:false,running:false};
 async function loadTun(){try{tunState=await api('tun');
- let ts=!tunState.installed?'辅助服务未安装':tunState.running?'运行中（全机代理）':tunState.enabled?'已开启（核心启动时生效）':'已关闭';
+ let ts=!tunState.installed?'辅助服务未安装':tunState.running?'运行中（全机代理）':tunState.enabled?((stateData&&stateData.restoring)?'恢复中：TUN 已开启，守护正在恢复（当前未运行）':'已开启但未运行（核心启动时生效）'):'已关闭';
  if(tunState.running&&tunState.externalProxyOn)ts+='；注意：其他软件的系统代理（'+(tunState.externalProxyServer||'')+'）也开着，浏览器会双重代理，建议在该软件里关闭系统代理';
  if(tunState.installed&&tunState.helperOutdated)ts+='；辅助服务是旧版本'+(tunState.helperVersion?'（'+tunState.helperVersion+'）':'')+'，点「重新安装」更新到当前版本'+(tunState.running?'（先停核心再装，装完重新启动核心）':'');
  $('tunState').textContent=ts;
@@ -866,25 +900,28 @@ async function loadTun(){try{tunState=await api('tun');
  ib.textContent=tunState.installed?'重新安装 TUN 辅助服务（更新到当前版本）':'安装 TUN 辅助服务';
  const b=$('tunBtn');b.classList.toggle('hidden',!tunState.installed);
  b.textContent=tunState.enabled?'关闭 TUN':'开启 TUN';
- const sb=$('sbTunBtn');const rt=tunState.retry||{};const recovering=!!rt.recovering;
- sb.textContent=!tunState.installed?'TUN 未安装':tunState.running?'TUN 运行中':recovering?('TUN 恢复重试中（第 '+rt.attempts+' 次）'):tunState.enabled?'TUN 已开启':'TUN 已关闭';
- sb.classList.toggle('on',!!(tunState.running||tunState.enabled));sb.classList.toggle('retrying',recovering);
- sb.title=recovering?('最近失败：'+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后。点此按钮可关闭 TUN 停止重试'):'';
+ const sb=$('sbTunBtn');const rt=tunState.retry||{};const recovering=!!rt.recovering;const restoring=!!(stateData&&stateData.restoring);
+ // TUN 三态：真运行=绿；偏好开但未运行（恢复中/重试中/待核心启动）=黄；关=灰。
+ // 偏好开不再冒充运行中——装包恢复窗口里 sing-box 已停、开关却显示「开」是误导根源。
+ sb.textContent=!tunState.installed?'TUN 未安装':tunState.running?'TUN 运行中':restoring?'TUN 恢复中…':recovering?('TUN 恢复重试中（第 '+rt.attempts+' 次）'):tunState.enabled?'TUN 待启动':'TUN 已关闭';
+ sb.classList.toggle('on',!!tunState.running);sb.classList.toggle('retrying',!!(tunState.enabled&&!tunState.running));
+ sb.title=tunState.running?'TUN 真运行中（全机流量走代理）':recovering?('最近失败：'+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后。点此按钮可关闭 TUN 停止重试'):tunState.enabled?'TUN 已开启但当前未运行：核心启动/恢复后自动开启':'';
  const ri=$('tunRetryInfo');if(ri){ri.classList.toggle('hidden',!recovering);if(recovering)ri.textContent='TUN 自动恢复重试中（已失败 '+rt.attempts+' 次）：最近失败 '+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后，连续失败会整轮重启核心兜底。守护日志：~/.hapfq/daemon.log';}
  updateGwChip(!!tunState.gatewayActive,tunState.gatewayLanIp||'');
- if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){$('tunState').textContent=e.message;}}
+ if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){daemonDownUI();}}
 async function installTun(){const t=toast('正在安装 TUN 辅助服务…');
  const poll=setInterval(async()=>{try{const d=await api('tun');if(d.installStep)t.setText('正在安装 TUN 辅助服务：'+d.installStep);}catch(e){}},2000);
  try{await api('tun/install',{method:'POST',body:'{}'});clearInterval(poll);t.update('辅助服务已安装','ok');}catch(e){clearInterval(poll);t.update('安装失败：'+e.message,'err',12000);}loadTun();}
-async function toggleTun(){const on=!tunState.enabled;const t=toast(on?'正在开启 TUN…':'正在关闭 TUN…');try{await api('tun',{method:'POST',body:JSON.stringify({on})});t.update(on?'TUN 已开启':'TUN 已关闭','ok');}catch(e){t.update('TUN 操作失败：'+e.message,'err');}loadTun();loadSysProxy();refresh();}
+async function toggleTun(){const tb=$('tunBtn'),sb=$('sbTunBtn');if(tb&&tb.disabled)return;if(tb)tb.disabled=true;if(sb)sb.disabled=true;const on=!tunState.enabled;const t=toast(on?'正在开启 TUN…':'正在关闭 TUN…');try{await api('tun',{method:'POST',body:JSON.stringify({on})});t.update(on?'TUN 已开启':'TUN 已关闭','ok');}catch(e){t.update('TUN 操作失败：'+e.message,'err');}finally{if(tb)tb.disabled=false;if(sb)sb.disabled=false;}loadTun();loadSysProxy();refresh();}
 async function loadSysProxy(){try{const d=await api('sysproxy');sysproxyOn=!!(d.on??d.enabled);
  if(d.mode)$('sysproxyMode').value=d.mode;
  $('sysproxyState').textContent=!d.supported?'当前系统不支持':sysproxyOn?('已开启（'+(d.mode==='rule'?'规则模式':'全局模式')+'）'):d.externalOn?('其他软件已开启系统代理（'+(d.externalServer||'')+'），HapFQ 未开启'):'未开启';
  $('sysproxyBtn').textContent=sysproxyOn?'关闭系统代理':'开启系统代理';
  $('sbSysMode').value=sysproxyOn?(d.mode==='global'?'global':'rule'):'off';syncCselLabels();}catch(e){$('sysproxyState').textContent=e.message}}
 async function toggleSysProxy(){const on=!sysproxyOn;const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…');try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:$('sysproxyMode').value})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
-async function loadSubAuto(){try{const s=await api('settings');$('subAutoMode').value=s.subscriptionAutoUpdateMode||'autoUpdate';$('subAutoInterval').value=String(s.subscriptionAutoUpdateIntervalHour||24);syncCselLabels();}catch(e){}}
-async function saveSubAuto(){try{const s=await api('settings');s.subscriptionAutoUpdateMode=$('subAutoMode').value;s.subscriptionAutoUpdateIntervalHour=+$('subAutoInterval').value;await api('settings',{method:'PUT',body:JSON.stringify(s)});$('subMsg').textContent='已保存';toast('设置已保存','ok');}catch(e){$('subMsg').textContent=e.message}}
+let subAutoDirty=false;
+async function loadSubAuto(){if(subAutoDirty)return;try{const s=await api('settings');$('subAutoMode').value=s.subscriptionAutoUpdateMode||'autoUpdate';$('subAutoInterval').value=String(s.subscriptionAutoUpdateIntervalHour||24);syncCselLabels();}catch(e){}}
+async function saveSubAuto(){try{const s=await api('settings');s.subscriptionAutoUpdateMode=$('subAutoMode').value;s.subscriptionAutoUpdateIntervalHour=+$('subAutoInterval').value;await api('settings',{method:'PUT',body:JSON.stringify(s)});subAutoDirty=false;$('subMsg').textContent='已保存';toast('设置已保存','ok');}catch(e){$('subMsg').textContent=e.message}}
 let advLoaded=false;
 async function loadAdvSettings(){try{const s=await api('settings');
  $('advLogLevel').value=s.logLevel||'info';$('advProbeUrl').value=s.nodeProbeUrl||'';
@@ -949,6 +986,7 @@ function fmtTs(ts){return ts?new Date(ts*1000).toLocaleString():'尚未更新';}
 let rulesDirty=false;
 function applyRulesMeta(r,forceFill){curMode=r.mode||'whitelist';
  const ta=$('rulesText');
+ if(forceFill&&rulesDirty&&ta.value!==(r.rules||'')){if(!confirm('分流规则有未保存的修改，继续将丢弃这些修改。继续？'))return;}
  if(forceFill||(!rulesDirty&&document.activeElement!==ta)){ta.value=r.rules||'';rulesDirty=false;}
  document.querySelectorAll('.presetBtn').forEach(b=>b.classList.toggle('on',b.dataset.mode===curMode));
  $('gfwRow').style.display=curMode==='gfwlist'?'':'none';
@@ -1002,11 +1040,11 @@ async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('co
 async function updateCore(core){const t=toast('正在下载 '+core+' 最新版…');try{const d=await api('core/update',{method:'POST',body:JSON.stringify({core})});let msg=core+' 已更新到 '+d.version;if(d.tunHelperNote)msg+='。'+d.tunHelperNote;t.update(msg,'ok',d.tunHelperNote?9000:undefined);}catch(e){t.update(core+' 更新失败：'+e.message,'err')}loadCoreUpdates();refresh();}
 async function loadLogs(){try{const d=await api('logs');const pre=$('logs');let lines=[...(d.lines||[]),...(d.coreLines||[]).map(l=>'[core] '+l)];
  const q=($('logFilter').value||'').trim().toLowerCase();if(q)lines=lines.filter(l=>l.toLowerCase().includes(q));
- pre.textContent=lines.join('\n');if($('logScroll').checked)pre.scrollTop=pre.scrollHeight;}catch(e){}}
-setInterval(()=>{if(token&&$('logAuto').checked)loadLogs();},5000);
+ pre.textContent=lines.length?lines.join('\n'):'（暂无日志）';if($('logScroll').checked)pre.scrollTop=pre.scrollHeight;}catch(e){}}
+setInterval(()=>{if(token&&!document.hidden&&$('logAuto').checked)loadLogs();},5000);
 // 自动组运行中时每 15 秒轻量刷新状态，让「当前出口」跟上 observatory 探测（不刷分流规则/日志，不打扰编辑）
 function fmtBytes(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(1)+' MB';return (b/1073741824).toFixed(2)+' GB'}
-async function pollTraffic(){try{const t=await api('traffic');const sb=$('sbTraffic');if(sb)sb.textContent=t.running?('↑ '+fmtBytes(t.upRate)+'/s ↓ '+fmtBytes(t.downRate)+'/s · 本次 ↑'+fmtBytes(t.up)+' ↓'+fmtBytes(t.down)):('累计 ↑'+fmtBytes(t.totalUp)+' ↓'+fmtBytes(t.totalDown));}catch(e){}}
+async function pollTraffic(){if(!token||document.hidden)return;try{const t=await api('traffic');const sb=$('sbTraffic');if(sb)sb.textContent=t.running?('↑ '+fmtBytes(t.upRate)+'/s ↓ '+fmtBytes(t.downRate)+'/s · 本次 ↑'+fmtBytes(t.up)+' ↓'+fmtBytes(t.down)):('累计 ↑'+fmtBytes(t.totalUp)+' ↓'+fmtBytes(t.totalDown));}catch(e){}}
 // ---------- 网关模式 ----------
 let gwState={enabled:false,active:false};
 async function loadGateway(){try{const d=await api('gateway');gwState=d;
@@ -1024,7 +1062,8 @@ async function loadGateway(){try{const d=await api('gateway');gwState=d;
 function updateGwChip(active,ip){const chip=$('sbGateway');if(!chip)return;
  if(active){chip.textContent='网关 '+(ip||'');chip.classList.remove('hidden');}
  else chip.classList.add('hidden');}
-async function toggleGateway(){const on=!gwState.active;
+async function toggleGateway(){const gb=$('gwBtn');if(gb&&gb.disabled)return;if(gb)gb.disabled=true;try{await toggleGatewayInner();}finally{if(gb)gb.disabled=false;}}
+async function toggleGatewayInner(){const on=!gwState.active;
  if(on&&!confirm('开启网关模式后，局域网其他设备把网关和 DNS 填成本机 IP 即可经 HapFQ 出网。系统 IP 转发会被打开，关闭网关/TUN/核心时自动恢复。仅限可信局域网。继续？'))return;
  const t=toast(on?'正在开启网关模式…':'正在关闭网关模式…');
  try{await api('gateway',{method:'POST',body:JSON.stringify({on})});t.update(on?'网关模式已开启':'网关模式已关闭','ok');}
@@ -1034,15 +1073,23 @@ async function toggleGateway(){const on=!gwState.active;
 let connTimer=null;let connData=null;let histRange='today';
 function startConnPoll(){stopConnPoll();loadConns();connTimer=setInterval(loadConns,2000);}
 function stopConnPoll(){if(connTimer){clearInterval(connTimer);connTimer=null;}}
-async function loadConns(){try{connData=await api('connections');renderConns();}catch(e){}}
+async function loadConns(){if(document.hidden)return;try{connData=await api('connections');renderConns();}catch(e){}}
 function fmtConnTime(s){if(!s)return '';const d=new Date(s);if(!isNaN(d))return d.toLocaleTimeString();return s;}
+function fmtDuration(secs){secs=Math.max(0,Math.floor(secs||0));if(secs<60)return secs+'s';if(secs<3600)return Math.floor(secs/60)+'m'+String(secs%60).padStart(2,'0')+'s';return Math.floor(secs/3600)+'h'+String(Math.floor(secs%3600/60)).padStart(2,'0')+'m';}
+function connDuration(c){if(c.startTs)return fmtDuration(Date.now()/1000-c.startTs);if(c.durationSecs!=null)return fmtDuration(c.durationSecs);const d=new Date(c.start);if(!isNaN(d))return fmtDuration((Date.now()-d.getTime())/1000);return '—';}
+function connShowBytes(d){return !!d&&(d.mode==='singbox'||d.tunBytesAvailable);}
+function connColumns(mode,tunBytes){return (mode==='singbox'||tunBytes)?['源','目标','出口节点','上传','下载','时长','开始时间']:['源','目标','出口节点','时长','开始时间'];}
 function renderConns(){const tb=$('connBody');if(!tb||!connData)return;
  const q=($('connFilter').value||'').trim().toLowerCase();
- const list=(connData.connections||[]).filter(c=>!q||(c.target||'').toLowerCase().includes(q)||(c.node||'').toLowerCase().includes(q));
+ const list=(connData.connections||[]).filter(c=>!q||(c.target||'').toLowerCase().includes(q)||(c.domain||'').toLowerCase().includes(q)||(c.node||'').toLowerCase().includes(q));
  $('connSummary').textContent=(connData.mode==='xray'?'最近连接事件 ':'当前连接 ')+(connData.total||0)+' 条 · ↑ '+fmtBytes(connData.upRate||0)+'/s ↓ '+fmtBytes(connData.downRate||0)+'/s'+(q?' · 过滤后 '+list.length+' 条':'');
  $('connNote').textContent=connData.note||'';
- if(!list.length){tb.innerHTML='<tr><td colspan="6" class="muted">暂无连接</td></tr>';return;}
- tb.innerHTML=list.map(c=>'<tr><td>'+esc(c.source||'—')+'</td><td>'+esc(c.target||'')+(c.status==='rejected'?' <span class="lat bad">已拒绝</span>':'')+'</td><td>'+esc(c.node||c.outbound||'')+'</td><td>'+(c.up==null?'—':fmtBytes(c.up))+'</td><td>'+(c.down==null?'—':fmtBytes(c.down))+'</td><td>'+esc(fmtConnTime(c.start))+'</td></tr>').join('');}
+ const cols=connColumns(connData.mode,connData.tunBytesAvailable);
+ const head=$('connHead');if(head)head.innerHTML='<tr>'+cols.map(h=>'<th>'+h+'</th>').join('')+'</tr>';
+ if(!list.length){tb.innerHTML='<tr><td colspan="'+cols.length+'" class="muted">暂无连接</td></tr>';return;}
+ const sb=connShowBytes(connData);
+ tb.innerHTML=list.map(c=>{const tgt=c.targetIp?'<span title="IP: '+esc(c.targetIp)+'">'+esc(c.target||'')+'</span>':esc(c.target||'');
+  return '<tr><td>'+esc(c.source||'—')+'</td><td>'+tgt+(c.status==='rejected'?' <span class="lat bad">已拒绝</span>':'')+'</td><td>'+esc(c.node||c.outbound||'')+'</td>'+(sb?'<td>'+(c.up==null?'—':fmtBytes(c.up))+'</td><td>'+(c.down==null?'—':fmtBytes(c.down))+'</td>':'')+'<td>'+connDuration(c)+'</td><td>'+esc(fmtConnTime(c.start))+'</td></tr>';}).join('');}
 async function loadHistory(range){histRange=range;
  document.querySelectorAll('.histRangeBtn').forEach(b=>b.classList.toggle('primary',b.dataset.range===range));
  try{const off=-new Date().getTimezoneOffset();
@@ -1085,11 +1132,11 @@ function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,
   ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
 async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();URL.revokeObjectURL(a.href);toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
-async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});toast('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){toast('恢复失败：'+e.message,'err')}}
-setInterval(async()=>{if(!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
- try{stateData=await api('state');renderNodes();}catch(e){}},15000);
+async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!confirm('恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。继续？'))return;const t=toast('正在恢复备份…');try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
+setInterval(async()=>{if(document.hidden||!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
+ try{const nd=await api('state');const sig=JSON.stringify([nd.connectedServer,(nd.servers||[]).map(x=>[x.latency,x.tcpLatency,x.exit]),(nd.subscriptions||[]).map(x=>(x.nodes||[]).map(y=>[y.latency,y.tcpLatency,y.exit]))]);if(sig!==window.__nodeSig){window.__nodeSig=sig;stateData=nd;if(!document.querySelector('.opsmenu.open'))renderNodes();}}catch(e){}},15000);
 function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.offsetHeight;document.body.style.paddingBottom=(h+10)+'px';$('toasts').style.bottom=(h+10)+'px';fitTableSoon();}
 if(window.ResizeObserver)new ResizeObserver(syncBarHeight).observe($('statusBar'));
 window.addEventListener('resize',syncBarHeight);syncBarHeight();
-if(token){showApp();loadVersion();refresh();}else{$('loginCard').classList.remove('hidden');}
+if(token){showApp();loadVersion();refresh();try{const t=sessionStorage.getItem('hapfq_tab');if(t){sessionStorage.removeItem('hapfq_tab');if(t!=='nodes')switchTab(t);}}catch(e){}}else{$('loginCard').classList.remove('hidden');}
 </script></body></html>

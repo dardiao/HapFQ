@@ -145,7 +145,7 @@ pub fn probe_host(url: &str) -> Option<String> {
 /// 全败时区分归因：探测域名本机解析都失败 → DNS 问题；解析正常但流量不通 → 捕获/转发问题。
 pub async fn probe_tun_traffic_window(primary_url: &str, window: Duration) -> Result<(), String> {
     let deadline = Instant::now() + window;
-    let mut last_err = String::new();
+    let mut last_err: String;
     loop {
         match probe_urls_dual(None, primary_url, Duration::from_secs(3), 1, Duration::ZERO).await {
             Ok(()) => return Ok(()),

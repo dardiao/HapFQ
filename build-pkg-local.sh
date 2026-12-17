@@ -28,31 +28,58 @@ cargo test
 echo "== [2/5] cargo build --release =="
 cargo build --release
 
-echo "== [3/5] 准备核心（优先复用 ~/.hapfq 里已有的，缺了再下载）=="
+echo "== [3/5] 准备核心（复用顺序：~/.hapfq -> /usr/local/hapfq 已装 payload -> 下载）=="
 cp rules/*.srs "$STAGE/rules/"
 cp target/release/hapfq "$STAGE/hapfq"
 strip "$STAGE/hapfq" || true
 for f in xray geoip.dat geosite.dat sing-box juicity-client; do
-  if [ -f "$HOME/.hapfq/$f" ]; then cp "$HOME/.hapfq/$f" "$STAGE/$f"; echo "复用 ~/.hapfq/$f"; fi
+  if [ -f "$HOME/.hapfq/$f" ]; then
+    cp "$HOME/.hapfq/$f" "$STAGE/$f"; echo "复用 ~/.hapfq/$f"
+  elif [ -f "/usr/local/hapfq/$f" ]; then
+    cp "/usr/local/hapfq/$f" "$STAGE/$f"; echo "复用 /usr/local/hapfq/$f（已装 payload）"
+  fi
 done
+# 下载统一走 HTTP/1.1 + 重试：GitHub 直连偶发 HTTP/2 PROTOCOL_ERROR 中途断流（2026-12-17 真机实证）
+fetch() { # fetch <url> <dest> <名称> <手动放置路径提示>
+  if curl -fL --http1.1 --retry 3 --retry-delay 2 -o "$2" "$1"; then return 0; fi
+  echo "下载 $3 失败：$1" >&2
+  echo "兜底：手动下载该文件放到 $4 后重跑本脚本（脚本会优先复用）；或打开 HapFQ 核心/TUN 后重试。" >&2
+  return 1
+}
 if [ ! -f "$STAGE/xray" ]; then
   echo "下载 Xray v26.11.9 ..."
-  curl -fL -o "$WORK/xray.zip" "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$XRAY_ASSET"
-  curl -fL -o "$WORK/xray.zip.dgst" "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$XRAY_ASSET.dgst"
+  fetch "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$XRAY_ASSET" "$WORK/xray.zip" "Xray" "~/.hapfq/xray（及 geoip.dat/geosite.dat）"
+  fetch "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/$XRAY_ASSET.dgst" "$WORK/xray.zip.dgst" "Xray 校验文件" "~/.hapfq/xray（及 geoip.dat/geosite.dat）"
   python3 -c "import hashlib,re,sys; exp=re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('$WORK/xray.zip.dgst').read()).group(1).lower(); got=hashlib.sha256(open('$WORK/xray.zip','rb').read()).hexdigest(); print('xray sha256', got); sys.exit(0 if got==exp else 'xray sha256 mismatch')"
   mkdir -p "$WORK/xrayx" && python3 -m zipfile -e "$WORK/xray.zip" "$WORK/xrayx"
   cp "$WORK/xrayx/xray" "$WORK/xrayx/geoip.dat" "$WORK/xrayx/geosite.dat" "$STAGE/"
 fi
 if [ ! -f "$STAGE/sing-box" ]; then
   echo "下载 sing-box v1.14.9 ..."
-  curl -fL -o "$WORK/singbox.tar.gz" "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/$SB_ASSET"
-  mkdir -p "$WORK/sbx" && tar -xzf "$WORK/singbox.tar.gz" -C "$WORK/sbx"
+  fetch "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/$SB_ASSET" "$WORK/singbox.tar.gz" "sing-box" "~/.hapfq/sing-box"
+  mkdir -p "$WORK/sbx"
+  if ! tar -xzf "$WORK/singbox.tar.gz" -C "$WORK/sbx"; then
+    echo "sing-box 压缩包解压失败（下载可能不完整）：手动下载 https://github.com/SagerNet/sing-box/releases/download/v1.14.9/$SB_ASSET 解压后把 sing-box 放到 ~/.hapfq/sing-box 再重跑本脚本。" >&2
+    exit 1
+  fi
   cp "$WORK"/sbx/*/sing-box "$STAGE/"
 fi
 if [ ! -f "$STAGE/juicity-client" ]; then
   echo "下载 juicity v0.5.0 ..."
-  curl -fL -o "$WORK/juicity.zip" "https://github.com/juicity/juicity/releases/download/v0.5.0/$JU_ASSET"
-  mkdir -p "$WORK/jux" && python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux"
+  JU_URL="https://github.com/juicity/juicity/releases/download/v0.5.0/$JU_ASSET"
+  # 断点续传：中途断流后重试从断点接着下；续传文件靠解压校验，坏了删掉全量重下一次
+  if ! curl -fL --http1.1 --retry 3 --retry-delay 2 -C - -o "$WORK/juicity.zip" "$JU_URL"; then
+    echo "下载 juicity 失败：$JU_URL" >&2
+    echo "兜底：手动下载该文件解压后把 juicity-client 放到 ~/.hapfq/juicity-client 再重跑本脚本；或打开 HapFQ 核心/TUN 后重试。" >&2
+    exit 1
+  fi
+  mkdir -p "$WORK/jux"
+  if ! python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux" || [ ! -f "$WORK/jux/juicity-client" ]; then
+    echo "juicity 压缩包不完整（续传文件可能损坏），删除后全量重下一次 ..."
+    rm -f "$WORK/juicity.zip"; rm -rf "$WORK/jux"; mkdir -p "$WORK/jux"
+    fetch "$JU_URL" "$WORK/juicity.zip" "juicity" "~/.hapfq/juicity-client"
+    python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux"
+  fi
   cp "$WORK/jux/juicity-client" "$STAGE/"
 fi
 chmod +x "$STAGE/hapfq" "$STAGE/xray" "$STAGE/sing-box" "$STAGE/juicity-client"

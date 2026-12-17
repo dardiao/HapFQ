@@ -226,6 +226,234 @@ pub fn parse_xray_access_tail(text: &str, max: usize) -> Vec<AccessEntry> {
     out
 }
 
+/// 民用历日期 -> 自 epoch 起的天数（Howard Hinnant days-from-civil，纯整数无时区概念）
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 把年月日时分秒拼成「naive epoch 秒」（把墙钟当 UTC 算，只用于同源时间做差）
+pub fn civil_naive_epoch(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
+    days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
+}
+
+/// 解析 Xray access log 时间串 "2026/12/17 07:10:01" -> naive epoch 秒。
+/// Xray 用本机本地时间写日志、串里不带时区，所以只能得到 naive 值：
+/// 与日志文件 mtime 的真 epoch 对照即可还原真 epoch（见 access_age_secs）。
+pub fn parse_xray_time_naive_epoch(time: &str) -> Option<i64> {
+    let (date, clock) = time.split_once(' ')?;
+    let mut dit = date.split('/');
+    let y: i64 = dit.next()?.parse().ok()?;
+    let mo: i64 = dit.next()?.parse().ok()?;
+    let d: i64 = dit.next()?.parse().ok()?;
+    let mut cit = clock.split(':');
+    let h: i64 = cit.next()?.parse().ok()?;
+    let mi: i64 = cit.next()?.parse().ok()?;
+    let s: i64 = cit.next()?.parse().ok()?;
+    Some(civil_naive_epoch(y, mo, d, h, mi, s))
+}
+
+/// 解析 RFC3339 时间（如 sing-box clash 的 start "2026-12-17T07:10:01.123+08:00"）-> 真 epoch 秒
+pub fn parse_rfc3339_epoch(s: &str) -> Option<i64> {
+    let (date, rest) = s.split_once('T')?;
+    let mut dit = date.split('-');
+    let y: i64 = dit.next()?.parse().ok()?;
+    let mo: i64 = dit.next()?.parse().ok()?;
+    let d: i64 = dit.next()?.parse().ok()?;
+    // 时区后缀：Z 或 ±HH:MM；无后缀按 UTC 处理
+    let (clock, offset_secs) = if let Some(c) = rest.strip_suffix('Z') {
+        (c, 0i64)
+    } else if let Some(idx) = rest.rfind(['+', '-']) {
+        if idx == 0 {
+            return None;
+        }
+        let (c, off) = rest.split_at(idx);
+        let sign = if off.starts_with('-') { -1 } else { 1 };
+        let mut oit = off[1..].split(':');
+        let oh: i64 = oit.next()?.parse().ok()?;
+        let om: i64 = oit.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        (c, sign * (oh * 3600 + om * 60))
+    } else {
+        (rest, 0i64)
+    };
+    let clock = clock.split('.').next()?;
+    let mut cit = clock.split(':');
+    let h: i64 = cit.next()?.parse().ok()?;
+    let mi: i64 = cit.next()?.parse().ok()?;
+    let sec: i64 = cit.next()?.parse().ok()?;
+    Some(civil_naive_epoch(y, mo, d, h, mi, sec) - offset_secs)
+}
+
+/// Xray 连接事件的已持续秒数：entry 与日志尾最后一条事件同为 naive 本地时间，
+/// 差值与时区无关；再加上日志文件 mtime 到现在的真时间差，即得年龄（误差在秒级）。
+pub fn access_age_secs(entry_naive: i64, last_naive: i64, mtime_epoch: i64, now_epoch: i64) -> u64 {
+    let age = (last_naive - entry_naive) + (now_epoch - mtime_epoch);
+    age.max(0) as u64
+}
+
+/// 持续时长显示：<60s -> "12s"；<1h -> "3m05s"；>=1h -> "1h02m"（页面 JS 同规则）
+pub fn format_duration_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// 目标 host 是否是 IP 字面量（IPv4/IPv6，含方括号形）
+pub fn is_ip_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// 从 "host:port"（IPv6 为 "[..]:port"）拆出 (host, port)
+pub fn split_host_port(target: &str) -> (String, Option<u16>) {
+    if let Some(rest) = target.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+            return (host.to_string(), port);
+        }
+    }
+    match target.rsplit_once(':') {
+        Some((host, p)) => (host.to_string(), p.parse().ok()),
+        None => (target.to_string(), None),
+    }
+}
+
+/// core.log 里一条 [Info] 隧道日志的嗅探目标（access 行目标为 IP 时的域名来源）
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoTunnel {
+    pub naive_epoch: i64,
+    pub network: String,
+    pub domain: String,
+    pub port: u16,
+}
+
+/// 解析一行 Xray [Info] 日志：
+/// `2026/12/17 17:59:09.113361 [Info] [677704055] proxy/vmess/outbound: tunneling request to tcp:www.google.com:443 via host:443`
+pub fn parse_xray_info_tunnel_line(line: &str) -> Option<InfoTunnel> {
+    let line = line.trim();
+    if line.len() < 20 || line.as_bytes().get(4) != Some(&b'/') {
+        return None;
+    }
+    let naive_epoch = parse_xray_time_naive_epoch(line.get(..19)?)?;
+    let idx = line.find("tunneling request to ")?;
+    let rest = &line[idx + "tunneling request to ".len()..];
+    let dest = rest.split_whitespace().next()?;
+    let (network, target) = dest.split_once(':')?;
+    if network != "tcp" && network != "udp" {
+        return None;
+    }
+    let (host, port) = split_host_port(target);
+    if host.is_empty() || is_ip_host(&host) {
+        return None;
+    }
+    Some(InfoTunnel {
+        naive_epoch,
+        network: network.to_string(),
+        domain: host,
+        port: port?,
+    })
+}
+
+/// 为一条 access 事件找嗅探域名：同网络、同目标端口、时间差 ≤2 秒，
+/// 且候选域名唯一才采用（同秒多连接同端口时宁可保留 IP，不张冠李戴）。
+pub fn sniffed_domain_for(entry: &AccessEntry, infos: &[InfoTunnel]) -> Option<String> {
+    let entry_naive = parse_xray_time_naive_epoch(&entry.time)?;
+    let (_, port) = split_host_port(&entry.target);
+    let port = port?;
+    let mut found: Option<&str> = None;
+    for i in infos {
+        if i.network == entry.network && i.port == port && (i.naive_epoch - entry_naive).abs() <= 2 {
+            match found {
+                None => found = Some(&i.domain),
+                Some(d) if d != i.domain => return None,
+                _ => {}
+            }
+        }
+    }
+    found.map(|d| d.to_string())
+}
+
+/// TUN 层一条连接的字节（sing-box clash /connections 解析后的精简形）
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunConnBytes {
+    pub host: String,
+    pub port: Option<u16>,
+    pub start_ts: Option<i64>,
+    pub up: u64,
+    pub down: u64,
+}
+
+/// 一条 Xray access 事件的匹配键：hosts 含嗅探域名与 IP 两种形态（任一命中即可）
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessConnRef {
+    pub hosts: Vec<String>,
+    pub port: Option<u16>,
+    pub start_ts: Option<i64>,
+}
+
+fn norm_host(h: &str) -> String {
+    h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_lowercase()
+}
+
+/// 把 TUN 层逐连接字节匹配到 Xray access 事件：同端口、host 任一形态命中、
+/// 开始时间差在窗口内（两边时间都已知时）；同目标多条时按开始时间顺序逐条配对
+/// （access 按开始升序处理，每条取时间差最小的未用 TUN 连接）。
+/// 返回与 access 等长的 Vec，None 表示未匹配（字节未知，不编造）。
+pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes], window_secs: i64) -> Vec<Option<(u64, u64)>> {
+    let mut out: Vec<Option<(u64, u64)>> = vec![None; access.len()];
+    let mut used = vec![false; tun.len()];
+    let mut order: Vec<usize> = (0..access.len()).collect();
+    order.sort_by_key(|&i| access[i].start_ts.unwrap_or(i64::MAX));
+    for ai in order {
+        let a = &access[ai];
+        let a_hosts: Vec<String> = a.hosts.iter().map(|h| norm_host(h)).filter(|h| !h.is_empty()).collect();
+        if a_hosts.is_empty() {
+            continue;
+        }
+        let mut best: Option<(i64, usize)> = None;
+        for (ti, t) in tun.iter().enumerate() {
+            if used[ti] {
+                continue;
+            }
+            if let (Some(ap), Some(tp)) = (a.port, t.port) {
+                if ap != tp {
+                    continue;
+                }
+            }
+            if !a_hosts.contains(&norm_host(&t.host)) {
+                continue;
+            }
+            let dt = match (a.start_ts, t.start_ts) {
+                (Some(x), Some(y)) => {
+                    let d = (x - y).abs();
+                    if d > window_secs {
+                        continue;
+                    }
+                    d
+                }
+                _ => 0,
+            };
+            if best.map(|(bd, _)| dt < bd).unwrap_or(true) {
+                best = Some((dt, ti));
+            }
+        }
+        if let Some((_, ti)) = best {
+            used[ti] = true;
+            out[ai] = Some((tun[ti].up, tun[ti].down));
+        }
+    }
+    out
+}
+
 /// 一条流量采样行（落库 traffic_samples 的一行）
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrafficSample {
@@ -314,6 +542,41 @@ pub fn aggregate(samples: &[TrafficSample], range: HistoryRange, now: i64, utc_o
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn match_tun_bytes_pairs_in_time_order() {
+        // 同目标两条：按开始时间顺序配对，不串字节
+        let access = vec![
+            AccessConnRef { hosts: vec!["example.com".into()], port: Some(443), start_ts: Some(1000) },
+            AccessConnRef { hosts: vec!["example.com".into()], port: Some(443), start_ts: Some(1010) },
+        ];
+        let tun = vec![
+            TunConnBytes { host: "example.com".into(), port: Some(443), start_ts: Some(1011), up: 20, down: 200 },
+            TunConnBytes { host: "example.com".into(), port: Some(443), start_ts: Some(1001), up: 10, down: 100 },
+        ];
+        let m = match_tun_bytes(&access, &tun, 180);
+        assert_eq!(m[0], Some((10, 100)));
+        assert_eq!(m[1], Some((20, 200)));
+    }
+
+    #[test]
+    fn match_tun_bytes_window_and_domain_ip() {
+        // 时间窗外不配；域名 vs IP 靠 hosts 双形态命中；端口不同不配
+        let access = vec![
+            AccessConnRef { hosts: vec!["www.google.com".into(), "142.250.1.1".into()], port: Some(443), start_ts: Some(1000) },
+            AccessConnRef { hosts: vec!["a.com".into()], port: Some(443), start_ts: Some(1000) },
+            AccessConnRef { hosts: vec!["b.com".into()], port: Some(80), start_ts: Some(1000) },
+        ];
+        let tun = vec![
+            TunConnBytes { host: "142.250.1.1".into(), port: Some(443), start_ts: Some(1005), up: 1, down: 2 },
+            TunConnBytes { host: "a.com".into(), port: Some(443), start_ts: Some(2000), up: 3, down: 4 },
+            TunConnBytes { host: "b.com".into(), port: Some(443), start_ts: Some(1000), up: 5, down: 6 },
+        ];
+        let m = match_tun_bytes(&access, &tun, 180);
+        assert_eq!(m[0], Some((1, 2)));
+        assert_eq!(m[1], None);
+        assert_eq!(m[2], None);
+    }
 
     #[test]
     fn counter_delta_reset_and_baseline() {
@@ -406,6 +669,57 @@ mod tests {
         assert!(parse_xray_access_line("2026/12/17 07:10:04.123456 [Info] transport/internet: listening").is_none());
         assert!(parse_xray_access_line("garbage").is_none());
         assert!(parse_xray_access_line("").is_none());
+    }
+
+    #[test]
+    fn conn_time_and_duration() {
+        // naive epoch：2026-12-17 07:10:01 当 UTC 算 = 1797491401
+        assert_eq!(parse_xray_time_naive_epoch("2026/12/17 07:10:01"), Some(1797491401));
+        assert!(parse_xray_time_naive_epoch("garbage").is_none());
+        // RFC3339 带 +08:00：同一墙钟真 epoch 小 8 小时
+        assert_eq!(parse_rfc3339_epoch("2026-12-17T07:10:01.123+08:00"), Some(1797491401 - 8 * 3600));
+        assert_eq!(parse_rfc3339_epoch("2026-12-17T07:10:01Z"), Some(1797491401));
+        assert_eq!(parse_rfc3339_epoch("2026-12-17T07:10:01-05:00"), Some(1797491401 + 5 * 3600));
+        assert!(parse_rfc3339_epoch("").is_none());
+        // 年龄：事件比尾条早 90 秒，mtime 距今 5 秒 -> 95 秒；未来事件钳 0
+        assert_eq!(access_age_secs(1000, 1090, 5000, 5005), 95);
+        assert_eq!(access_age_secs(2000, 1090, 5000, 5005), 0);
+        // 时长格式与页面 JS 同规则
+        assert_eq!(format_duration_secs(0), "0s");
+        assert_eq!(format_duration_secs(12), "12s");
+        assert_eq!(format_duration_secs(185), "3m05s");
+        assert_eq!(format_duration_secs(3599), "59m59s");
+        assert_eq!(format_duration_secs(3720), "1h02m");
+        assert_eq!(format_duration_secs(90061), "25h01m");
+    }
+
+    #[test]
+    fn sniffed_domain_matching() {
+        assert!(is_ip_host("17.248.216.67"));
+        assert!(is_ip_host("[2403:300::1]"));
+        assert!(!is_ip_host("www.google.com"));
+        assert_eq!(split_host_port("www.google.com:443"), ("www.google.com".into(), Some(443)));
+        assert_eq!(split_host_port("[2403:300::1]:443"), ("2403:300::1".into(), Some(443)));
+        let info = parse_xray_info_tunnel_line(
+            "2026/12/17 17:59:09.113361 [Info] [677704055] proxy/vmess/outbound: tunneling request to tcp:www.google.com:443 via sapvpn.example:443",
+        )
+        .unwrap();
+        assert_eq!(info.domain, "www.google.com");
+        assert_eq!(info.port, 443);
+        assert_eq!(info.network, "tcp");
+        // 目标本身是 IP 的 info 行不算嗅探域名；普通行不误报
+        assert!(parse_xray_info_tunnel_line("2026/12/17 17:59:09 [Info] proxy: tunneling request to tcp:8.8.8.8:53 via x:53").is_none());
+        assert!(parse_xray_info_tunnel_line("2026/12/17 17:59:09 [Info] transport: listening").is_none());
+        let entry = parse_xray_access_line("2026/12/17 17:59:10 from 127.0.0.1:58794 accepted tcp:17.248.216.67:443 [socks -> proxy]").unwrap();
+        assert_eq!(sniffed_domain_for(&entry, std::slice::from_ref(&info)).as_deref(), Some("www.google.com"));
+        // 同窗出现第二个不同域名 -> 歧义，放弃
+        let info2 = InfoTunnel { domain: "other.example".into(), ..info.clone() };
+        assert!(sniffed_domain_for(&entry, &[info.clone(), info2]).is_none());
+        // 时间差超 2 秒 / 端口不同 -> 不匹配
+        let late = InfoTunnel { naive_epoch: info.naive_epoch + 10, ..info.clone() };
+        assert!(sniffed_domain_for(&entry, &[late]).is_none());
+        let other_port = InfoTunnel { port: 8443, ..info };
+        assert!(sniffed_domain_for(&entry, &[other_port]).is_none());
     }
 
     #[test]
