@@ -416,32 +416,22 @@ impl State {
     /// 返回 (节点 locator, 节点)。
     pub fn auto_candidates(&self, locator: &str) -> Vec<(String, Node)> {
         let parts: Vec<&str> = locator.split(':').collect();
-        let (nodes, mk): (Vec<(String, Node)>, ()) = match parts.as_slice() {
-            ["auto", "manual"] => (
-                self.servers.iter().enumerate().filter(|(_, n)| n.mgroup.is_empty()).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect(),
-                (),
-            ),
+        let nodes: Vec<(String, Node)> = match parts.as_slice() {
+            ["auto", "manual"] => self.servers.iter().enumerate().filter(|(_, n)| n.mgroup.is_empty()).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect(),
             ["auto", "grp", gid] => {
                 let Ok(gi) = gid.parse::<usize>() else { return Vec::new() };
                 let gname = if gi == 0 { String::new() } else { match self.manual_groups.get(gi - 1) { Some(g) => g.clone(), None => return Vec::new() } };
-                (
-                    self.servers.iter().enumerate().filter(|(_, n)| n.mgroup == gname).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect(),
-                    (),
-                )
+                self.servers.iter().enumerate().filter(|(_, n)| n.mgroup == gname).map(|(i, n)| (format!("server:{}", i + 1), n.clone())).collect()
             }
             ["auto", "sub", sid] => {
                 let Ok(si) = sid.parse::<usize>() else { return Vec::new() };
                 match self.subscriptions.get(si.wrapping_sub(1)) {
-                    Some(sub) => (
-                        sub.servers.iter().enumerate().map(|(i, n)| (format!("sub:{}:{}", si, i + 1), n.clone())).collect(),
-                        (),
-                    ),
+                    Some(sub) => sub.servers.iter().enumerate().map(|(i, n)| (format!("sub:{}:{}", si, i + 1), n.clone())).collect(),
                     None => return Vec::new(),
                 }
             }
             _ => return Vec::new(),
         };
-        let _ = mk;
         let ms = |v: &str| -> Option<u32> { v.trim().trim_end_matches("ms").parse().ok() };
         let mut ranked: Vec<(u32, usize, String, Node)> = Vec::new();
         for (idx, (loc, n)) in nodes.into_iter().enumerate() {

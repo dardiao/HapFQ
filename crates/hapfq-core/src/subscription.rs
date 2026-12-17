@@ -3,6 +3,7 @@
 //!   1. 通用订阅：整段 base64，每行一个分享链接
 //!   2. Clash YAML：proxies: 列表
 //!   3. sing-box JSON：outbounds: 列表
+//!
 //! 单条解析失败只跳过该条，不让整个订阅作废（两家都是这么做的）。
 
 use crate::link::parse_link;
@@ -262,7 +263,7 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
                 Some(v) => v
                     .as_u64()
                     .map(|n| n as u32)
-                    .or_else(|| v.as_str().and_then(|s| s.trim().split_whitespace().next().and_then(|d| d.parse().ok())))
+                    .or_else(|| v.as_str().and_then(|s| s.split_whitespace().next().and_then(|d| d.parse().ok())))
                     .unwrap_or(0),
                 None => 0,
             }

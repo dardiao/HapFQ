@@ -295,14 +295,14 @@ mod tests {
         assert_eq!(v["tunExcludeProcesses"], "");
         assert_eq!(v["dnsHosts"], "");
         // 1.8.0 新字段：旧 JSON 缺失时默认关/0
-        assert_eq!(s.allow_lan_ui, false);
+        assert!(!s.allow_lan_ui);
         assert_eq!(s.auto_speedtest_interval_hours, 0);
         assert_eq!(v["allowLanUi"], false);
         assert_eq!(v["autoSpeedtestIntervalHours"], 0);
         // 2.2.0 新字段：旧 JSON 缺失时镜像空、代理自动、自动升级关
         assert_eq!(s.github_mirror, "");
         assert_eq!(s.app_proxy_mode, "auto");
-        assert_eq!(s.auto_update_download, false);
+        assert!(!s.auto_update_download);
         assert_eq!(v["githubMirror"], "");
         assert_eq!(v["appProxyMode"], "auto");
         assert_eq!(v["autoUpdateDownload"], false);

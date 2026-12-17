@@ -77,6 +77,17 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Win
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\tun-remove.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "HapFQTunRemove"
 
 [Code]
+// 安装/覆盖更新后刷新 Windows 图标缓存：资源管理器按快捷方式路径缓存图标，
+// 2.2.4 时代创建的桌面快捷方式在在线更新到新版后仍显示旧图标（四周白底），
+// ie4uinit -show 是系统支持的缓存刷新入口（静默安装同样执行）。
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if CurStep = ssPostInstall then
+    Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 // ProxyServer 是否指向给定端口（端口后须是非数字或串尾，避免 20170 误配 201701）
 function ProxyPointsToPort(const ProxyServer, Port: String): Boolean;
 var

@@ -430,7 +430,7 @@ fn run_pkg_installer(pkg: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = pkg;
-        return Err("当前系统不支持经 helper 安装（仅 macOS）".into());
+        Err("当前系统不支持经 helper 安装（仅 macOS）".into())
     }
     #[cfg(target_os = "macos")]
     {
@@ -1261,7 +1261,7 @@ pub fn installed() -> bool {
     }
     #[cfg(unix)]
     {
-        return sock_path().exists() && call(json!({"cmd": "status"})).is_ok();
+        sock_path().exists() && call(json!({"cmd": "status"})).is_ok()
     }
     #[cfg(not(unix))]
     {

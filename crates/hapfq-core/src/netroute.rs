@@ -129,6 +129,7 @@ pub fn curl_proxy_args(proxy_url: Option<&str>) -> Vec<String> {
 /// - auto：维持现有多路线。direct_first=false（下载）：核心 SOCKS → 系统代理
 ///   → 环境代理 → 直连；direct_first=true（订阅直连优先）：直连 → 系统代理
 ///   → 环境代理（不走核心，与既有订阅 direct 语义一致）。
+///
 /// 同一代理 URL 只出现一次。
 pub fn route_attempts(
     mode: &str,

@@ -496,8 +496,6 @@ mod tests {
         let mut setting = Setting::default();
         setting.pac_mode = "rules".into();
         let ra = parse_rules(DEFAULT_RULES).unwrap();
-        let v = generate_xray(&sample(), &setting, &Ports::default(), &ra, &[]).unwrap();
-        let inbounds = v["inbounds"].as_array().unwrap();
         // 自定义端口：三个入站跟随 Ports 设置值（api 入站仍走内部端口）
         let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
         let v = generate_xray(&sample(), &setting, &custom, &ra, &[]).unwrap();
@@ -805,7 +803,7 @@ mod tests {
         assert_eq!(dns_rules[0]["ip"][0], "1.1.1.1");
         assert_eq!(dns_rules[1]["outboundTag"], "direct");
         // 节点直连仍在 DNS 路由之前
-        let pos = |pred: &dyn Fn(&Value) -> bool| rs.iter().position(|r| pred(r)).unwrap();
+        let pos = |pred: &dyn Fn(&Value) -> bool| rs.iter().position(pred).unwrap();
         assert!(pos(&|r| r["ip"][0] == "1.2.3.4") < pos(&|r| r["inboundTag"][0] == "hapfq-dns"));
         // dns_hijack=no：无 dns 段也无 hapfq-dns 路由
         s.dns_hijack = "no".into();

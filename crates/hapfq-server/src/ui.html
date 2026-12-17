@@ -164,6 +164,29 @@ body{padding-bottom:46px;overflow-x:hidden}
 .avatarmenu .amhead{padding:7px 10px 5px;font-size:12px;color:#94a3b8;border-bottom:1px solid #f1f5f9;margin-bottom:4px}
 .avatarmenu button{display:block;width:100%;text-align:left;background:none;border:none;padding:8px 10px;border-radius:8px;font-size:13px;color:#0f172a;cursor:pointer}
 .avatarmenu button:hover{background:#f1f5f9}
+.card .carddesc{margin:-4px 0 10px;color:var(--muted);font-size:12.5px;line-height:1.6}
+.subpage{margin-top:2px}
+#settingsSubNav{margin:10px 0 4px}
+.geofiles{margin:8px 0 2px;border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.geofiles .gf{display:flex;gap:8px;align-items:baseline;padding:7px 12px;border-bottom:1px solid #f1f5f9;font-size:12.5px;flex-wrap:wrap}
+.geofiles .gf:last-child{border-bottom:0}
+.geofiles .gf .gname{font-weight:600;min-width:130px}
+.geofiles .gf .gerr{color:var(--bad);font-size:12px;flex:1 1 100%;word-break:break-word}
+.geofiles .gf .gst{color:var(--muted)}
+.geofiles .gf .gst.ok{color:var(--ok);font-weight:600}
+.geofiles .gf .gst.bad{color:var(--bad);font-weight:600}
+input,textarea{max-width:100%}
+@media (max-width:760px){
+ main{padding:0 10px 64px}
+ header{padding:10px 12px}
+ .card{padding:12px}
+ #page-settings .card,#page-rules .card,#page-update .card{padding:12px}
+ .flabel{min-width:0}
+ #page-settings input,#page-update input{width:auto;flex:1 1 160px}
+ #page-settings input[type=number]{flex:0 1 110px}
+ .toolbar input[type=search]{width:100%}
+ .geofiles .gf .gname{min-width:0}
+}
 </style></head>
 <body>
 <div id="loginCard" class="card hidden"><h3>HapFQ 登录</h3>
@@ -240,23 +263,47 @@ body{padding-bottom:46px;overflow-x:hidden}
 </div></div>
 </section>
 <section id="page-settings" class="page hidden">
+<div class="subtabs" id="settingsSubNav">
+<button data-sub="proxy" class="active" onclick="switchSub('proxy')">代理接管</button>
+<button data-sub="subs" onclick="switchSub('subs')">订阅与测速</button>
+<button data-sub="appproxy" onclick="switchSub('appproxy')">应用内代理</button>
+<button data-sub="system" onclick="switchSub('system')">系统与恢复</button>
+<button data-sub="advanced" onclick="switchSub('advanced')">高级设置</button>
+</div>
+<div class="subpage" data-subpage="proxy">
 <div class="card"><h3>TUN 透明代理</h3>
  <div class="row"><span>状态：</span><span class="muted" id="tunState">读取中…</span>
  <button id="tunInstallBtn" class="hidden" onclick="installTun()">安装 TUN 辅助服务</button>
  <button id="tunBtn" class="primary hidden" onclick="toggleTun()">开启 TUN</button></div>
  <div class="muted" style="margin-top:6px">开启后全机流量进代理（终端、Docker、不认系统代理的软件也走），国内与内网直连。TUN 与系统代理互斥；停止核心时 TUN 自动关闭并恢复路由。安装需下载 sing-box 时会依次尝试 HapFQ 核心、系统代理、直连；开启 TUN 前请关闭其他 VPN 的 TUN/全局模式，避免双 TUN 冲突。</div></div>
+<div class="card"><h3>系统代理</h3>
+<p class="row"><span class="flabel">系统代理</span><span class="muted" id="sysproxyState">读取中…</span>
+<select id="sysproxyMode" style="width:auto"><option value="global">全局（SOCKS 20170）</option><option value="rule">规则（规则口 20172，国内直连）</option></select>
+<button onclick="toggleSysProxy()" id="sysproxyBtn">开启系统代理</button>
+<span class="muted">停止核心时自动关闭；与 TUN 二选一</span></p></div>
 <div class="card"><h3>IP 转发网关模式</h3>
  <div class="row"><span>状态：</span><span class="muted" id="gwState">读取中…</span>
  <button id="gwBtn" onclick="toggleGateway()">开启网关模式</button></div>
  <div class="muted" style="margin-top:6px" id="gwHint">开启后，局域网其他设备（手机、电视、游戏机）把网关和 DNS 都填成本机局域网 IP，流量就经 HapFQ 的 TUN 分流出网（与本机规则一致）。需要核心运行且 TUN 已开启；关闭 TUN 或停止核心时网关自动关闭并恢复系统转发设置。仅限可信局域网使用：同网络的设备都能借此出网。管理页面监听不受网关模式影响（仍默认只监听本机）。</div></div>
-<div class="card"><h3>系统代理与订阅更新</h3>
-<p class="row"><span class="flabel">系统代理</span><span class="muted" id="sysproxyState">读取中…</span>
-<select id="sysproxyMode" style="width:auto"><option value="global">全局（SOCKS 20170）</option><option value="rule">规则（规则口 20172，国内直连）</option></select>
-<button onclick="toggleSysProxy()" id="sysproxyBtn">开启系统代理</button>
-<span class="muted">停止核心时自动关闭</span></p>
+</div>
+<div class="subpage hidden" data-subpage="subs">
+<div class="card"><h3>订阅更新</h3>
 <p class="row"><span class="flabel">订阅自动更新</span><select id="subAutoMode" style="width:auto"><option value="autoUpdate">开启</option><option value="notAutoUpdate">关闭</option></select>
 间隔 <select id="subAutoInterval" style="width:auto"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select>
-<button onclick="saveSubAuto()">保存</button> <button class="ghost" onclick="updateAllSubs()">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p></div>
+<button onclick="saveSubAuto()">保存</button> <button class="ghost" onclick="updateAllSubs()">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p>
+<p class="row"><span class="flabel">订阅更新路线</span><select id="advSubRoute" style="width:auto"><option value="proxy">代理优先</option><option value="direct">直连优先</option></select>
+<span class="muted">代理优先：先走 HapFQ 核心；直连优先：不走 HapFQ 核心（与高级设置共用保存）</span></p></div>
+<div class="card"><h3>定时测速与本地端口</h3>
+<p class="row"><span class="flabel">定时自动测速</span><select id="advAutoSpeedtest" style="width:auto"><option value="0">关</option><option value="1">每 1 小时</option><option value="3">每 3 小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option></select>
+<span class="muted">按间隔对全部订阅节点跑真测速更新延迟（开启后约 1 分钟先测一轮）；测速走临时核心，不影响当前连接</span></p>
+<p class="row"><span class="flabel">本地端口</span>SOCKS <input id="portSocks" type="number" min="1024" max="65535" style="width:90px">
+HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px">
+规则口 <input id="portRule" type="number" min="1024" max="65535" style="width:90px">
+<button class="ghost" onclick="savePorts()">保存端口</button> <span class="muted" id="portsMsg"></span></p>
+<p class="row"><span class="muted">端口范围 1024–65535，三者不能相同，也不能用页面端口 2017 与核心内部端口 20173/20174；改端口后核心自动重启、系统代理自动改指新端口（原模式不变）。定时测速与订阅更新路线在「高级设置」点保存并生效</span></p>
+<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg2"></span></p></div>
+</div>
+<div class="subpage hidden" data-subpage="appproxy">
 <div class="card"><h3>应用内代理</h3>
 <p class="row"><span class="flabel">模式</span><select id="appProxyMode" style="width:auto" onchange="syncAppProxyVis()"><option value="auto">自动（核心在跑经核心，没跑直连）</option><option value="none">不使用代理（始终直连）</option><option value="manual">手动设置</option></select>
 <span class="muted">HapFQ 自己发出的请求走哪条路：版本检查、全部下载（本体/核心/Geo/规则集）与订阅更新。其他 VPN 开着 TUN 时自动模式本就能走通；走不通时在这里手动填一个代理</span></p>
@@ -269,12 +316,22 @@ body{padding-bottom:46px;overflow-x:hidden}
 </div>
 <p class="row"><button onclick="saveAppProxy()">保存</button> <button class="ghost" onclick="testAppProxy()">测试连接</button> <span class="muted" id="appProxyMsg"></span></p>
 <p class="row"><span class="muted">手动模式下手动代理优先、失败回退直连；与更新页的 GitHub 加速镜像可叠加（先改写下载地址，再按这里的代理路线请求）。测试连接会经所填代理请求 GitHub 并显示耗时</span></p></div>
+</div>
+<div class="subpage hidden" data-subpage="system">
+<div class="card"><h3>局域网访问管理页面</h3>
+<p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
+<button class="ghost" onclick="restartDaemon()">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
+<p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
+<p class="row"><button onclick="saveAdvSettings()">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
 <p class="row"><span class="muted">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</span></p>
 <p class="row"><code id="rescueCmd" style="background:#f1f5f9;color:#1e293b;border:1px solid #e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
 <button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p>
 <p class="row"><button class="ghost" onclick="downloadDiagnostics()">导出诊断报告</button> <span class="muted">生成脱敏诊断文件（版本、端口、TUN/系统代理状态、节点计数与最近日志；不含订阅链接与凭据），报问题时附上它</span></p></div>
+</div>
+<div class="subpage hidden" data-subpage="advanced">
 <div class="card"><h3>高级设置</h3>
+<p class="carddesc">核心与 DNS 的细项。订阅更新路线、定时测速在「订阅与测速」，局域网访问在「系统与恢复」；改动都点本页（或那两页）的「保存并生效」统一生效。切换子标签不会丢未保存的输入。</p>
 <p class="row"><span class="flabel">日志等级</span><select id="advLogLevel" style="width:auto"><option value="debug">debug</option><option value="info">info</option><option value="warning">warning</option><option value="error">error</option></select>
 <span class="flabel">节点探测 URL</span><input id="advProbeUrl" style="width:320px" placeholder="https://www.google.com/generate_204"></p>
 <p class="row"><span class="flabel">自动组策略</span><select id="advAutoStrategy" style="width:auto"><option value="leastPing">最快（leastPing）</option><option value="random">随机</option><option value="roundRobin">轮询</option><option value="leastLoad">最少连接（leastLoad）</option></select>
@@ -286,15 +343,8 @@ TCP Fast Open <select id="advTfo" style="width:auto"><option value="default">默
 <span class="muted">逗号分隔，如 http,tls,quic；留空关闭嗅探</span></p>
 <p class="row"><span class="flabel">局域网共享</span><select id="advPortSharing" style="width:auto"><option value="true">开</option><option value="false">关</option></select>
 <span class="muted">开后局域网设备可用本机代理（入站监听所有网卡）；关时只监听本机</span></p>
-<p class="row"><span class="flabel">局域网访问管理页面</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
-<button class="ghost" onclick="restartDaemon()">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
-<p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与上面的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
-<p class="row"><span class="flabel">定时自动测速</span><select id="advAutoSpeedtest" style="width:auto"><option value="0">关</option><option value="1">每 1 小时</option><option value="3">每 3 小时</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option></select>
-<span class="muted">按间隔对全部订阅节点跑真测速更新延迟（开启后约 1 分钟先测一轮）；测速走临时核心，不影响当前连接</span></p>
 <p class="row"><span class="flabel">TUN 排除进程</span><input id="advTunExclude" style="width:320px" placeholder="进程名，逗号分隔">
 <span class="muted">这些进程的流量不进 TUN、走直连</span></p>
-<p class="row"><span class="flabel">订阅更新路线</span><select id="advSubRoute" style="width:auto"><option value="proxy">代理优先</option><option value="direct">直连优先</option></select>
-<span class="muted">代理优先：先走 HapFQ 核心；直连优先：不走 HapFQ 核心</span></p>
 <p class="row"><span class="flabel">DNS 模式</span><select id="advDnsMode" style="width:auto"><option value="system">系统</option><option value="remote">远程 DoH</option><option value="custom">自定义</option></select>
 <span id="advDnsServersWrap">自定义 DNS <input id="advDnsServers" style="width:300px" placeholder="223.5.5.5,8.8.8.8 或 https://dns.google/dns-query"></span>
 DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开</option><option value="no">关</option></select></p>
@@ -302,30 +352,32 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="row"><span class="flabel">DNS hosts</span></p>
 <textarea id="advDnsHosts" style="height:74px" placeholder="自定义域名解析映射，一行一条：域名=IP（多 IP 逗号分隔，# 开头为注释）。例：&#10;example.com=1.2.3.4&#10;nas.home=192.168.1.10,192.168.1.11"></textarea>
 <p class="row"><span class="muted">命中 hosts 的域名直接用所填 IP 应答，优先于其他 DNS 规则；留空不启用。DNS 劫持关闭时不生效</span></p>
-<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg"></span></p>
-<p class="row"><span class="flabel">本地端口</span>SOCKS <input id="portSocks" type="number" min="1024" max="65535" style="width:90px">
-HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px">
-规则口 <input id="portRule" type="number" min="1024" max="65535" style="width:90px">
-<button class="ghost" onclick="savePorts()">保存端口</button> <span class="muted" id="portsMsg"></span></p>
-<p class="row"><span class="muted">端口范围 1024–65535，三者不能相同，也不能用页面端口 2017 与核心内部端口 20173/20174；改端口后核心自动重启、系统代理自动改指新端口（原模式不变）</span></p></div>
+<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg"></span></p></div>
+</div>
 </section>
 <section id="page-update" class="page hidden">
 <div class="card"><h3>下载加速</h3>
 <p class="row"><span class="flabel">GitHub 加速镜像</span><input id="mirrorInput" style="width:360px" placeholder="https://gh-proxy.com/">
 <button onclick="saveMirror()">保存</button> <span class="muted" id="mirrorMsg"></span></p>
 <p class="row"><span class="muted">没有 VPN、直连 GitHub 慢或不通时，填一个 GitHub 加速镜像前缀（如 https://gh-proxy.com/），HapFQ 本体、Xray、sing-box、Geo 数据、规则集与 GFWList 的下载都会自动走镜像；留空则直连官方。镜像只加速下载：所有校验照常（本体与 Xray 的 SHA-256、文件大小与核心校验门），镜像给了错文件会自动回退官方地址重试。版本检查走 GitHub API，不经镜像。</span></p></div>
-<div class="card"><h3>数据与核心更新</h3>
-<p class="row"><button onclick="updateGeo()">更新 Geo 数据</button> <span class="muted" id="geoInfo">尚未更新</span></p>
-<p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="updateCore('xray')">更新 Xray</button></p>
-<p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="updateCore('sing-box')">更新 sing-box</button>
-<button class="ghost" onclick="loadCoreUpdates(true)">检查更新</button> <span class="muted" id="coreMsg"></span></p>
-<p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p>
-<p class="row"><span class="muted">Geo 更新下载 geoip/geosite 数据与 sing-box 规则集；核心更新从 GitHub 下载最新版并校验（Xray 官方 SHA-256），运行中会先停核、换完自动重启</span></p>
-<p class="row"><span class="flabel">HapFQ 本体</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="checkAppUpdate()">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="startSelfUpdate()">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="cancelSelfUpdate()">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="openInstaller()">手动打开安装包</button></p>
+<div class="card"><h3>HapFQ 本体更新</h3>
+<p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="checkAppUpdate()">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="startSelfUpdate()">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="cancelSelfUpdate()">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="openInstaller()">手动打开安装包</button></p>
 <p class="row hidden" id="appUpdProgRow"><span id="appUpdProg" style="flex:1"></span></p>
 <p class="row"><span class="flabel">自动升级</span><select id="autoUpdSel" style="width:auto" onchange="saveAutoUpdate()"><option value="false">关（手动点立即更新）</option><option value="true">开（发现新版自动下载）</option></select>
 <span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的镜像与应用内代理路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
-<p class="row"><span class="muted">立即更新：在线下载新版并自动安装升级。下载在核心运行中经代理完成，下载校验通过后才会短暂关闭核心与 TUN 进行安装，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版，有新版时页面顶部会出现「新版本」徽章。</span></p></div>
+<p class="row"><span class="muted">立即更新：在线下载新版并自动安装升级。下载在核心运行中经代理完成，下载校验通过后才会短暂关闭核心与 TUN 进行安装，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版（自动升级开启时每小时查），有新版时页面顶部会出现「新版本」徽章。</span></p></div>
+<div class="card"><h3>核心更新</h3>
+<p class="carddesc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
+<p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="updateCore('xray')">更新 Xray</button></p>
+<p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="updateCore('sing-box')">更新 sing-box</button>
+<button class="ghost" onclick="loadCoreUpdates(true)">检查更新</button> <span class="muted" id="coreMsg"></span></p>
+<p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p></div>
+<div class="card"><h3>数据更新</h3>
+<p class="carddesc">Geo 数据是分流用的 IP/域名规则库（geoip/geosite 数据 + sing-box 规则集，5 个文件并行下载）；GFWList 是被墙域名清单，可在这里单独更新（只刷新清单缓存，不切换当前分流模式；切到 GFWList 模式时自动用最新清单）。</p>
+<p class="row"><span class="flabel">Geo 数据</span><button id="geoBtn" onclick="updateGeo()">更新 Geo 数据</button> <span class="muted" id="geoInfo">尚未更新</span></p>
+<div id="geoProgress"></div>
+<p class="row"><span class="flabel">GFWList</span><button class="ghost" id="gfwUpdBtn" onclick="updateGfwlistStandalone()">更新 GFWList</button> <span class="muted" id="gfwInfoUpd">尚未更新</span></p>
+<p class="row"><span class="muted">Geo 更新失败时下方会列出每个文件每条路线（镜像/官方 × 代理/直连）的错误摘要；校验门不变（.srs 魔数、.dat 大小、真核心校验、原子替换与回滚）。</span></p></div>
 <div class="card"><h3>配置备份</h3>
  <div class="row"><button onclick="downloadBackup()">导出备份</button>
  <button onclick="document.getElementById('restoreFile').click()">导入恢复</button>
@@ -421,6 +473,11 @@ function switchTab(name){document.querySelectorAll('#tabNav button').forEach(x=>
  if(name==='update'){loadAppUpdate();if(!coreUpdLoaded)loadCoreUpdates();}
  if(name==='rules'){api('rules').then(r=>applyRulesMeta(r,true)).catch(()=>{});}
  if(name==='traffic'){startConnPoll();loadHistory(histRange);}else stopConnPoll();}
+function switchSub(name){document.querySelectorAll('#settingsSubNav button').forEach(x=>x.classList.toggle('active',x.dataset.sub===name));
+ document.querySelectorAll('#page-settings .subpage').forEach(p=>p.classList.toggle('hidden',p.dataset.subpage!==name));
+ // 子标签只切换显隐，输入都留在 DOM 里，切换不丢未保存内容；保存按钮语义不变
+ if(name==='proxy'){loadTun();loadSysProxy();loadGateway();}
+ if(name==='appproxy')loadNet();}
 function toggleImport(){importOpen=!importOpen;$('importBody').style.display=importOpen?'':'none';$('importToggle').classList.toggle('closed',!importOpen);fitTableSoon();}
 function setTab(k){curTab=k;renderNodes();}
 function findNode(loc){if(!stateData||!loc)return null;for(const n of stateData.servers||[])if(n.locator===loc)return n;for(const s of stateData.subscriptions||[])for(const n of s.servers)if(n.locator===loc)return n;return null;}
@@ -566,7 +623,7 @@ async function loadPorts(){try{const p=await api('ports');$('sbPorts').textConte
 async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp').value,httpWithPac=+$('portRule').value;
  const t=toast('正在保存端口…');try{const cur=await api('ports');await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0})});
  $('portsMsg').textContent='已保存';t.update('端口已保存并生效','ok');}catch(e){$('portsMsg').textContent=e.message;t.update('端口保存失败：'+e.message,'err')}loadPorts();loadSysProxy();refresh();}
-function sbTunClick(){if(!tunState.installed){switchTab('settings');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
+function sbTunClick(){if(!tunState.installed){switchTab('settings');switchSub('proxy');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
 async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
  const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…');
  try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:on?v:($('sysproxyMode').value||'rule')})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
@@ -601,7 +658,7 @@ async function pollSpeedtest(){try{const d=await api('speedtest/status');
  if(d.running){$('pingMsg').textContent=(d.source==='auto'?'定时自动真测速中':'真测速中')+'（'+d.done+'/'+d.total+'）…';spWasRunning=true;}
  else if(spWasRunning){spWasRunning=false;$('pingMsg').textContent='测速完成';refresh();}
 }catch(e){}}
-function fmtBytes(n){if(!n)return '0 B';const u=['B','KB','MB','GB'];let i=0;let v=n;while(v>=1024&&i<3){v/=1024;i++;}return v.toFixed(i?1:0)+' '+u[i];}
+
 let selfUpdPoll=null,selfUpdTarget='',selfUpdOldBoot='';
 function renderSelfUpdate(d){
  const su=d.selfUpdate||{phase:'idle'};
@@ -808,9 +865,10 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.autoStrategy=$('advAutoStrategy').value;
  await api('settings',{method:'PUT',body:JSON.stringify(s)});
  const v=await loadVersion();
- if(v&&v.envOverride&&lanChanged){$('advMsg').textContent='已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效';toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
- else if(v&&v.restartNeeded){$('advMsg').textContent='已保存：局域网访问设置需重启守护生效';toast('已保存，点「立即重启守护」后生效','info',8000);}
- else{$('advMsg').textContent='已保存';toast('高级设置已保存并生效','ok');}}catch(e){$('advMsg').textContent=e.message}}
+ const setMsg=m=>{['advMsg','advMsg2'].forEach(id=>{const e=$(id);if(e)e.textContent=m;});};
+ if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
+ else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效','info',8000);}
+ else{setMsg('已保存');toast('设置已保存并生效','ok');}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});}}
 async function shareNode(loc){try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
  $('shareTitle').textContent='分享节点：'+(d.name||'');
  $('shareQr').innerHTML=d.svg;$('shareLink').value=d.link||'';
@@ -846,7 +904,34 @@ function applyRulesMeta(r,forceFill){curMode=r.mode||'whitelist';
 async function setPreset(mode){const t=toast('正在切换分流模式…');try{const d=await api('rules/preset',{method:'PUT',body:JSON.stringify({mode})});applyRulesMeta({rules:d.rules,mode:d.mode},true);t.update(mode==='rules'?'已切回自定义规则':'已切换为 '+mode+' 模式','ok');if(mode==='rules'&&!$('page-rules').classList.contains('hidden'))$('rulesText').focus();}catch(e){t.update('切换失败：'+e.message,'err')}refresh();}
 function sbRuleChange(){setPreset($('sbRuleMode').value);}
 async function updateGfwlist(){const t=toast('正在下载 GFWList…');try{const d=await api('rules/gfwlist/update',{method:'POST'});t.update('GFWList 已更新：'+d.domainCount+' 个域名','ok');}catch(e){t.update('GFWList 更新失败：'+e.message,'err')}refresh();}
-async function updateGeo(){const t=toast('正在下载 Geo 数据…');try{const d=await api('geo/update',{method:'POST'});t.update('Geo 数据已更新（'+d.files.length+' 个文件）','ok');}catch(e){t.update('Geo 更新失败：'+e.message,'err')}refresh();}
+async function updateGfwlistStandalone(){const b=$('gfwUpdBtn');if(b)b.disabled=true;const t=toast('正在下载 GFWList…');
+ try{const d=await api('rules/gfwlist/update',{method:'POST',body:JSON.stringify({switchMode:false})});
+  t.update('GFWList 已更新：'+d.domainCount+' 个域名'+(d.applied?'（已应用为当前规则）':'（已刷新清单，切到 GFWList 分流模式时生效）'),'ok',7000);
+  $('gfwInfoUpd').textContent='上次更新 '+fmtTs(d.updatedAt)+' · '+d.domainCount+' 个域名';
+ }catch(e){t.update('GFWList 更新失败：'+e.message,'err',12000)}finally{if(b)b.disabled=false;}refresh();}
+let geoPoll=null;
+function geoFileStatusText(f){if(f.status==='done')return ['已完成 · '+fmtBytes(f.size),'ok'];if(f.status==='failed')return ['失败','bad'];if(f.status==='downloading')return ['下载中…',''];if(f.status==='redownloading')return ['官方地址重下中…',''];return ['等待中',''];}
+function renderGeoProgress(st){const box=$('geoProgress');if(!box)return;
+ if(!st||!st.files||!st.files.length){box.innerHTML='';return;}
+ const phaseText={downloading:'并行下载中',verifying:'校验中',installing:'安装中',done:'已完成',failed:'已失败'}[st.phase]||'';
+ let h='<div class="geofiles"><div class="gf"><span class="gname">Geo 更新进度</span><span class="gst">'+esc(phaseText)+'</span></div>';
+ for(const f of st.files){const [txt,cls]=geoFileStatusText(f);
+  h+='<div class="gf"><span class="gname">'+esc(f.name)+'</span><span class="gst '+cls+'">'+esc(txt)+'</span>';
+  if(f.status==='failed'&&f.error){h+='<span class="gerr">'+f.error.split('; ').map(esc).join('<br>')+'</span>';}
+  h+='</div>';}
+ if(st.phase==='failed'&&st.error)h+='<div class="gf"><span class="gerr">'+esc(st.error)+'</span></div>';
+ box.innerHTML=h+'</div>';}
+async function pollGeoOnce(){try{const st=await api('geo/update/status');renderGeoProgress(st);
+ if(!st.running){if(geoPoll){clearInterval(geoPoll);geoPoll=null;}const b=$('geoBtn');if(b)b.disabled=false;
+  if(st.phase==='done'){toast('Geo 数据已更新（5 个文件）','ok');if(st.updatedAt)$('geoInfo').textContent='上次更新 '+fmtTs(st.updatedAt);}
+  else if(st.phase==='failed')toast('Geo 更新失败，详情见下方每文件错误','err',12000);
+  refresh();}
+ return st;}catch(e){return null;}}
+async function updateGeo(){const b=$('geoBtn');if(b)b.disabled=true;
+ try{const d=await api('geo/update',{method:'POST'});renderGeoProgress(d.status);
+  if(!geoPoll)geoPoll=setInterval(pollGeoOnce,1000);
+  pollGeoOnce();
+ }catch(e){toast('Geo 更新失败：'+e.message,'err',12000);if(b)b.disabled=false;}}
 let coreUpdLoaded=false;
 function verText(c){if(!c)return '—';const cur=c.current||'unknown';const lat=c.latest?(' · 最新 '+c.latest.replace(/^v/,'')):' · 最新版查询失败';const up=c.latest&&cur!=='unknown'&&c.latest.replace(/^v/,'')!==cur?'（可更新）':'';return '当前 '+cur+lat+up;}
 async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('core/updates');coreUpdLoaded=true;
@@ -855,7 +940,9 @@ async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('co
  $('tunSbRow').classList.toggle('hidden',!tsb);
  if(tsb)$('tunSbVer').textContent='TUN 内 sing-box：'+tsb;
  if(d.geoUpdatedAt)$('geoInfo').textContent='上次更新 '+fmtTs(d.geoUpdatedAt);
- if(manual)$('coreMsg').textContent='已检查';}catch(e){$('coreMsg').textContent=e.message}}
+ const gi=$('gfwInfoUpd');if(gi)gi.textContent=d.gfwlistUpdatedAt?('上次更新 '+fmtTs(d.gfwlistUpdatedAt)+' · '+(d.gfwlistDomainCount||0)+' 个域名'):'尚未更新';
+ if(manual)$('coreMsg').textContent='已检查';}catch(e){$('coreMsg').textContent=e.message}
+ pollGeoOnce().then(st=>{if(st&&st.running&&!geoPoll){const b=$('geoBtn');if(b)b.disabled=true;geoPoll=setInterval(pollGeoOnce,1000);}});}
 async function updateCore(core){const t=toast('正在下载 '+core+' 最新版…');try{const d=await api('core/update',{method:'POST',body:JSON.stringify({core})});let msg=core+' 已更新到 '+d.version;if(d.tunHelperNote)msg+='。'+d.tunHelperNote;t.update(msg,'ok',d.tunHelperNote?9000:undefined);}catch(e){t.update(core+' 更新失败：'+e.message,'err')}loadCoreUpdates();refresh();}
 async function loadLogs(){try{const d=await api('logs');const pre=$('logs');let lines=[...(d.lines||[]),...(d.coreLines||[]).map(l=>'[core] '+l)];
  const q=($('logFilter').value||'').trim().toLowerCase();if(q)lines=lines.filter(l=>l.toLowerCase().includes(q));

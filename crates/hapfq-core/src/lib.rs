@@ -4,6 +4,7 @@
 //! - rules/xray_gen：分流规则语言与 Xray 配置生成
 //! - state/setting：持久配置
 //! - core_mgr/speedtest：核心进程管理与延迟探测
+//!
 //! 协议握手不自研，拉起外部 Xray / sing-box 子进程。
 
 pub mod core_mgr;

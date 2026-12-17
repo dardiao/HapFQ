@@ -710,6 +710,201 @@ pub fn generate_singbox_auto_with_index(nodes: &[Node], setting: &Setting, ports
     }))
 }
 
+/// TUN 入站（macOS 需 root 运行核心，由守护进程的特权 helper 拉起）。
+/// strict_route 关闭：v1 先求稳，路由由 sing-box 在退出时自动恢复。
+pub fn tun_inbound() -> Value {
+    tun_inbound_excluding(&[])
+}
+
+/// 带路由排除的 TUN 入站：exclude_cidrs 内的目标不进 TUN（auto_route 不为其加路由），
+/// 链式模式下节点服务器地址靠它绕开 TUN，避免 Xray 拨节点被捕获成环路——
+/// 比「进 TUN 后再按 ip_cidr 规则直连」更靠前一层，域名解析出新 IP 时也不依赖规则命中。
+pub fn tun_inbound_excluding(exclude_cidrs: &[String]) -> Value {
+    let mut v = json!({
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+        "auto_route": true, "strict_route": false,
+        "stack": "system"
+    });
+    // Windows 的 TUN 网卡固定命名，守护靠网卡名对账 TUN 是否真起来（wintun 驱动）
+    #[cfg(target_os = "windows")]
+    {
+        v["interface_name"] = json!("HapFQ");
+    }
+    if !exclude_cidrs.is_empty() {
+        v["route_exclude_address"] = json!(exclude_cidrs);
+    }
+    v
+}
+
+/// 给 sing-box 原生配置（anytls/hysteria2/tuic 节点或 sing-box 自动组）加 TUN 入站与分流规则。
+/// 分流语义与规则口一致：whitelist=私有+国内直连其余代理；gfwlist=名单内代理其余直连；global=全代理。
+pub fn add_tun_inbound(mut cfg: Value, setting: &Setting, rules_dir: &Path, custom_rules: &Rules) -> Value {
+    let rs = probe_rulesets(rules_dir);
+    if let Some(inb) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+        inb.push(tun_inbound());
+    }
+    // TUN 下 DNS 走防污染块（国内 dns-local、其余 dns-remote），替换非 TUN 的 dns_block
+    cfg["dns"] = tun_dns_block(setting, &rs);
+    // sniff 必须在最前：TUN 流量是裸 IP 包，protocol/domain 匹配靠嗅探出的元数据，
+    // 没有它 hijack-dns 与域名规则都可能不命中。dns_hijack=no 时不劫持，
+    // DNS 流量直连到原解析器（系统 DNS 语义）。
+    let mut tun_rules: Vec<Value> = vec![json!({"inbound": ["tun-in"], "action": "sniff"})];
+    if setting.dns_hijack == "no" {
+        tun_rules.push(json!({"inbound": ["tun-in"], "protocol": "dns", "action": "route", "outbound": "direct"}));
+    } else {
+        tun_rules.push(json!({"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"}));
+    }
+    // 防双跳：临时测速核心（xray/sing-box）拨节点的流量直连，不再被 TUN 捕获二次转发；
+    // 用户 TUN 排除进程同样追加。须在分流规则之前命中
+    let mut tun_process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string()];
+    for p in setting.tun_exclude_processes.split(',') {
+        let p = p.trim();
+        if !p.is_empty() && !tun_process_names.iter().any(|x| x == p) {
+            tun_process_names.push(p.to_string());
+        }
+    }
+    tun_rules.push(json!({"inbound": ["tun-in"], "process_name": tun_process_names, "action": "route", "outbound": "direct"}));
+    // juicity 链式节点：juicity-client 拨节点服务器的流量直连（防 TUN 捕获成环），
+    // 与链式模式的 process_name 防线一致；无 juicity 时此规则无命中、无副作用
+    tun_rules.push(json!({"process_name": ["juicity-client", "juicity-client.exe"], "action": "route", "outbound": "direct"}));
+    if use_rules_text(setting, custom_rules) {
+        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, Some("tun-in"));
+        tun_rules.extend(custom);
+        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
+    } else {
+        let (preset, fin) = preset_singbox_rules(setting, &rs, Some("tun-in"));
+        tun_rules.extend(preset);
+        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
+    }
+    if let Some(rules) = cfg.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(|v| v.as_array_mut()) {
+        // TUN 规则放最前（DNS 劫持必须先于其他匹配）
+        let mut merged = tun_rules;
+        merged.append(rules);
+        *rules = merged;
+    }
+    cfg
+}
+
+/// Xray 家族节点的 TUN 链式配置：sing-box 只做 TUN 捕获与分流，出口经本地 SOCKS 交给 Xray 核心。
+/// exclude_cidrs / exclude_domains = 节点服务器地址，必须直连，否则 Xray 拨节点会被 TUN 捕获形成环路。
+// 配置生成参数较多但各有独立语义，拆参数结构体收益不大且会波及多处调用，保留直传
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_tun_chain(
+    setting: &Setting,
+    socks_port: u16,
+    exclude_cidrs: &[String],
+    exclude_domains: &[String],
+    node_hosts: &[(String, Vec<String>)],
+    rules_dir: &Path,
+    custom_rules: &Rules,
+    ext_outbounds: &[ExtOutbound],
+) -> Value {
+    let rs = probe_rulesets(rules_dir);
+    let mut dns_rules: Vec<Value> = Vec::new();
+    // 节点域名优先用 TUN 启动前解析好的 IP 快照应答（hosts 预置）：dns-local（223.5.5.5）
+    // 对个别节点域名会回 NXDOMAIN/超时，Xray 重连拨号时解析不到节点域名就整链断。
+    // 快照在 TUN 启动前直连解析，与 route_exclude_address 用同一份结果。
+    let hosted: Vec<&str> = node_hosts.iter().map(|(d, _)| d.as_str()).collect();
+    // 用户自定义 hosts 与节点快照共用 dns-node 预置应答；同域名时节点快照优先
+    // （防环路优先于用户映射，节点拨号不能被用户 hosts 改道）
+    let user_hosts = setting.dns_hosts_entries().unwrap_or_default();
+    let mut hosted_all: Vec<String> = hosted.iter().map(|d| d.to_string()).collect();
+    for (d, _) in &user_hosts {
+        if !hosted_all.contains(d) {
+            hosted_all.push(d.clone());
+        }
+    }
+    if !hosted_all.is_empty() {
+        dns_rules.push(json!({"domain": hosted_all, "server": "dns-node"}));
+    }
+    let unhosted: Vec<&str> = exclude_domains.iter().map(|d| d.as_str()).filter(|d| !hosted.contains(d)).collect();
+    if !unhosted.is_empty() {
+        dns_rules.push(json!({"domain": unhosted, "server": "dns-local"}));
+    }
+    if rs.geosite_cn {
+        dns_rules.push(json!({"rule_set": "geosite-cn", "server": "dns-local"}));
+    }
+    // sniff 在最前：域名排除与 hijack-dns 的 protocol 匹配都依赖嗅探元数据
+    // process_name 是防环路的主防线：Xray 拨节点服务器的流量一律直连。
+    // 只靠 IP 快照排除不够——CDN 节点域名会轮换 IP，且 Reality 的 TLS SNI 是伪装域名、
+    // 不是节点域名，域名规则也命中不了；按进程排除与 IP/SNI 无关。
+    // 放在 hijack-dns 之后：Xray 的 DNS 查询仍被劫持由 sing-box 应答（节点域名走 dns-local）。
+    // 用户在设置里填的 TUN 排除进程（tun_exclude_processes）追加在 xray 之后，去空去重。
+    // Windows 上进程名带 .exe 后缀，两个都列（防环路主防线在 Windows 上同样生效）
+    // juicity-client 同理：它拨节点服务器的 QUIC 流量必须直连，否则被 TUN 捕获经自身链式出口成环
+    // sing-box 一并排除：测速等临时 sing-box 核心拨节点的流量若再被 TUN 捕获，
+    // 会形成 TUN->临时核心->TUN 的双跳环路；hapfq-sing-box 是 TUN helper 内的副本名
+    let mut process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string(), "juicity-client".to_string(), "juicity-client.exe".to_string()];
+    for p in setting.tun_exclude_processes.split(',') {
+        let p = p.trim();
+        if !p.is_empty() && !process_names.iter().any(|x| x == p) {
+            process_names.push(p.to_string());
+        }
+    }
+    let mut rules: Vec<Value> = vec![json!({"action": "sniff"})];
+    if setting.dns_hijack == "no" {
+        // 不劫持：DNS 直连原解析器（系统 DNS 语义）
+        rules.push(json!({"protocol": "dns", "action": "route", "outbound": "direct"}));
+    } else {
+        rules.push(json!({"protocol": "dns", "action": "hijack-dns"}));
+    }
+    rules.push(json!({"process_name": process_names, "action": "route", "outbound": "direct"}));
+    if !exclude_cidrs.is_empty() {
+        rules.push(json!({"ip_cidr": exclude_cidrs, "action": "route", "outbound": "direct"}));
+    }
+    if !exclude_domains.is_empty() {
+        rules.push(json!({"domain": exclude_domains, "action": "route", "outbound": "direct"}));
+    }
+    let final_out = if use_rules_text(setting, custom_rules) {
+        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, None);
+        rules.extend(custom);
+        fin
+    } else {
+        let (preset, fin) = preset_singbox_rules(setting, &rs, None);
+        rules.extend(preset);
+        fin
+    };
+    let mut dns_servers: Vec<Value> = Vec::new();
+    if !node_hosts.is_empty() || !user_hosts.is_empty() {
+        let mut predefined = serde_json::Map::new();
+        for (d, ips) in &user_hosts {
+            predefined.insert(d.clone(), json!(ips));
+        }
+        for (d, ips) in node_hosts {
+            predefined.insert(d.clone(), json!(ips));
+        }
+        dns_servers.push(json!({"type": "hosts", "tag": "dns-node", "predefined": predefined}));
+    }
+    // dns-local/dns-remote 按 dns_mode 建（custom 时 dns-local 用首选服务器）；防污染语义不变
+    let (mode_servers, dns_final) = sb_dns_servers(setting, true);
+    dns_servers.extend(mode_servers);
+    let mut chain_outbounds = vec![
+        json!({"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": socks_port, "version": "5"}),
+        json!({"type": "direct", "tag": "direct"}),
+        json!({"type": "block", "tag": "block"}),
+    ];
+    chain_outbounds.extend(ext_outbounds_json(ext_outbounds));
+    json!({
+        "log": {"level": sb_log_level(setting)},
+        "dns": {
+            "servers": dns_servers,
+            "rules": dns_rules,
+            "final": dns_final,
+            "strategy": "prefer_ipv4"
+        },
+        "inbounds": [tun_inbound_excluding(exclude_cidrs)],
+        "outbounds": chain_outbounds,
+        "route": {
+            "rules": rules,
+            "rule_set": ruleset_entries(rules_dir, &rs),
+            "final": final_out,
+            "default_domain_resolver": "dns-local",
+            "auto_detect_interface": true
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1317,7 @@ mod tests {
         assert_eq!(rules[0]["action"], "sniff");
         assert_eq!(rules[1]["action"], "hijack-dns");
         assert_eq!(rules[1]["inbound"][0], "tun-in");
-        let last_tun = rules.iter().filter(|r| r["inbound"][0] == "tun-in").last().unwrap();
+        let last_tun = rules.iter().filter(|r| r["inbound"][0] == "tun-in").next_back().unwrap();
         assert_eq!(last_tun["outbound"], "proxy");
     }
 
@@ -1323,197 +1518,4 @@ mod tests {
         let pnames: Vec<&str> = v["route"]["rules"][2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe"]);
     }
-}
-
-/// TUN 入站（macOS 需 root 运行核心，由守护进程的特权 helper 拉起）。
-/// strict_route 关闭：v1 先求稳，路由由 sing-box 在退出时自动恢复。
-pub fn tun_inbound() -> Value {
-    tun_inbound_excluding(&[])
-}
-
-/// 带路由排除的 TUN 入站：exclude_cidrs 内的目标不进 TUN（auto_route 不为其加路由），
-/// 链式模式下节点服务器地址靠它绕开 TUN，避免 Xray 拨节点被捕获成环路——
-/// 比「进 TUN 后再按 ip_cidr 规则直连」更靠前一层，域名解析出新 IP 时也不依赖规则命中。
-pub fn tun_inbound_excluding(exclude_cidrs: &[String]) -> Value {
-    let mut v = json!({
-        "type": "tun", "tag": "tun-in",
-        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-        "auto_route": true, "strict_route": false,
-        "stack": "system"
-    });
-    // Windows 的 TUN 网卡固定命名，守护靠网卡名对账 TUN 是否真起来（wintun 驱动）
-    #[cfg(target_os = "windows")]
-    {
-        v["interface_name"] = json!("HapFQ");
-    }
-    if !exclude_cidrs.is_empty() {
-        v["route_exclude_address"] = json!(exclude_cidrs);
-    }
-    v
-}
-
-/// 给 sing-box 原生配置（anytls/hysteria2/tuic 节点或 sing-box 自动组）加 TUN 入站与分流规则。
-/// 分流语义与规则口一致：whitelist=私有+国内直连其余代理；gfwlist=名单内代理其余直连；global=全代理。
-pub fn add_tun_inbound(mut cfg: Value, setting: &Setting, rules_dir: &Path, custom_rules: &Rules) -> Value {
-    let rs = probe_rulesets(rules_dir);
-    if let Some(inb) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
-        inb.push(tun_inbound());
-    }
-    // TUN 下 DNS 走防污染块（国内 dns-local、其余 dns-remote），替换非 TUN 的 dns_block
-    cfg["dns"] = tun_dns_block(setting, &rs);
-    // sniff 必须在最前：TUN 流量是裸 IP 包，protocol/domain 匹配靠嗅探出的元数据，
-    // 没有它 hijack-dns 与域名规则都可能不命中。dns_hijack=no 时不劫持，
-    // DNS 流量直连到原解析器（系统 DNS 语义）。
-    let mut tun_rules: Vec<Value> = vec![json!({"inbound": ["tun-in"], "action": "sniff"})];
-    if setting.dns_hijack == "no" {
-        tun_rules.push(json!({"inbound": ["tun-in"], "protocol": "dns", "action": "route", "outbound": "direct"}));
-    } else {
-        tun_rules.push(json!({"inbound": ["tun-in"], "protocol": "dns", "action": "hijack-dns"}));
-    }
-    // 防双跳：临时测速核心（xray/sing-box）拨节点的流量直连，不再被 TUN 捕获二次转发；
-    // 用户 TUN 排除进程同样追加。须在分流规则之前命中
-    let mut tun_process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string()];
-    for p in setting.tun_exclude_processes.split(',') {
-        let p = p.trim();
-        if !p.is_empty() && !tun_process_names.iter().any(|x| x == p) {
-            tun_process_names.push(p.to_string());
-        }
-    }
-    tun_rules.push(json!({"inbound": ["tun-in"], "process_name": tun_process_names, "action": "route", "outbound": "direct"}));
-    // juicity 链式节点：juicity-client 拨节点服务器的流量直连（防 TUN 捕获成环），
-    // 与链式模式的 process_name 防线一致；无 juicity 时此规则无命中、无副作用
-    tun_rules.push(json!({"process_name": ["juicity-client", "juicity-client.exe"], "action": "route", "outbound": "direct"}));
-    if use_rules_text(setting, custom_rules) {
-        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, Some("tun-in"));
-        tun_rules.extend(custom);
-        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
-    } else {
-        let (preset, fin) = preset_singbox_rules(setting, &rs, Some("tun-in"));
-        tun_rules.extend(preset);
-        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
-    }
-    if let Some(rules) = cfg.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(|v| v.as_array_mut()) {
-        // TUN 规则放最前（DNS 劫持必须先于其他匹配）
-        let mut merged = tun_rules;
-        merged.extend(rules.drain(..));
-        *rules = merged;
-    }
-    cfg
-}
-
-/// Xray 家族节点的 TUN 链式配置：sing-box 只做 TUN 捕获与分流，出口经本地 SOCKS 交给 Xray 核心。
-/// exclude_cidrs / exclude_domains = 节点服务器地址，必须直连，否则 Xray 拨节点会被 TUN 捕获形成环路。
-pub fn generate_singbox_tun_chain(
-    setting: &Setting,
-    socks_port: u16,
-    exclude_cidrs: &[String],
-    exclude_domains: &[String],
-    node_hosts: &[(String, Vec<String>)],
-    rules_dir: &Path,
-    custom_rules: &Rules,
-    ext_outbounds: &[ExtOutbound],
-) -> Value {
-    let rs = probe_rulesets(rules_dir);
-    let mut dns_rules: Vec<Value> = Vec::new();
-    // 节点域名优先用 TUN 启动前解析好的 IP 快照应答（hosts 预置）：dns-local（223.5.5.5）
-    // 对个别节点域名会回 NXDOMAIN/超时，Xray 重连拨号时解析不到节点域名就整链断。
-    // 快照在 TUN 启动前直连解析，与 route_exclude_address 用同一份结果。
-    let hosted: Vec<&str> = node_hosts.iter().map(|(d, _)| d.as_str()).collect();
-    // 用户自定义 hosts 与节点快照共用 dns-node 预置应答；同域名时节点快照优先
-    // （防环路优先于用户映射，节点拨号不能被用户 hosts 改道）
-    let user_hosts = setting.dns_hosts_entries().unwrap_or_default();
-    let mut hosted_all: Vec<String> = hosted.iter().map(|d| d.to_string()).collect();
-    for (d, _) in &user_hosts {
-        if !hosted_all.contains(d) {
-            hosted_all.push(d.clone());
-        }
-    }
-    if !hosted_all.is_empty() {
-        dns_rules.push(json!({"domain": hosted_all, "server": "dns-node"}));
-    }
-    let unhosted: Vec<&str> = exclude_domains.iter().map(|d| d.as_str()).filter(|d| !hosted.contains(d)).collect();
-    if !unhosted.is_empty() {
-        dns_rules.push(json!({"domain": unhosted, "server": "dns-local"}));
-    }
-    if rs.geosite_cn {
-        dns_rules.push(json!({"rule_set": "geosite-cn", "server": "dns-local"}));
-    }
-    // sniff 在最前：域名排除与 hijack-dns 的 protocol 匹配都依赖嗅探元数据
-    // process_name 是防环路的主防线：Xray 拨节点服务器的流量一律直连。
-    // 只靠 IP 快照排除不够——CDN 节点域名会轮换 IP，且 Reality 的 TLS SNI 是伪装域名、
-    // 不是节点域名，域名规则也命中不了；按进程排除与 IP/SNI 无关。
-    // 放在 hijack-dns 之后：Xray 的 DNS 查询仍被劫持由 sing-box 应答（节点域名走 dns-local）。
-    // 用户在设置里填的 TUN 排除进程（tun_exclude_processes）追加在 xray 之后，去空去重。
-    // Windows 上进程名带 .exe 后缀，两个都列（防环路主防线在 Windows 上同样生效）
-    // juicity-client 同理：它拨节点服务器的 QUIC 流量必须直连，否则被 TUN 捕获经自身链式出口成环
-    // sing-box 一并排除：测速等临时 sing-box 核心拨节点的流量若再被 TUN 捕获，
-    // 会形成 TUN->临时核心->TUN 的双跳环路；hapfq-sing-box 是 TUN helper 内的副本名
-    let mut process_names: Vec<String> = vec!["xray".to_string(), "xray.exe".to_string(), "sing-box".to_string(), "sing-box.exe".to_string(), "hapfq-sing-box".to_string(), "hapfq-sing-box.exe".to_string(), "juicity-client".to_string(), "juicity-client.exe".to_string()];
-    for p in setting.tun_exclude_processes.split(',') {
-        let p = p.trim();
-        if !p.is_empty() && !process_names.iter().any(|x| x == p) {
-            process_names.push(p.to_string());
-        }
-    }
-    let mut rules: Vec<Value> = vec![json!({"action": "sniff"})];
-    if setting.dns_hijack == "no" {
-        // 不劫持：DNS 直连原解析器（系统 DNS 语义）
-        rules.push(json!({"protocol": "dns", "action": "route", "outbound": "direct"}));
-    } else {
-        rules.push(json!({"protocol": "dns", "action": "hijack-dns"}));
-    }
-    rules.push(json!({"process_name": process_names, "action": "route", "outbound": "direct"}));
-    if !exclude_cidrs.is_empty() {
-        rules.push(json!({"ip_cidr": exclude_cidrs, "action": "route", "outbound": "direct"}));
-    }
-    if !exclude_domains.is_empty() {
-        rules.push(json!({"domain": exclude_domains, "action": "route", "outbound": "direct"}));
-    }
-    let final_out = if use_rules_text(setting, custom_rules) {
-        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, None);
-        rules.extend(custom);
-        fin
-    } else {
-        let (preset, fin) = preset_singbox_rules(setting, &rs, None);
-        rules.extend(preset);
-        fin
-    };
-    let mut dns_servers: Vec<Value> = Vec::new();
-    if !node_hosts.is_empty() || !user_hosts.is_empty() {
-        let mut predefined = serde_json::Map::new();
-        for (d, ips) in &user_hosts {
-            predefined.insert(d.clone(), json!(ips));
-        }
-        for (d, ips) in node_hosts {
-            predefined.insert(d.clone(), json!(ips));
-        }
-        dns_servers.push(json!({"type": "hosts", "tag": "dns-node", "predefined": predefined}));
-    }
-    // dns-local/dns-remote 按 dns_mode 建（custom 时 dns-local 用首选服务器）；防污染语义不变
-    let (mode_servers, dns_final) = sb_dns_servers(setting, true);
-    dns_servers.extend(mode_servers);
-    let mut chain_outbounds = vec![
-        json!({"type": "socks", "tag": "proxy", "server": "127.0.0.1", "server_port": socks_port, "version": "5"}),
-        json!({"type": "direct", "tag": "direct"}),
-        json!({"type": "block", "tag": "block"}),
-    ];
-    chain_outbounds.extend(ext_outbounds_json(ext_outbounds));
-    json!({
-        "log": {"level": sb_log_level(setting)},
-        "dns": {
-            "servers": dns_servers,
-            "rules": dns_rules,
-            "final": dns_final,
-            "strategy": "prefer_ipv4"
-        },
-        "inbounds": [tun_inbound_excluding(exclude_cidrs)],
-        "outbounds": chain_outbounds,
-        "route": {
-            "rules": rules,
-            "rule_set": ruleset_entries(rules_dir, &rs),
-            "final": final_out,
-            "default_domain_resolver": "dns-local",
-            "auto_detect_interface": true
-        }
-    })
 }

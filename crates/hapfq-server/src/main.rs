@@ -517,6 +517,8 @@ struct App {
     update_check: Mutex<UpdateCheckState>,
     /// 本体在线更新状态（下载/校验/安装）与取消标记
     selfupdate: Mutex<SelfUpdateState>,
+    /// Geo 数据更新进度（5 文件并行下载，页面轮询显示每文件状态）
+    geo_update: Mutex<GeoUpdateStatus>,
     selfupdate_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
     /// 避免旧守护还没退出时探活误报「已重启」
@@ -1604,7 +1606,7 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
     if as_subscription {
         // 抓取在锁外做：fetch_subscription_routed 内部要读 setting/ports，持锁抓取会死锁，
         // 且网络等待期间不该挡住其他请求
-        match fetch_subscription_routed(&app, &text).await {
+        match fetch_subscription_routed(app, &text).await {
             Ok((body, userinfo)) => {
                 let (nodes, skipped) = parse_subscription_report(&body, &text);
                 if nodes.is_empty() {
@@ -1635,7 +1637,7 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                 }
                 let cleaned = st.clean_bogus_subscription_nodes();
                 let _ = save_state(&st);
-                log(&app, format!("import subscription {text}: {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", skipped.len())).await;
+                log(app, format!("import subscription {text}: {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", skipped.len())).await;
                 return import_response_counts(&st, n, &skipped, "subscription", cleaned, deduped, filtered);
             }
             Err(e) => return fail(format!("fetch subscription failed: {e}")),
@@ -1650,7 +1652,7 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
     let n = nodes.len();
     st.servers.extend(nodes);
     let _ = save_state(&st);
-    log(&app, format!("import {n} server(s), {} skipped", skipped.len())).await;
+    log(app, format!("import {n} server(s), {} skipped", skipped.len())).await;
     import_response(&st, n, &skipped, "server", 0)
 }
 
@@ -3670,13 +3672,12 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
                 let _ = save_state(&st);
             }
             let restored = start_core(&app).await;
-            if sys_on {
-                if restored.is_ok() {
+            if sys_on
+                && restored.is_ok() {
                     let mode = if sys_mode == "rule" { "rule" } else { "global" };
                     let _ = set_system_proxy(true, mode, &old).await;
                 }
                 // 恢复失败时 start_core 已回滚关系统代理，不再指向死端口
-            }
             return fail(format!("新端口启动核心失败（{e}），已恢复原端口（socks {} http {} 规则 {}）。", old.socks5, old.http, old.http_with_pac));
         }
     }
@@ -3794,7 +3795,8 @@ async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, tim
             log(app, format!("镜像下载失败，已回退官方地址重试: {url}")).await;
         }
         for (label, extra) in &attempts {
-            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string()];
+            // 速度下限：30 秒内平均低于 10KB/s 判死换路线，死路线不再烧满 --max-time
+            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), timeout_secs.to_string(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
             args.extend(win_curl_extra());
             args.extend(extra.iter().cloned());
             args.push("-o".into());
@@ -3883,6 +3885,24 @@ struct PresetBody {
 }
 
 async fn put_rules_preset(AxState(app): AxState<Shared>, Json(b): Json<PresetBody>) -> Response {
+    // 切到 GFWList 模式时优先用单独更新缓存的域名清单生成规则（无缓存走预设兜底文本）
+    if b.mode == "gfwlist" {
+        if let Some(domains) = gfwlist_cached_domains() {
+            let text = gfwlist_rules_text(&domains);
+            if parse_rules(&text).is_ok() {
+                {
+                    let mut st = app.state.lock().await;
+                    preserve_custom(&mut st);
+                    st.rules_text = text.clone();
+                    st.setting.pac_mode = "gfwlist".into();
+                    let _ = save_state(&st);
+                }
+                log(&app, format!("分流模式切换为 gfwlist（用缓存域名清单 {} 个）", domains.len())).await;
+                restart_if_running(&app).await;
+                return ok(json!({"rules": text, "mode": "gfwlist"}));
+            }
+        }
+    }
     let text = {
         let mut st = app.state.lock().await;
         match apply_preset(&mut st, &b.mode) {
@@ -3914,7 +3934,7 @@ fn gfwlist_extract_domain(line: &str) -> Option<String> {
         None => s,
     };
     let s = s.trim_start_matches("*.");
-    let end = s.find(|c| matches!(c, '/' | '^' | '*' | ':' | '?' | '#' | ' ')).unwrap_or(s.len());
+    let end = s.find(['/', '^', '*', ':', '?', '#', ' ']).unwrap_or(s.len());
     let host = s[..end].trim().trim_start_matches("*.").trim_start_matches('.').to_ascii_lowercase();
     if host.is_empty() || !host.contains('.') || host.parse::<std::net::IpAddr>().is_ok() {
         return None;
@@ -3970,8 +3990,19 @@ fn gfwlist_rules_text(domains: &[String]) -> String {
     s
 }
 
-/// 下载并应用 GFWList：成功返回 (域名数, 跳过白名单数, 跳过其他数)。
-async fn update_gfwlist(app: &Shared) -> Result<(usize, usize, usize), String> {
+/// GFWList 域名缓存（单独更新时落盘；切到 GFWList 模式时优先用缓存生成规则，
+/// 这样在更新页单独刷新 GFWList 不必先切换分流模式）
+fn gfwlist_cached_domains() -> Option<Vec<String>> {
+    let v = read_meta("gfwlist-domains.json");
+    let arr = v.get("domains")?.as_array()?;
+    let domains: Vec<String> = arr.iter().filter_map(|d| d.as_str().map(|s| s.to_string())).collect();
+    if domains.is_empty() { None } else { Some(domains) }
+}
+
+/// 下载 GFWList 并缓存域名：成功返回 (域名数, 跳过白名单数, 跳过其他数, 是否已应用为当前规则)。
+/// apply=true（分流页按钮）或当前已是 gfwlist 模式时立即应用为当前规则；
+/// apply=false（更新页单独更新）且不在 gfwlist 模式时只刷新缓存，不擅自切换用户分流模式。
+async fn update_gfwlist(app: &Shared, apply: bool) -> Result<(usize, usize, usize, bool), String> {
     let tmp = data_dir().join(".gfwlist-dl.txt");
     download_file(app, GFWLIST_URL, &tmp, 120).await?;
     let raw = std::fs::read_to_string(&tmp).map_err(|e| format!("读取 GFWList 失败: {e}"))?;
@@ -3993,31 +4024,46 @@ async fn update_gfwlist(app: &Shared) -> Result<(usize, usize, usize), String> {
     let text = gfwlist_rules_text(&parsed.domains);
     parse_rules(&text)?;
     let n = parsed.domains.len();
-    {
+    write_meta("gfwlist-domains.json", &json!({"domains": parsed.domains}));
+    let applied = {
         let mut st = app.state.lock().await;
-        preserve_custom(&mut st);
-        st.rules_text = text;
-        st.setting.pac_mode = "gfwlist".into();
-        let _ = save_state(&st);
-    }
+        if apply || st.setting.pac_mode == "gfwlist" {
+            preserve_custom(&mut st);
+            st.rules_text = text;
+            st.setting.pac_mode = "gfwlist".into();
+            let _ = save_state(&st);
+            true
+        } else {
+            false
+        }
+    };
     write_meta("gfwlist-meta.json", &json!({
         "updatedAt": now_secs(),
         "domainCount": n,
         "skippedWhitelist": parsed.skipped_whitelist,
         "skippedOther": parsed.skipped_other,
     }));
-    log(app, format!("GFWList 已更新：{n} 个域名（跳过白名单 {}、其他 {}）", parsed.skipped_whitelist, parsed.skipped_other)).await;
-    restart_if_running(app).await;
-    Ok((n, parsed.skipped_whitelist, parsed.skipped_other))
+    log(app, format!("GFWList 已更新：{n} 个域名（跳过白名单 {}、其他 {}{}）", parsed.skipped_whitelist, parsed.skipped_other, if applied { "" } else { "；仅刷新缓存，未切换分流模式" })).await;
+    if applied {
+        restart_if_running(app).await;
+    }
+    Ok((n, parsed.skipped_whitelist, parsed.skipped_other, applied))
 }
 
-async fn post_gfwlist_update(AxState(app): AxState<Shared>) -> Response {
-    match update_gfwlist(&app).await {
-        Ok((n, wl, other)) => ok(json!({
+async fn post_gfwlist_update(AxState(app): AxState<Shared>, body: axum::body::Bytes) -> Response {
+    // body 可选：{"switchMode":false} 表示只刷新缓存（更新页单独更新）；
+    // 无 body（分流页按钮）按旧语义立即应用
+    let apply = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("switchMode").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+    match update_gfwlist(&app, apply).await {
+        Ok((n, wl, other, applied)) => ok(json!({
             "domainCount": n,
             "skippedWhitelist": wl,
             "skippedOther": other,
             "updatedAt": now_secs(),
+            "applied": applied,
             "mode": "gfwlist",
         })),
         Err(e) => fail(format!("GFWList 更新失败: {e}")),
@@ -4041,8 +4087,8 @@ async fn gfwlist_auto_update_loop(app: Shared) {
             }
         };
         if due {
-            match update_gfwlist(&app).await {
-                Ok((n, _, _)) => log(&app, format!("auto-update GFWList: {n} domains")).await,
+            match update_gfwlist(&app, true).await {
+                Ok((n, _, _, _)) => log(&app, format!("auto-update GFWList: {n} domains")).await,
                 Err(e) => log(&app, format!("auto-update GFWList failed: {e}")).await,
             }
         }
@@ -4112,19 +4158,104 @@ async fn geo_singbox_gate(dl_dir: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("新 Geo 数据未通过 sing-box 真核心校验: {e}"))
 }
 
+/// Geo 更新每文件进度（页面轮询显示：状态/大小/失败时各路线错误摘要）
+#[derive(Clone, Default)]
+struct GeoFileProgress {
+    name: String,
+    /// pending / downloading / redownloading / done / failed
+    status: String,
+    size: u64,
+    error: String,
+}
+
+#[derive(Clone, Default)]
+struct GeoUpdateStatus {
+    running: bool,
+    /// idle / downloading / verifying / installing / done / failed
+    phase: String,
+    files: Vec<GeoFileProgress>,
+    error: String,
+    updated_at: i64,
+}
+
+fn geo_status_json(st: &GeoUpdateStatus) -> Value {
+    json!({
+        "running": st.running,
+        "phase": if st.phase.is_empty() { "idle" } else { &st.phase },
+        "files": st.files.iter().map(|f| json!({"name": f.name, "status": f.status, "size": f.size, "error": f.error})).collect::<Vec<_>>(),
+        "error": st.error,
+        "updatedAt": st.updated_at,
+    })
+}
+
+async fn geo_set_file(app: &Shared, name: &str, status: &str, size: u64, error: &str) {
+    let mut st = app.geo_update.lock().await;
+    if let Some(f) = st.files.iter_mut().find(|f| f.name == name) {
+        f.status = status.to_string();
+        if size > 0 {
+            f.size = size;
+        }
+        f.error = error.to_string();
+    }
+}
+
+async fn geo_fail(app: &Shared, dl_dir: &std::path::Path, msg: String) {
+    let _ = std::fs::remove_dir_all(dl_dir);
+    let mut st = app.geo_update.lock().await;
+    st.running = false;
+    st.phase = "failed".into();
+    st.error = msg;
+    log(app, format!("Geo 更新失败: {}", st.error)).await;
+}
+
+/// Geo 下载地址：HAPFQ_GEO_DOWNLOAD_BASE 可覆盖为本地模拟服务（e2e 验证并行与换路线用，
+/// 与 HAPFQ_GITHUB_API_BASE 同为测试钩子）；未设置走官方地址（再经镜像改写）。
+fn geo_job_url(name: &str, official: &str) -> String {
+    match std::env::var("HAPFQ_GEO_DOWNLOAD_BASE").ok().filter(|s| !s.trim().is_empty()) {
+        Some(base) => format!("{}/{name}", base.trim_end_matches('/')),
+        None => official.to_string(),
+    }
+}
+
 /// Geo 数据更新：Xray 的 geoip/geosite .dat（Loyalsoldier 规则库）+ sing-box 三个 .srs。
 /// geosite-gfw.srs 的实际来源是 SagerNet sing-geosite 的 geolocation-!cn 规则集
 /// （与 ensure_rulesets 的随附兜底一致，SagerNet 未单独发布 geosite-gfw 资产）。
 ///
-/// 流程：5 个文件先全部下载到 .geo-dl -> 基础校验（.srs 魔数 / .dat 大小）
+/// 流程：5 个文件并行下载到 .geo-dl（每文件 180 秒上限 + curl 速度下限快速换路线，
+/// 进度经 /api/geo/update/status 实时可见）-> 基础校验（.srs 魔数 / .dat 大小）
 /// -> 真核心校验门（Xray -test + sing-box check，有二进制才跑）
 /// -> 逐个备份 .bak 后 staged 原子替换 -> 核心运行中则重启，重启失败回滚全部文件再重启。
 /// 任一阶段失败都不动（或恢复）目标文件，不会留下新旧混杂的半套数据。
 async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.geo_update.lock().await;
+        if st.running {
+            return ok(json!({"started": false, "status": geo_status_json(&st)}));
+        }
+        st.running = true;
+        st.phase = "downloading".into();
+        st.error = String::new();
+        st.files = ["geoip.dat", "geosite.dat", "geosite-cn.srs", "geoip-cn.srs", "geosite-gfw.srs"]
+            .iter()
+            .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new() })
+            .collect();
+    }
+    let app2 = app.clone();
+    tokio::spawn(async move { run_geo_update(app2).await });
+    let st = app.geo_update.lock().await;
+    ok(json!({"started": true, "status": geo_status_json(&st)}))
+}
+
+async fn get_geo_update_status(AxState(app): AxState<Shared>) -> Response {
+    let st = app.geo_update.lock().await;
+    ok(geo_status_json(&st))
+}
+
+async fn run_geo_update(app: Shared) {
     let dl_dir = data_dir().join(".geo-dl");
     let _ = std::fs::remove_dir_all(&dl_dir);
     let _ = std::fs::create_dir_all(&dl_dir);
-    // (文件名, URL, 是否 .srs)
+    // (文件名, 官方 URL, 是否 .srs)
     let jobs: [(&str, &str, bool); 5] = [
         ("geoip.dat", "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", false),
         ("geosite.dat", "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", false),
@@ -4132,13 +4263,42 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
         ("geoip-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs", true),
         ("geosite-gfw.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-%21cn.srs", true),
     ];
-    // 阶段一：全部下载。任一失败直接收工，目标文件一个不动
-    for (name, url, _) in jobs {
-        let tmp = dl_dir.join(name);
-        if let Err(e) = download_file(&app, url, &tmp, 300).await {
-            let _ = std::fs::remove_dir_all(&dl_dir);
-            return fail(format!("Geo 更新失败（{name}）: {e}"));
+    // 阶段一：5 个文件并行下载。任一失败直接收工，目标文件一个不动
+    let mut handles = Vec::new();
+    for (name, official, _) in jobs {
+        let app2 = app.clone();
+        let dl2 = dl_dir.clone();
+        let url = geo_job_url(name, official);
+        handles.push(tokio::spawn(async move {
+            geo_set_file(&app2, name, "downloading", 0, "").await;
+            let tmp = dl2.join(name);
+            match download_file(&app2, &url, &tmp, 180).await {
+                Ok(size) => {
+                    geo_set_file(&app2, name, "done", size, "").await;
+                    Ok(())
+                }
+                Err(e) => {
+                    geo_set_file(&app2, name, "failed", 0, &e).await;
+                    Err(format!("{name}: {e}"))
+                }
+            }
+        }));
+    }
+    let mut dl_errs: Vec<String> = Vec::new();
+    for h in handles {
+        match h.await {
+            Ok(Err(e)) => dl_errs.push(e),
+            Err(e) => dl_errs.push(format!("下载任务异常: {e}")),
+            Ok(Ok(())) => {}
         }
+    }
+    if !dl_errs.is_empty() {
+        geo_fail(&app, &dl_dir, format!("Geo 下载失败（{} 个文件）: {}", dl_errs.len(), dl_errs.join(" | "))).await;
+        return;
+    }
+    {
+        let mut st = app.geo_update.lock().await;
+        st.phase = "verifying".into();
     }
     // 阶段二：基础校验。镜像给了错文件时回退官方地址重下一次再验（校验标准不降）
     let mut files: Vec<Value> = Vec::new();
@@ -4153,27 +4313,35 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
         };
         if !check(&tmp) && !github_mirror(&app).await.is_empty() {
             log(&app, format!("Geo 文件 {name} 镜像内容校验失败，已回退官方地址重试")).await;
+            geo_set_file(&app, name, "redownloading", 0, "镜像内容校验失败，回退官方地址重下").await;
             let _ = std::fs::remove_file(&tmp);
-            if let Err(e) = download_file_opts(&app, url, &tmp, 300, false).await {
-                let _ = std::fs::remove_dir_all(&dl_dir);
-                return fail(format!("Geo 更新失败（{name}）: 官方地址重下失败: {e}"));
+            if let Err(e) = download_file_opts(&app, &geo_job_url(name, url), &tmp, 180, false).await {
+                geo_set_file(&app, name, "failed", 0, &e).await;
+                geo_fail(&app, &dl_dir, format!("Geo 更新失败（{name}）: 官方地址重下失败: {e}")).await;
+                return;
             }
         }
         let size = file_size(&tmp);
         if !check(&tmp) {
-            let _ = std::fs::remove_dir_all(&dl_dir);
-            return fail(format!("Geo 更新失败（{name}）: 下载内容校验不通过（{size} B）"));
+            geo_set_file(&app, name, "failed", size, "下载内容校验不通过").await;
+            geo_fail(&app, &dl_dir, format!("Geo 更新失败（{name}）: 下载内容校验不通过（{size} B）")).await;
+            return;
         }
+        geo_set_file(&app, name, "done", size, "").await;
         files.push(json!({"name": name, "size": size, "url": url}));
     }
     // 阶段三：真核心校验门
     if let Err(e) = geo_xray_gate(&app, &dl_dir).await {
-        let _ = std::fs::remove_dir_all(&dl_dir);
-        return fail(format!("Geo 更新失败: {e}"));
+        geo_fail(&app, &dl_dir, format!("Geo 更新失败: {e}")).await;
+        return;
     }
     if let Err(e) = geo_singbox_gate(&dl_dir).await {
-        let _ = std::fs::remove_dir_all(&dl_dir);
-        return fail(format!("Geo 更新失败: {e}"));
+        geo_fail(&app, &dl_dir, format!("Geo 更新失败: {e}")).await;
+        return;
+    }
+    {
+        let mut st = app.geo_update.lock().await;
+        st.phase = "installing".into();
     }
     // 阶段四：备份 + staged 原子替换；中途失败回滚已替换的文件
     let mut replaced: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
@@ -4184,8 +4352,8 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
             Ok(bak) => replaced.push((dest, bak)),
             Err(e) => {
                 rollback_files(&replaced);
-                let _ = std::fs::remove_dir_all(&dl_dir);
-                return fail(format!("Geo 更新失败（{name}）: {e}（已回滚）"));
+                geo_fail(&app, &dl_dir, format!("Geo 更新失败（{name}）: {e}（已回滚）")).await;
+                return;
             }
         }
     }
@@ -4193,21 +4361,21 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
     if core_running(&app).await {
         if let Err(e) = start_core(&app).await {
             rollback_files(&replaced);
-            let _ = std::fs::remove_dir_all(&dl_dir);
-            return match start_core(&app).await {
-                Ok(()) => {
-                    log(&app, format!("Geo 更新后核心重启失败，已回滚旧数据: {e}")).await;
-                    fail(format!("Geo 更新后核心重启失败，已回滚旧数据: {e}"))
-                }
-                Err(e2) => fail(format!("Geo 更新后核心重启失败且回滚后仍无法启动: {e}; 回滚后: {e2}")),
-            };
+            match start_core(&app).await {
+                Ok(()) => geo_fail(&app, &dl_dir, format!("Geo 更新后核心重启失败，已回滚旧数据: {e}")).await,
+                Err(e2) => geo_fail(&app, &dl_dir, format!("Geo 更新后核心重启失败且回滚后仍无法启动: {e}; 回滚后: {e2}")).await,
+            }
+            return;
         }
     }
     let _ = std::fs::remove_dir_all(&dl_dir);
     let updated_at = now_secs();
     write_meta("geo-meta.json", &json!({"updatedAt": updated_at, "files": files}));
     log(&app, "Geo 数据已更新（geoip/geosite .dat + 3 个 .srs）".into()).await;
-    ok(json!({"files": files, "updatedAt": updated_at}))
+    let mut st = app.geo_update.lock().await;
+    st.running = false;
+    st.phase = "done".into();
+    st.updated_at = updated_at;
 }
 
 /// 解析 `xray version` 输出首行版本（形如 "Xray 26.11.9 (Xray, Penetrates Everything.) ..."）
@@ -4912,13 +5080,10 @@ async fn app_update_loop(app: Shared) {
         // 自动下载无从触发（2026-12-17 真机：2.2.6 已发布、页面仍显示已是最新）
         let success_interval = if app.state.lock().await.setting.auto_update_download { 3600 } else { 24 * 3600 };
         if update_check_due(last_success, last_attempt, now_secs(), success_interval) {
-            match check_app_update(&app).await {
-                Ok(ver) => {
-                    if version_newer(&ver, VERSION) {
-                        log(&app, format!("HapFQ 有新版本 v{ver}（当前 v{VERSION}）：{APP_RELEASE_URL}")).await;
-                    }
+            if let Ok(ver) = check_app_update(&app).await {
+                if version_newer(&ver, VERSION) {
+                    log(&app, format!("HapFQ 有新版本 v{ver}（当前 v{VERSION}）：{APP_RELEASE_URL}")).await;
                 }
-                Err(_) => {}
             }
         }
         // 自动升级节拍：已知新版且未就绪时后台下载（失败内部按 1 小时退避）
@@ -5191,6 +5356,7 @@ async fn get_core_updates(AxState(app): AxState<Shared>) -> Response {
         "tunSingbox": {"current": tun_current},
         "geoUpdatedAt": read_meta("geo-meta.json").get("updatedAt").cloned().unwrap_or(json!(0)),
         "gfwlistUpdatedAt": read_meta("gfwlist-meta.json").get("updatedAt").cloned().unwrap_or(json!(0)),
+        "gfwlistDomainCount": read_meta("gfwlist-meta.json").get("domainCount").cloned().unwrap_or(json!(0)),
     }))
 }
 
@@ -5221,7 +5387,6 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
     let zip_path = dl_dir.join(asset);
     let dgst_path = dl_dir.join(format!("{asset}.dgst"));
     // 先镜像下载并按官方 dgst 验 SHA-256；校验不过回退官方地址重下一次（校验标准不降）
-    let mut bytes: Vec<u8> = Vec::new();
     for use_mirror in [true, false] {
         download_file_opts(app, &format!("{base}/{asset}"), &zip_path, 600, use_mirror).await?;
         download_file_opts(app, &format!("{base}/{asset}.dgst"), &dgst_path, 120, use_mirror).await?;
@@ -5231,7 +5396,7 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
             .find_map(|l| l.trim().strip_prefix("SHA2-256="))
             .map(|s| s.trim().to_ascii_lowercase())
             .ok_or("dgst 里没有 SHA2-256 行")?;
-        bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 Xray 包失败: {e}"))?;
+        let bytes = std::fs::read(&zip_path).map_err(|e| format!("读取 Xray 包失败: {e}"))?;
         if sha256_hex_bytes(&bytes) == expected {
             break;
         }
@@ -5398,7 +5563,7 @@ async fn post_core_update(AxState(app): AxState<Shared>, Json(b): Json<CoreUpdat
 }
 
 async fn restart_if_running(app: &Shared) {
-    if core_running(&app).await {
+    if core_running(app).await {
         let _ = start_core(app).await;
     }
 }
@@ -5517,7 +5682,7 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
     if stop {
         stop_core(app, true).await;
         log(app, format!("subscription {address} updated: connected node disappeared, core stopped")).await;
-    } else if reload && core_running(&app).await {
+    } else if reload && core_running(app).await {
         match start_core(app).await {
             Ok(()) => log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered), core reloaded")).await,
             Err(e) => log(app, format!("subscription {address} updated but core reload failed: {e}")).await,
@@ -6790,7 +6955,7 @@ async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return fail(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
     }
-    if on && !core_running(&app).await {
+    if on && !core_running(app).await {
         return fail("先启动核心再开系统代理，否则全机流量会指向未运行的代理端口而断网");
     }
     // TUN 与系统代理互斥（双向）：TUN 已捕获全机流量，再开系统代理只会多一层重复分流
@@ -6854,6 +7019,7 @@ fn router(app: Shared) -> Router {
         .route("/api/rules/preset", axum::routing::put(put_rules_preset))
         .route("/api/rules/gfwlist/update", post(post_gfwlist_update))
         .route("/api/geo/update", post(post_geo_update))
+        .route("/api/geo/update/status", get(get_geo_update_status))
         .route("/api/core/updates", get(get_core_updates))
         .route("/api/core/update", post(post_core_update))
         .route("/api/outbounds", get(get_outbounds))
@@ -7184,6 +7350,7 @@ async fn main() {
             }
         }),
         selfupdate: Mutex::new(SelfUpdateState::from_meta()),
+        geo_update: Mutex::new(GeoUpdateStatus::default()),
         selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if let Some(e) = bind_err {
@@ -7222,6 +7389,23 @@ async fn main() {
 mod tests {
     use super::is_subscription_url;
     use super::{should_cleanup_dead_core, sysproxy_needs_rollback, tun_display_running};
+
+    #[test]
+    fn geo_status_json_shape() {
+        let mut st = super::GeoUpdateStatus::default();
+        let v = super::geo_status_json(&st);
+        assert_eq!(v["phase"], "idle");
+        assert_eq!(v["running"], false);
+        st.running = true;
+        st.phase = "downloading".into();
+        st.files = vec![super::GeoFileProgress { name: "geoip.dat".into(), status: "failed".into(), size: 0, error: "直连: 超时; SOCKS: 拒绝".into() }];
+        let v = super::geo_status_json(&st);
+        assert_eq!(v["files"][0]["name"], "geoip.dat");
+        assert_eq!(v["files"][0]["status"], "failed");
+        assert!(v["files"][0]["error"].as_str().unwrap().contains("直连"));
+        // 未设测试覆盖时 Geo 地址走官方
+        assert_eq!(super::geo_job_url("geoip.dat", "https://example.com/geoip.dat"), "https://example.com/geoip.dat");
+    }
 
     #[test]
     fn scutil_proxy_parse_prefers_socks() {
@@ -7299,7 +7483,7 @@ mod tests {
         let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", "https://gh-proxy.com/");
         assert_eq!(c.len(), 2);
         assert_eq!(c[0], ("https://gh-proxy.com/https://github.com/a/b/releases/download/v1/x.zip".to_string(), true));
-        assert_eq!(c[1].1, false);
+        assert!(!c[1].1);
         // API 与非 GitHub 不产生镜像候选
         let c = super::mirror_candidates("https://api.github.com/repos/a/b/releases/latest", "https://gh-proxy.com/");
         assert_eq!(c.len(), 1);
