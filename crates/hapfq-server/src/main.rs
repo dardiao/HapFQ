@@ -2350,6 +2350,7 @@ fn curl_exit_human(code: Option<i32>) -> &'static str {
         Some(22) => "服务器返回 HTTP 错误",
         Some(23) => "写文件失败（磁盘空间或权限）",
         Some(28) => "超时",
+        Some(33) => "服务器不支持断点续传",
         Some(35) => "SSL 连接失败",
         Some(47) => "重定向过多",
         Some(56) => "接收数据中断",
@@ -4581,17 +4582,19 @@ fn mirror_candidates_dl(url: &str, ranked: &[String]) -> Vec<(String, Option<Str
     c
 }
 
-/// 测速探针目标 URL：官方小文件（gfwlist.txt 约百 KB，range 取前 64KB 计时）；
-/// 测试注入基址时用基址下的 probe.bin（本地模拟服务任意路径可服务）。
+/// 测速探针目标 URL：geoip.dat 的 release 资产（range 取前 512KB 计时）。
+/// 用 release 资产形态测速而非 raw 小文件：大文件下载（核心、Geo .dat）走的正是
+/// releases/download 重定向链，64KB 小样本测不出镜像对大文件的吞吐与重定向支持，
+/// 曾出现「测速最快、.dat 却下不完」。测试注入基址时用基址下的 probe.bin。
 fn mirror_probe_url() -> String {
     if let Some(p) = asset_extra_prefix() {
         return format!("{}probe.bin", p);
     }
-    "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt".to_string()
+    "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat".to_string()
 }
 
-/// 对单个镜像测速：经当前下载路线依次尝试，range 请求取前 64KB，
-/// 5 秒超时判不可用。返回 (耗时 ms, 吞吐 KB/s)；全路线失败为 None。
+/// 对单个镜像测速：经当前下载路线依次尝试，range 请求取前 512KB，
+/// 10 秒超时判不可用。返回 (耗时 ms, 吞吐 KB/s)；全路线失败为 None。
 async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
     let target = mirror_probe_url();
     let Some(url) = mirror_rewrite_dl(&target, mirror) else {
@@ -4601,8 +4604,8 @@ async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
     for (_label, extra) in &attempts {
         let mut args: Vec<String> = vec![
             "curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(),
-            "--connect-timeout".into(), "5".into(), "--max-time".into(), "5".into(),
-            "-r".into(), "0-65535".into(),
+            "--connect-timeout".into(), "5".into(), "--max-time".into(), "10".into(),
+            "-r".into(), "0-524287".into(),
             "-o".into(), null_dev().into(),
             "-w".into(), "%{time_total} %{size_download}".into(),
         ];
@@ -4610,7 +4613,7 @@ async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
         args.extend(extra.iter().cloned());
         args.push(url.clone());
         let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-        if let Ok(out) = run_tool(&refs, Duration::from_secs(8)).await {
+        if let Ok(out) = run_tool(&refs, Duration::from_secs(13)).await {
             let mut it = out.split_whitespace();
             let secs: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
             let bytes: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -4743,6 +4746,281 @@ async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path,
         }
     }
     let _ = std::fs::remove_file(&tmp);
+    Err(errs.join("; "))
+}
+
+// ---------- 大文件续传下载（Geo .dat 等） ----------
+// 背景：geoip.dat 约 16.6MB、geosite.dat 约 11.8MB（2026-12-18 实测），旧路径
+// 每条路线 180 秒上限且不续传：镜像以 15KB/s 涓流时速度下限（30 秒 <10KB/s）
+// 不触发、180 秒上限先到，换路线从零再来，大文件永远下不完。
+// 新路径：HEAD 拿总大小 -> curl -C - 跨路线续传（同总大小才续，防不同构建混拼）
+// -> 停滞看门狗（启动 15 秒宽限后，10 秒无新增字节判死换路线，保留已下部分）
+// -> 进度经 mpsc 回报（已下载/总大小/当前来源）。校验门不在此层（调用方照旧）。
+
+/// 从 curl -I 输出取最后一个 Content-Length（重定向链以最终响应为准）。
+fn parse_last_content_length(headers: &str) -> Option<u64> {
+    let mut found = None;
+    for line in headers.lines() {
+        let t = line.trim();
+        if t.len() > 15 && t[..15].eq_ignore_ascii_case("content-length:") {
+            if let Ok(n) = t[15..].trim().parse::<u64>() {
+                found = Some(n);
+            }
+        }
+    }
+    found
+}
+
+#[derive(Debug, PartialEq)]
+enum ResumeAction {
+    /// 无已下部分，正常下载
+    Fresh,
+    /// 已下部分可续（同候选，或总大小一致）
+    Resume,
+    /// 已下部分已达总大小，直接完成
+    Complete,
+    /// 已下部分来源总大小不一致（疑似不同构建），丢弃重下
+    Discard,
+}
+
+fn resume_action(tmp_size: u64, tmp_total: Option<u64>, same_candidate: bool, cand_total: Option<u64>) -> ResumeAction {
+    if tmp_size == 0 {
+        return ResumeAction::Fresh;
+    }
+    if let Some(t) = cand_total {
+        if tmp_size >= t {
+            return if same_candidate || tmp_total == Some(t) { ResumeAction::Complete } else { ResumeAction::Discard };
+        }
+    }
+    if same_candidate {
+        return ResumeAction::Resume;
+    }
+    match (tmp_total, cand_total) {
+        (Some(a), Some(b)) if a == b => ResumeAction::Resume,
+        _ => ResumeAction::Discard,
+    }
+}
+
+/// 停滞看门狗：启动后 15 秒宽限（连接/重定向），之后 10 秒无新增字节判死。
+struct StallWatch {
+    started_ms: u64,
+    last_growth_ms: u64,
+    last_size: u64,
+}
+
+impl StallWatch {
+    fn new(now_ms: u64, start_size: u64) -> Self {
+        Self { started_ms: now_ms, last_growth_ms: now_ms, last_size: start_size }
+    }
+    /// 观察当前文件大小；返回 true 表示应杀掉本条路线换下一条。
+    fn observe(&mut self, now_ms: u64, size: u64) -> bool {
+        if size > self.last_size {
+            self.last_size = size;
+            self.last_growth_ms = now_ms;
+        }
+        now_ms.saturating_sub(self.started_ms) > 15_000 && now_ms.saturating_sub(self.last_growth_ms) > 10_000
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// HEAD 拿总大小（跟随重定向，取最终 Content-Length）；失败返回 None（不阻断下载）。
+async fn head_content_length(url: &str, extra: &[String]) -> Option<u64> {
+    let mut args: Vec<String> = vec!["curl".into(), "-sSIL".into(), "--http1.1".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "20".into()];
+    args.extend(win_curl_extra());
+    args.extend(extra.iter().cloned());
+    args.push(url.to_string());
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let out = run_tool(&refs, Duration::from_secs(25)).await.ok()?;
+    parse_last_content_length(&out)
+}
+
+/// Geo .dat 的 jsDelivr 备用来源（Loyalsoldier 的 release 分支，CDN 直达不经
+/// releases 重定向链）。注意：jsDelivr 对 GitHub 文件有 20MB 上限，.dat 超限时
+/// 该候选会失败并自动落到下一候选；@release 分支可能比 latest release 落后一个
+/// 构建，内容仍经调用方校验门（大小 + 真核心解析）把关。
+fn geo_jsdelivr_url(name: &str) -> Option<String> {
+    match name {
+        "geoip.dat" | "geosite.dat" => Some(format!("https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/{name}")),
+        _ => None,
+    }
+}
+
+/// 大文件续传下载：候选 = 镜像（测速排序）-> extra_candidates（如 jsDelivr）
+/// -> 官方；每候选依次试代理路线。进度经 progress 通道回报 (已下载, 总大小, 来源)。
+/// 返回 (大小, 命中来源)。
+async fn download_file_resumable(
+    app: &Shared,
+    url: &str,
+    dest: &std::path::Path,
+    extra_candidates: &[(String, String)],
+    use_mirror: bool,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<(u64, u64, String)>>,
+) -> Result<(u64, String), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let tmp = dest.with_extension("dl-tmp");
+    let err_file = dest.with_extension("dl-err");
+    let attempts = download_proxy_attempts(app).await;
+    let ranked = if use_mirror { ranked_mirrors(app).await } else { Vec::new() };
+    let mut candidates: Vec<(String, String)> = mirror_candidates_dl(url, &ranked)
+        .into_iter()
+        .map(|(u, m)| (u, m.unwrap_or_else(|| "官方".to_string())))
+        .collect();
+    // extra 候选插在官方之前
+    if !extra_candidates.is_empty() {
+        let official = candidates.pop();
+        candidates.extend(extra_candidates.iter().cloned());
+        if let Some(o) = official {
+            candidates.push(o);
+        }
+    }
+    let mut errs: Vec<String> = Vec::new();
+    let mut tmp_total: Option<u64> = None;
+    let mut tmp_cand: Option<usize> = None;
+    for (ci, (cand_url, via)) in candidates.iter().enumerate() {
+        // 本候选总大小：依次试代理路线 HEAD，任一成功即用
+        let mut cand_total: Option<u64> = None;
+        for (_label, extra) in &attempts {
+            if let Some(t) = head_content_length(cand_url, extra).await {
+                cand_total = Some(t);
+                break;
+            }
+        }
+        for (label, extra) in &attempts {
+            let mut retried_fresh = false;
+            loop {
+                let tmp_size = file_size(&tmp);
+                match resume_action(tmp_size, tmp_total, tmp_cand == Some(ci), cand_total) {
+                    ResumeAction::Complete => {
+                        let size = tmp_size;
+                        if let Err(e) = std::fs::rename(&tmp, dest) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!("保存下载文件失败: {e}"));
+                        }
+                        log(app, format!("download ok via {label}（{via}，续传已完整）: {url} ({size} B)")).await;
+                        return Ok((size, via.clone()));
+                    }
+                    ResumeAction::Discard => {
+                        let _ = std::fs::remove_file(&tmp);
+                        tmp_total = cand_total;
+                        tmp_cand = Some(ci);
+                    }
+                    ResumeAction::Fresh | ResumeAction::Resume => {
+                        if tmp_total.is_none() {
+                            tmp_total = cand_total;
+                        }
+                        tmp_cand = Some(ci);
+                    }
+                }
+                let start_size = file_size(&tmp);
+                let total = cand_total.unwrap_or(0);
+                if let Some(tx) = &progress {
+                    let _ = tx.send((start_size, total, via.clone()));
+                }
+                let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
+                if start_size > 0 {
+                    args.push("-C".into());
+                    args.push("-".into());
+                }
+                args.extend(win_curl_extra());
+                args.extend(extra.iter().cloned());
+                args.push("-o".into());
+                args.push(tmp.to_string_lossy().to_string());
+                args.push(cand_url.clone());
+                let err_out = std::fs::File::create(&err_file).ok();
+                let mut cmd = tokio::process::Command::new(&args[0]);
+                cmd.args(&args[1..]).stdout(std::process::Stdio::null());
+                if let Some(f) = err_out {
+                    cmd.stderr(std::process::Stdio::from(f));
+                }
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.push(format!("{label}（{via}）: 启动 curl 失败: {e}"));
+                        break;
+                    }
+                };
+                let t0 = now_ms();
+                let mut watch = StallWatch::new(t0, start_size);
+                let mut last_sent = start_size;
+                let outcome: Result<i32, String> = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st.code().unwrap_or(-1)),
+                        Ok(None) => {}
+                        Err(e) => break Err(format!("等待 curl 失败: {e}")),
+                    }
+                    let size = file_size(&tmp);
+                    if size != last_sent {
+                        last_sent = size;
+                        if let Some(tx) = &progress {
+                            let _ = tx.send((size, total, via.clone()));
+                        }
+                    }
+                    let now = now_ms();
+                    if watch.observe(now, size) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break Err(format!("路线停滞（10 秒无新增数据，已下 {} B，保留续传）", size));
+                    }
+                    if now.saturating_sub(t0) > 900_000 {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break Err("单条路线超过 900 秒上限".into());
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                };
+                let size = file_size(&tmp);
+                if let Some(tx) = &progress {
+                    let _ = tx.send((size, total, via.clone()));
+                }
+                match outcome {
+                    Ok(0) => {
+                        if size == 0 {
+                            errs.push(format!("{label}（{via}）: 下载结果为空"));
+                            break;
+                        }
+                        if total > 0 && size < total {
+                            errs.push(format!("{label}（{via}）: 文件不完整（{size}/{total} B），换路线续传"));
+                            break;
+                        }
+                        if let Err(e) = std::fs::rename(&tmp, dest) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!("保存下载文件失败: {e}"));
+                        }
+                        log(app, format!("download ok via {label}（{via}）: {url} ({size} B)")).await;
+                        return Ok((size, via.clone()));
+                    }
+                    Ok(code) => {
+                        let tail = std::fs::read_to_string(&err_file).unwrap_or_default();
+                        let tail = tail.trim().chars().rev().take(160).collect::<String>().chars().rev().collect::<String>();
+                        // 续传不被支持（33）或续传时服务器回 416（-f 下为 22）：删已下部分同路线重下一次
+                        if start_size > 0 && (code == 33 || code == 22) && !retried_fresh {
+                            retried_fresh = true;
+                            let _ = std::fs::remove_file(&tmp);
+                            tmp_total = cand_total;
+                            log(app, format!("{via} 不支持续传或区间无效，已清除已下部分重下: {url}")).await;
+                            continue;
+                        }
+                        errs.push(format!("{label}（{via}）: {}（curl 退出码 {code}）{}", curl_exit_human(Some(code)), if tail.is_empty() { String::new() } else { format!(": {tail}") }));
+                        break;
+                    }
+                    Err(e) => {
+                        errs.push(format!("{label}（{via}）: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if ci + 1 < candidates.len() {
+            log(app, format!("下载候选 {via} 失败，换下一个候选（已下 {} B 保留续传）: {url}", file_size(&tmp))).await;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&err_file);
     Err(errs.join("; "))
 }
 
@@ -5092,6 +5370,10 @@ struct GeoFileProgress {
     error: String,
     /// 实际命中的下载来源（镜像名或「官方」），页面进度展示用
     via: String,
+    /// 下载中已下载字节（续传累计），页面进度百分比用
+    downloaded: u64,
+    /// 文件总大小（HEAD 取得，未知为 0）
+    total: u64,
 }
 
 #[derive(Clone, Default)]
@@ -5108,7 +5390,7 @@ fn geo_status_json(st: &GeoUpdateStatus) -> Value {
     json!({
         "running": st.running,
         "phase": if st.phase.is_empty() { "idle" } else { &st.phase },
-        "files": st.files.iter().map(|f| json!({"name": f.name, "status": f.status, "size": f.size, "error": f.error, "via": f.via})).collect::<Vec<_>>(),
+        "files": st.files.iter().map(|f| json!({"name": f.name, "status": f.status, "size": f.size, "error": f.error, "via": f.via, "downloaded": f.downloaded, "total": f.total})).collect::<Vec<_>>(),
         "error": st.error,
         "updatedAt": st.updated_at,
     })
@@ -5126,6 +5408,20 @@ async fn geo_set_file_via(app: &Shared, name: &str, status: &str, size: u64, err
             f.size = size;
         }
         f.error = error.to_string();
+        if !via.is_empty() {
+            f.via = via.to_string();
+        }
+    }
+}
+
+/// 下载进度回报：只更新 downloaded/total/via，不动 status（状态机归 geo_set_file）。
+async fn geo_set_progress(app: &Shared, name: &str, downloaded: u64, total: u64, via: &str) {
+    let mut st = app.geo_update.lock().await;
+    if let Some(f) = st.files.iter_mut().find(|f| f.name == name) {
+        f.downloaded = downloaded;
+        if total > 0 {
+            f.total = total;
+        }
         if !via.is_empty() {
             f.via = via.to_string();
         }
@@ -5154,8 +5450,10 @@ fn geo_job_url(name: &str, official: &str) -> String {
 /// geosite-gfw.srs 的实际来源是 SagerNet sing-geosite 的 geolocation-!cn 规则集
 /// （与 ensure_rulesets 的随附兜底一致，SagerNet 未单独发布 geosite-gfw 资产）。
 ///
-/// 流程：5 个文件并行下载到 .geo-dl（每文件 180 秒上限 + curl 速度下限快速换路线，
-/// 进度经 /api/geo/update/status 实时可见）-> 基础校验（.srs 魔数 / .dat 大小）
+/// 流程：5 个文件下载到 .geo-dl（大文件优先、最多 3 路并发；续传下载器跨路线
+/// 保留已下部分，停滞 10 秒换路线，.dat 另有 jsDelivr 备用候选；进度含
+/// 已下载/总大小百分比与当前来源，经 /api/geo/update/status 实时可见）
+/// -> 基础校验（.srs 魔数 / .dat 大小）
 /// -> 真核心校验门（Xray -test + sing-box check，有二进制才跑）
 /// -> 逐个备份 .bak 后 staged 原子替换 -> 核心运行中则重启，重启失败回滚全部文件再重启。
 /// 任一阶段失败都不动（或恢复）目标文件，不会留下新旧混杂的半套数据。
@@ -5170,7 +5468,7 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
         st.error = String::new();
         st.files = ["geoip.dat", "geosite.dat", "geosite-cn.srs", "geoip-cn.srs", "geosite-gfw.srs"]
             .iter()
-            .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new(), via: String::new() })
+            .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new(), via: String::new(), downloaded: 0, total: 0 })
             .collect();
     }
     let app2 = app.clone();
@@ -5196,17 +5494,39 @@ async fn run_geo_update(app: Shared) {
         ("geoip-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs", true),
         ("geosite-gfw.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-%21cn.srs", true),
     ];
-    // 阶段一：5 个文件并行下载。任一失败直接收工，目标文件一个不动
+    // 阶段一：5 个文件下载（大文件优先占位、最多 3 路并发，避免 5 路抢带宽
+    // 把 .dat 拖进涓流）。任一失败直接收工，目标文件一个不动。
+    // .dat 走续传下载器（跨路线保留已下部分 + 停滞看门狗 + jsDelivr 备用候选），
+    // .srs 小文件同样走续传下载器（进度与换路线逻辑统一）。
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let test_base = std::env::var("HAPFQ_GEO_DOWNLOAD_BASE").ok().filter(|s| !s.trim().is_empty()).is_some();
     let mut handles = Vec::new();
     for (name, official, _) in jobs {
         let app2 = app.clone();
         let dl2 = dl_dir.clone();
+        let sem2 = sem.clone();
         let url = geo_job_url(name, official);
         handles.push(tokio::spawn(async move {
+            let _permit = sem2.acquire_owned().await;
             geo_set_file(&app2, name, "downloading", 0, "").await;
             let tmp = dl2.join(name);
-            match download_file_opts_via(&app2, &url, &tmp, 180, true).await {
+            let extra: Vec<(String, String)> = if test_base {
+                Vec::new()
+            } else {
+                geo_jsdelivr_url(name).map(|u| vec![(u, "jsDelivr".to_string())]).unwrap_or_default()
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, String)>();
+            let app3 = app2.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some((d, t, via)) = rx.recv().await {
+                    geo_set_progress(&app3, name, d, t, &via).await;
+                }
+            });
+            let r = download_file_resumable(&app2, &url, &tmp, &extra, true, Some(tx)).await;
+            let _ = fwd.await;
+            match r {
                 Ok((size, via)) => {
+                    geo_set_progress(&app2, name, size, size, &via).await;
                     geo_set_file_via(&app2, name, "done", size, "", &via).await;
                     Ok(())
                 }
@@ -5248,7 +5568,8 @@ async fn run_geo_update(app: Shared) {
             log(&app, format!("Geo 文件 {name} 镜像内容校验失败，已回退官方地址重试")).await;
             geo_set_file(&app, name, "redownloading", 0, "镜像内容校验失败，回退官方地址重下").await;
             let _ = std::fs::remove_file(&tmp);
-            if let Err(e) = download_file_opts(&app, &geo_job_url(name, url), &tmp, 180, false).await {
+            let _ = std::fs::remove_file(tmp.with_extension("dl-tmp"));
+            if let Err(e) = download_file_resumable(&app, &geo_job_url(name, url), &tmp, &[], false, None).await.map(|(sz, _)| sz) {
                 geo_set_file(&app, name, "failed", 0, &e).await;
                 geo_fail(&app, &dl_dir, format!("Geo 更新失败（{name}）: 官方地址重下失败: {e}")).await;
                 return;
@@ -9046,13 +9367,74 @@ mod tests {
         assert_eq!(v["running"], false);
         st.running = true;
         st.phase = "downloading".into();
-        st.files = vec![super::GeoFileProgress { name: "geoip.dat".into(), status: "failed".into(), size: 0, error: "直连: 超时; SOCKS: 拒绝".into(), via: String::new() }];
+        st.files = vec![super::GeoFileProgress { name: "geoip.dat".into(), status: "downloading".into(), size: 0, error: "直连: 超时; SOCKS: 拒绝".into(), via: "gh-proxy".into(), downloaded: 5_000_000, total: 16_644_992 }];
         let v = super::geo_status_json(&st);
         assert_eq!(v["files"][0]["name"], "geoip.dat");
-        assert_eq!(v["files"][0]["status"], "failed");
+        assert_eq!(v["files"][0]["status"], "downloading");
+        assert_eq!(v["files"][0]["downloaded"], 5_000_000);
+        assert_eq!(v["files"][0]["total"], 16_644_992);
+        assert_eq!(v["files"][0]["via"], "gh-proxy");
         assert!(v["files"][0]["error"].as_str().unwrap().contains("直连"));
         // 未设测试覆盖时 Geo 地址走官方
         assert_eq!(super::geo_job_url("geoip.dat", "https://example.com/geoip.dat"), "https://example.com/geoip.dat");
+    }
+
+    #[test]
+    fn resume_action_matrix() {
+        use super::ResumeAction::*;
+        // 无已下部分 -> 新下
+        assert_eq!(super::resume_action(0, None, false, Some(100)), Fresh);
+        // 同候选续传（总大小已知/未知都续）
+        assert_eq!(super::resume_action(50, Some(100), true, Some(100)), Resume);
+        assert_eq!(super::resume_action(50, None, true, None), Resume);
+        // 跨候选同总大小 -> 续（同构建）
+        assert_eq!(super::resume_action(50, Some(100), false, Some(100)), Resume);
+        // 跨候选总大小不同 -> 丢弃（不同构建防混拼）
+        assert_eq!(super::resume_action(50, Some(90), false, Some(100)), Discard);
+        // 跨候选总大小未知 -> 丢弃（保守）
+        assert_eq!(super::resume_action(50, None, false, Some(100)), Discard);
+        assert_eq!(super::resume_action(50, Some(100), false, None), Discard);
+        // 已下满：同候选或同总大小 -> 完成；来源不明 -> 丢弃
+        assert_eq!(super::resume_action(100, Some(100), false, Some(100)), Complete);
+        assert_eq!(super::resume_action(100, None, true, Some(100)), Complete);
+        assert_eq!(super::resume_action(100, Some(90), false, Some(100)), Discard);
+    }
+
+    #[test]
+    fn stall_watch_grace_and_stall() {
+        let mut w = super::StallWatch::new(0, 0);
+        // 宽限期（15s）内无数据不判死
+        assert!(!w.observe(10_000, 0));
+        assert!(!w.observe(14_999, 0));
+        // 过宽限且 10s 无增长 -> 判死
+        assert!(w.observe(16_000, 0));
+        // 有增长则重置停滞计时
+        let mut w2 = super::StallWatch::new(0, 1000);
+        assert!(!w2.observe(20_000, 2000));
+        assert!(!w2.observe(29_000, 2000));
+        assert!(w2.observe(31_000, 2000));
+        // 持续增长永不判死
+        let mut w3 = super::StallWatch::new(0, 0);
+        for i in 1..30u64 {
+            assert!(!w3.observe(i * 5_000, i * 1000));
+        }
+    }
+
+    #[test]
+    fn parse_last_content_length_cases() {
+        let h = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 16644992\r\nAccept-Ranges: bytes\r\n";
+        assert_eq!(super::parse_last_content_length(h), Some(16_644_992));
+        assert_eq!(super::parse_last_content_length("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"), None);
+        assert_eq!(super::parse_last_content_length(""), None);
+        assert_eq!(super::parse_last_content_length("Content-Length: abc\n"), None);
+    }
+
+    #[test]
+    fn geo_jsdelivr_only_dat() {
+        assert_eq!(super::geo_jsdelivr_url("geoip.dat").as_deref(), Some("https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat"));
+        assert!(super::geo_jsdelivr_url("geosite.dat").is_some());
+        assert!(super::geo_jsdelivr_url("geosite-cn.srs").is_none());
+        assert!(super::geo_jsdelivr_url("geoip-cn.srs").is_none());
     }
 
     #[test]
