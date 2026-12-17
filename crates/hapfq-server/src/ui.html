@@ -528,7 +528,8 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  <th class="sortable" onclick="sortByLatency()" title="点击按延迟排序">延迟${latArrow}</th><th>操作</th></tr></thead>
  <tbody>${rows||'<tr><td colspan="10"><div class="empty">没有符合条件的节点</div></td></tr>'}</tbody></table></div>`
  :'<div class="card"><div class="empty">还没有节点，先在上方导入订阅或节点链接。</div></div>';
- if(!total&&!window._tourAuto){window._tourAuto=1;setTimeout(()=>{if(!$('tourShade').classList.contains('on'))startTour();},600);}
+ const totalNodes=segs.reduce((a,x)=>a+x.nodes.length,0);
+ if(!totalNodes&&!window._tourAuto){window._tourAuto=1;setTimeout(()=>{if(!$('tourShade').classList.contains('on'))startTour();},600);}
  const newTw=document.querySelector('.tablewrap');if(newTw){newTw.scrollTop=keepSt;newTw.scrollLeft=keepSl;}fitTable();
  updateStatusBits(conn);
 }

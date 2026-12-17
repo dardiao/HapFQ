@@ -5706,8 +5706,9 @@ async fn core_watchdog_loop(app: Shared) {
                         }
                         Err(e) => log(&app, format!("TUN 对账重试失败: {e}")).await,
                     }
-                } else if count >= 5 && due {
-                    *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
+                } else if count == 5 && due {
+                    // 上限警告只记一次（计数推到 6 后静默），避免每 30 秒刷一行挤掉失败原因
+                    *app.tun_retry.lock().await = (6, Some(std::time::Instant::now()));
                     log(&app, "warning: TUN 自动重试已达上限（5 次），不再自动重试；请在设置页手动开启 TUN 查看报错".into()).await;
                 }
             } else if helper_running || !tun_pref {
