@@ -89,8 +89,8 @@ fn speedtest_due(interval_hours: i64, last_finished: i64, now: i64) -> bool {
 /// 本体版本检查是否到期：成功后 24 小时一次；失败后 1 小时才可重试（短退避，
 /// 不因一次网络故障把下一次检查推迟整整一天）；从未成功视为到期；
 /// 时间戳在未来（系统时钟回拨）一律视为到期，避免检查被永久冻结。
-fn update_check_due(last_success: i64, last_attempt: i64, now: i64) -> bool {
-    let success_due = last_success <= 0 || last_success > now || now - last_success >= 24 * 3600;
+fn update_check_due(last_success: i64, last_attempt: i64, now: i64, success_interval_secs: i64) -> bool {
+    let success_due = last_success <= 0 || last_success > now || now - last_success >= success_interval_secs;
     let attempt_ok = last_attempt <= 0 || last_attempt > now || now - last_attempt >= 3600;
     success_due && attempt_ok
 }
@@ -2882,6 +2882,120 @@ async fn tun_rollback(app: &Shared, reason: &str) {
     log(app, format!("warning: TUN 本次未开启（{reason}），核心保持 socks 模式可用；TUN 偏好保留，看门狗将自动重试")).await;
 }
 
+
+/// 链式 TUN 启动（核心已在跑时单独调用，不重启核心）：经 socks 探测节点（给自动组
+/// observatory 预热留足时间，8 次×2 秒——核心刚启动时探测过早会误判不通，
+/// 且看门狗重试若重启核心会把预热打回原点、越重试越不过，2026-12-17 真机实证）、
+/// 生成链式配置、经 helper 启动、自检 3 次重试。成功返回 true 并恢复网关；
+/// 失败回滚本次 TUN（保留偏好）返回 false，由看门狗有限重试。
+async fn start_tun_chain(
+    app: &Shared,
+    candidates: &[(String, hapfq_core::node::Node)],
+    setting: &hapfq_core::setting::Setting,
+    ports: &hapfq_core::setting::Ports,
+    rules: &hapfq_core::rules::Rules,
+    ext_outbounds: &[hapfq_core::rules::ExtOutbound],
+) -> bool {
+    let probe_url = setting.node_probe_url.clone();
+    let socks_ok = hapfq_core::speedtest::probe_url_retries(Some(ports.socks5), &probe_url, Duration::from_secs(5), 8, Duration::from_secs(2)).await;
+    if !socks_ok {
+        tun_rollback(app, "节点经 socks 探测不通，未开启 TUN").await;
+        return false;
+    }
+    ensure_rulesets(app).await;
+    let mut cidrs: Vec<String> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
+    let mut node_hosts: Vec<(String, Vec<String>)> = Vec::new();
+    for (_, n) in candidates {
+        if n.address.parse::<std::net::IpAddr>().is_ok() {
+            let ip = n.address.clone();
+            cidrs.push(if ip.contains(':') { format!("{ip}/128") } else { format!("{ip}/32") });
+        } else {
+            domains.push(n.address.clone());
+            if let Ok(addrs) = tokio::net::lookup_host((n.address.as_str(), n.port)).await {
+                let mut ips: Vec<String> = Vec::new();
+                for a in addrs {
+                    let ip = a.ip();
+                    cidrs.push(if ip.is_ipv6() { format!("{ip}/128") } else { format!("{ip}/32") });
+                    ips.push(ip.to_string());
+                }
+                ips.sort();
+                ips.dedup();
+                if !ips.is_empty() {
+                    node_hosts.push((n.address.clone(), ips));
+                }
+            }
+        }
+    }
+    cidrs.sort();
+    cidrs.dedup();
+    domains.sort();
+    domains.dedup();
+    let chain = generate_singbox_tun_chain(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds);
+    match helper_start_tun(app, chain).await {
+        Ok(()) => {
+            let mut tun_ok = false;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
+                    tun_ok = true;
+                    break;
+                }
+            }
+            if tun_ok {
+                log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
+                gateway_on_tun_up(app).await;
+                true
+            } else {
+                tun_rollback(app, "TUN 流量自检未通过").await;
+                false
+            }
+        }
+        Err(e) => {
+            tun_rollback(app, &format!("TUN 启动失败: {e}")).await;
+            false
+        }
+    }
+}
+
+/// 看门狗 TUN 重试的一次尝试：链式家族只补开 TUN（不重启核心，保住节点探测预热）；
+/// 原生家族 TUN 与核心一体，整轮 start_core。成功（TUN 在跑）返回 true。
+async fn tun_retry_once(app: &Shared) -> bool {
+    let (candidates, setting, ports, rules_text, native) = {
+        let st = app.state.lock().await;
+        let locator = st.connected.clone().unwrap_or_default();
+        let cands = if locator.starts_with("auto:") {
+            st.auto_candidates(&locator)
+        } else {
+            match st.connected_node() {
+                Some(n) => vec![(locator.clone(), n)],
+                None => Vec::new(),
+            }
+        };
+        let native = cands.first().map(|(_, n)| n.uses_singbox()).unwrap_or(false);
+        (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), native)
+    };
+    if candidates.is_empty() {
+        return false;
+    }
+    if native {
+        if start_core(app).await.is_err() {
+            return false;
+        }
+    } else {
+        let (rules, ext_outbounds) = match (parse_rules(&rules_text), parse_ext_outbounds(&rules_text)) {
+            (Ok(r), Ok(e)) => (r, e),
+            _ => return false,
+        };
+        if !start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds).await {
+            return false;
+        }
+    }
+    helper_call(helper::status).await.flatten().unwrap_or(false)
+}
+
 /// start_core 入口：标记进行中（巡检跳过），失败时统一回滚系统代理，
 /// 避免旧核已停、新核失败后系统代理还指向死端口（重启/切节点/订阅重载同理）
 async fn start_core(app: &Shared) -> Result<(), String> {
@@ -3062,75 +3176,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         traffic_set_source(app, TrafficSource::Xray, Some(core_path.clone()), stats_api_port(&ports), node_tags.clone()).await;
     }
     if tun_enabled {
-        // 先经 socks 确认节点本身通：节点不通时开 TUN 只会把全机流量送进死路，
-        // 直接跳过 TUN、保留 socks 模式，原因记日志
-        let probe_url = setting.node_probe_url.clone();
-        let socks_ok = hapfq_core::speedtest::probe_url_retries(Some(ports.socks5), &probe_url, Duration::from_secs(5), 3, Duration::from_secs(1)).await;
-        if !socks_ok {
-            tun_rollback(app, "节点经 socks 探测不通，未开启 TUN").await;
-        } else {
-        // TUN 链式模式：sing-box（root）捕获全机流量，分流后经本地 SOCKS 交给 Xray；
-        // 节点服务器地址必须直连排除，否则 Xray 拨节点会被 TUN 捕获形成环路
-        ensure_rulesets(app).await;
-        let mut cidrs: Vec<String> = Vec::new();
-        let mut domains: Vec<String> = Vec::new();
-        // 节点域名 -> 启动前解析快照：TUN 的 DNS 用它预置应答，不依赖 dns-local 当场解析
-        // （个别节点域名经 223.5.5.5 会 NXDOMAIN，Xray 重连时整链断，2026-12-15 Mac 实测）
-        let mut node_hosts: Vec<(String, Vec<String>)> = Vec::new();
-        for (_, n) in &candidates {
-            if n.address.parse::<std::net::IpAddr>().is_ok() {
-                let ip = n.address.clone();
-                cidrs.push(if ip.contains(':') { format!("{ip}/128") } else { format!("{ip}/32") });
-            } else {
-                domains.push(n.address.clone());
-                if let Ok(addrs) = tokio::net::lookup_host((n.address.as_str(), n.port)).await {
-                    let mut ips: Vec<String> = Vec::new();
-                    for a in addrs {
-                        let ip = a.ip();
-                        cidrs.push(if ip.is_ipv6() { format!("{ip}/128") } else { format!("{ip}/32") });
-                        ips.push(ip.to_string());
-                    }
-                    ips.sort();
-                    ips.dedup();
-                    if !ips.is_empty() {
-                        node_hosts.push((n.address.clone(), ips));
-                    }
-                }
-            }
-        }
-        cidrs.sort();
-        cidrs.dedup();
-        domains.sort();
-        domains.dedup();
-        let chain = generate_singbox_tun_chain(&setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), &rules, &ext_outbounds);
-        match helper_start_tun(app, chain).await {
-            Ok(()) => {
-                // TUN 自检：守护进程直连探测（流量应被 TUN 捕获经节点出去）。
-                // 失败就回滚 TUN、保留 Xray 的 socks 模式，不留断网状态。
-                // 自检重试：TUN 路由刚生效时首探可能还没被捕获（更新后尤其明显），
-                // 单次失败就回滚会误杀；给 3 次机会、间隔 2 秒
-                let mut tun_ok = false;
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
-                        tun_ok = true;
-                        break;
-                    }
-                }
-                if tun_ok {
-                    log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
-                    gateway_on_tun_up(app).await;
-                } else {
-                    tun_rollback(app, "TUN 流量自检未通过").await;
-                }
-            }
-            Err(e) => {
-                tun_rollback(app, &format!("TUN 启动失败: {e}")).await;
-            }
-        }
-        }
+        start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -4862,7 +4908,10 @@ async fn app_update_loop(app: Shared) {
             let u = app.update_check.lock().await;
             (u.last_success_at, u.last_attempt_at)
         };
-        if update_check_due(last_success, last_attempt, now_secs()) {
+        // 自动升级开启时成功检查也缩短到 1 小时：否则新版发布后最长 24 小时才被发现，
+        // 自动下载无从触发（2026-12-17 真机：2.2.6 已发布、页面仍显示已是最新）
+        let success_interval = if app.state.lock().await.setting.auto_update_download { 3600 } else { 24 * 3600 };
+        if update_check_due(last_success, last_attempt, now_secs(), success_interval) {
             match check_app_update(&app).await {
                 Ok(ver) => {
                     if version_newer(&ver, VERSION) {
@@ -5686,7 +5735,7 @@ async fn core_watchdog_loop(app: Shared) {
             }
         }
         // TUN 对账重试：偏好开、核心在跑、TUN 却没起来（更新后恢复瞬时失败等）时
-        // 有限重试整轮 start_core（最多 5 次、间隔 ≥30 秒）；成功或偏好关时清计数。
+        // 有限重试（最多 8 次、间隔 ≥30 秒；链式只补开 TUN 不重启核心）；成功或偏好关时清计数。
         // start_core 内部探测/自检失败只回滚本次 TUN 并保留偏好，靠这里兜底重试。
         {
             let tun_pref = app.state.lock().await.tun_enabled;
@@ -5694,22 +5743,18 @@ async fn core_watchdog_loop(app: Shared) {
             if tun_pref && core_alive2 && !helper_running {
                 let (count, last) = *app.tun_retry.lock().await;
                 let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
-                if count < 5 && due {
+                if count < 8 && due {
                     *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
                     log(&app, format!("TUN 对账重试：偏好开但 TUN 未运行，自动重试开启（第 {} 次）", count + 1)).await;
-                    match start_core(&app).await {
-                        Ok(()) => {
-                            if helper_call(helper::status).await.flatten().unwrap_or(false) {
-                                *app.tun_retry.lock().await = (0, None);
-                                log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
-                            }
-                        }
-                        Err(e) => log(&app, format!("TUN 对账重试失败: {e}")).await,
+                    // 链式家族只补开 TUN、不重启核心（重启会打掉节点探测预热，越重试越不过）
+                    if tun_retry_once(&app).await {
+                        *app.tun_retry.lock().await = (0, None);
+                        log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
                     }
-                } else if count == 5 && due {
-                    // 上限警告只记一次（计数推到 6 后静默），避免每 30 秒刷一行挤掉失败原因
-                    *app.tun_retry.lock().await = (6, Some(std::time::Instant::now()));
-                    log(&app, "warning: TUN 自动重试已达上限（5 次），不再自动重试；请在设置页手动开启 TUN 查看报错".into()).await;
+                } else if count == 8 && due {
+                    // 上限警告只记一次（计数推到 9 后静默），避免每 30 秒刷一行挤掉失败原因
+                    *app.tun_retry.lock().await = (9, Some(std::time::Instant::now()));
+                    log(&app, "warning: TUN 自动重试已达上限（8 次），不再自动重试；请在设置页手动开启 TUN 查看报错".into()).await;
                 }
             } else if helper_running || !tun_pref {
                 *app.tun_retry.lock().await = (0, None);
@@ -7835,14 +7880,17 @@ mod tests {
         assert!(super::speedtest_due(6, 0, 1_000_000));
         assert!(!super::speedtest_due(6, 1_000_000, 1_000_000 + 3600));
         assert!(super::speedtest_due(6, 1_000_000, 1_000_000 + 6 * 3600));
-        assert!(super::update_check_due(0, 0, 100));
-        assert!(!super::update_check_due(1000, 1000, 1000 + 3600));
-        assert!(super::update_check_due(1000, 1000, 1000 + 24 * 3600));
+        assert!(super::update_check_due(0, 0, 100, 24 * 3600));
+        assert!(!super::update_check_due(1000, 1000, 1000 + 3600, 24 * 3600));
+        assert!(super::update_check_due(1000, 1000, 1000 + 24 * 3600, 24 * 3600));
         // 失败退避：成功已过期但 1 小时内刚尝试过 -> 不到期；尝试也过期 -> 到期
-        assert!(!super::update_check_due(0, 1000, 1000 + 600));
-        assert!(super::update_check_due(0, 1000, 1000 + 3600));
+        assert!(!super::update_check_due(0, 1000, 1000 + 600, 24 * 3600));
+        assert!(super::update_check_due(0, 1000, 1000 + 3600, 24 * 3600));
         // 时钟回拨（时间戳在未来）-> 到期，不冻结
-        assert!(super::update_check_due(5000, 5000, 1000));
+        assert!(super::update_check_due(5000, 5000, 1000, 24 * 3600));
+        // 自动升级开启时成功间隔 1 小时：1 小时后到期
+        assert!(super::update_check_due(1000, 1000, 1000 + 3600, 3600));
+        assert!(!super::update_check_due(1000, 1000, 1000 + 1800, 3600));
     }
 
     #[test]
