@@ -154,6 +154,13 @@ body{padding-bottom:46px;overflow-x:hidden}
 .coreswitch input{display:none}
 .coreswitch .track{width:44px;height:24px;border-radius:999px;background:#cbd5e1;position:relative;transition:background .2s;flex:none}
 .coreswitch .knob{position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,23,42,.3);transition:left .2s}
+.st-ok{color:var(--ok);font-weight:600}
+.st-bad{color:var(--bad);font-weight:600}
+.st-info{color:var(--accent)}
+.st-warn{color:var(--warn);font-weight:600}
+.mirrorrow{display:flex;gap:10px;align-items:center;padding:4px 0;border-bottom:1px dashed var(--border)}
+.mirrorrow:last-child{border-bottom:none}
+.mirrorrow .mname{flex:1;word-break:break-all}
 .coreswitch input:checked + .track{background:#16a34a}
 .coreswitch input:checked + .track .knob{left:23px}
 .coreswitch input:disabled + .track{opacity:.55}
@@ -360,15 +367,17 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 </section>
 <section id="page-update" class="page hidden">
 <div class="card"><h3>下载加速</h3>
-<p class="row"><span class="flabel">GitHub 加速镜像</span><input id="mirrorInput" style="width:360px" placeholder="https://gh-proxy.com/">
-<button onclick="saveMirror()">保存</button> <span class="muted" id="mirrorMsg"></span></p>
-<p class="row"><span class="muted">没有 VPN、直连 GitHub 慢或不通时，填一个 GitHub 加速镜像前缀（如 https://gh-proxy.com/），HapFQ 本体、Xray、sing-box、Geo 数据、规则集与 GFWList 的下载都会自动走镜像；留空则直连官方。镜像只加速下载：所有校验照常（本体与 Xray 的 SHA-256、文件大小与核心校验门），镜像给了错文件会自动回退官方地址重试。版本检查走 GitHub API，不经镜像。</span></p></div>
+<p class="row"><span class="flabel">GitHub 加速镜像</span></p>
+<textarea id="mirrorInput" style="height:74px" placeholder="可填多个镜像，一行一个（也可用分号分隔），如：&#10;https://gh-proxy.com/&#10;https://moeyy.cn/gh-proxy/"></textarea>
+<p class="row"><button onclick="saveMirror()">保存</button> <button class="ghost" id="mirrorTestBtn" onclick="testMirrors()">测试镜像</button> <span class="muted" id="mirrorMsg"></span></p>
+<div id="mirrorTestResult"></div>
+<p class="row"><span class="muted">没有 VPN、直连 GitHub 慢或不通时，填 GitHub 加速镜像前缀（可多个，一行一个或分号隔开），HapFQ 本体、Xray、sing-box、Geo 数据、规则集与 GFWList 的下载都会自动走镜像；程序会测速并自主挑最快的用，某个镜像失败自动换下一个、最后回退官方；留空则直连官方。镜像只加速下载：所有校验照常（本体与 Xray 的 SHA-256、文件大小与核心校验门），镜像给了错文件会自动换下一个镜像或回退官方重试。版本检查走 GitHub API，不经镜像。</span></p></div>
 <div class="card"><h3>HapFQ 本体更新</h3>
 <p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="checkAppUpdate()">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="startSelfUpdate()">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="cancelSelfUpdate()">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="openInstaller()">手动打开安装包</button></p>
 <p class="row hidden" id="appUpdProgRow"><span id="appUpdProg" style="flex:1"></span></p>
 <p class="row"><span class="flabel">自动升级</span><select id="autoUpdSel" style="width:auto" onchange="saveAutoUpdate()"><option value="false">关（手动点立即更新）</option><option value="true">开（发现新版自动下载）</option></select>
 <span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的镜像与应用内代理路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
-<p class="row"><span class="muted">立即更新：在线下载新版并自动安装升级。下载在核心运行中经代理完成，下载校验通过后才会短暂关闭核心与 TUN 进行安装，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版（自动升级开启时每小时查），有新版时页面顶部会出现「新版本」徽章。</span></p></div>
+<p class="row"><span class="muted">立即更新分两步：先下载并校验安装包（核心保持运行，不会自动安装），下载完成后点「重启并安装」才开始安装；安装时核心与 TUN 会短暂关闭，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版（自动升级开启时每小时查），有新版时页面顶部会出现「新版本」徽章。</span></p></div>
 <div class="card"><h3>核心更新</h3>
 <p class="carddesc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
 <p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="updateCore('xray')">更新 Xray</button></p>
@@ -693,12 +702,13 @@ function renderSelfUpdate(d){
  open.classList.toggle('hidden',!(su.phase==='ready'||su.phase==='failed')||!su.installerName);
  const showProg=busy||su.phase==='ready'||su.phase==='failed'||su.phase==='done';
  progRow.classList.toggle('hidden',!showProg);
- if(su.phase==='downloading')prog.textContent='下载中：'+fmtBytes(su.downloadedBytes)+' / '+fmtBytes(su.totalBytes)+'（'+su.percent+'%）…核心保持运行，下载经代理进行';
- else if(su.phase==='verifying')prog.textContent='下载完成，正在校验安装包（SHA-256）…';
- else if(su.phase==='ready')prog.textContent='新版本 v'+su.targetVersion+' 已下载并校验通过（'+fmtBytes(su.totalBytes)+'），点「重启并安装」完成升级；安装时核心与 TUN 会短暂关闭，装完自动恢复';
- else if(su.phase==='installing')prog.textContent='安装中：核心与 TUN 已暂时关闭，正在安装 v'+su.targetVersion+'，新守护起来后自动恢复，页面将自动刷新…';
- else if(su.phase==='failed')prog.textContent='更新失败：'+(su.error||'未知错误');
- else if(su.phase==='done')prog.textContent='已更新到 v'+su.targetVersion;
+ prog.className='';
+ if(su.phase==='downloading'){prog.className='st-info';prog.textContent='下载中：'+fmtBytes(su.downloadedBytes)+' / '+fmtBytes(su.totalBytes)+'（'+su.percent+'%）'+(su.downloadVia?('，经 '+su.downloadVia):'')+'…核心保持运行，下载完成后需点「重启并安装」';}
+ else if(su.phase==='verifying'){prog.className='st-info';prog.textContent='下载完成，正在校验安装包（SHA-256）…校验通过后需点「重启并安装」';}
+ else if(su.phase==='ready'){prog.className='st-ok';prog.textContent='新版本 v'+su.targetVersion+' 已下载并校验通过（'+fmtBytes(su.totalBytes)+(su.downloadVia?('，经 '+su.downloadVia):'')+'），点「重启并安装」完成升级；安装时核心与 TUN 会短暂关闭，装完自动恢复';}
+ else if(su.phase==='installing'){prog.className='st-info';prog.textContent='安装中：核心与 TUN 已暂时关闭，正在安装 v'+su.targetVersion+'，新守护起来后自动恢复，页面将自动刷新…';}
+ else if(su.phase==='failed'){prog.className='st-bad';prog.textContent='更新失败：'+(su.error||'未知错误');}
+ else if(su.phase==='done'){prog.className='st-ok';prog.textContent='已更新到 v'+su.targetVersion;}
  if(su.phase==='ready'){btn.classList.remove('hidden');btn.textContent='重启并安装 v'+su.targetVersion;}
  return su;
 }
@@ -732,14 +742,13 @@ async function startSelfUpdate(){
  try{
   let d=await api('update/status');
   const su=d.selfUpdate||{};
-  if(su.phase==='ready'){selfUpdTarget=su.targetVersion;d=await api('update/install',{method:'POST',body:'{}'});t.update('开始安装 v'+selfUpdTarget+'，核心与 TUN 将短暂关闭…','info',8000);}
-  else{d=await api('update/download',{method:'POST',body:'{}'});selfUpdTarget=(d.selfUpdate&&d.selfUpdate.targetVersion)||d.latest||'';t.update('开始下载新版安装包（核心保持运行）…','info',6000);}
+  if(su.phase==='ready'){
+   // 两步确认：下载就绪后必须再点一次「重启并安装」，并弹确认框
+   if(!confirm('安装 v'+su.targetVersion+' 时核心与 TUN 会短暂关闭，装完自动恢复。继续安装？')){t.update('已取消安装，安装包保留，点「重启并安装」可随时装','info',6000);return;}
+   selfUpdTarget=su.targetVersion;d=await api('update/install',{method:'POST',body:'{}'});t.update('开始安装 v'+selfUpdTarget+'，核心与 TUN 将短暂关闭…','info',8000);}
+  else{d=await api('update/download',{method:'POST',body:'{}'});selfUpdTarget=(d.selfUpdate&&d.selfUpdate.targetVersion)||d.latest||'';t.update('开始下载新版安装包（核心保持运行），下载完成后需点「重启并安装」','info',6000);}
   renderSelfUpdate(d);startSelfUpdPoll();
-  // 下载就绪后自动进入安装（轮询到 ready 时触发）
-  const iv=setInterval(async()=>{try{const s=await api('update/status');const p=s.selfUpdate&&s.selfUpdate.phase;
-   if(p==='ready'){clearInterval(iv);selfUpdTarget=s.selfUpdate.targetVersion;try{await api('update/install',{method:'POST',body:'{}'});toast('校验通过，开始安装 v'+selfUpdTarget,'info',8000);}catch(e){toast('安装触发失败：'+e.message,'err',10000);}startSelfUpdPoll();}
-   else if(p==='failed'||p==='idle'){clearInterval(iv);}
-  }catch(e){}},1500);
+  // 只下载不自动安装：轮询到 ready 只刷新按钮与提示，等用户点「重启并安装」
  }catch(e){t.update('更新失败：'+e.message,'err',10000);loadAppUpdate();}}
 async function cancelSelfUpdate(){try{await api('update/cancel',{method:'POST',body:'{}'});toast('已取消下载','info');}catch(e){toast('取消失败：'+e.message,'err')}loadAppUpdate();}
 async function openInstaller(){try{await api('update/open-installer',{method:'POST',body:'{}'});toast('已打开安装包，请按安装向导完成升级','ok',8000);}catch(e){toast(e.message,'err',10000);}}
@@ -751,17 +760,36 @@ async function checkAppUpdate(){const btn=$('appUpdCheckBtn');if(btn)btn.disable
   loadAppUpdate();loadVersion();
  }catch(e){t.update('检查更新失败：'+e.message,'err')}finally{if(btn)btn.disabled=false;}}
 function syncAppProxyVis(){const m=$('appProxyMode');const w=$('appProxyManual');if(m&&w)w.classList.toggle('hidden',m.value!=='manual');}
+function renderMirrorTest(d){
+ const box=$('mirrorTestResult');if(!box)return;
+ const list=(d&&d.mirrors)||[];
+ if(!list.length){box.innerHTML='';return;}
+ const sorted=[...list].sort((a,b)=>(a.rank||99)-(b.rank||99));
+ box.innerHTML=sorted.map(m=>{
+  const st=!m.tested?'<span class="muted">未测速</span>':m.ok?('<span class="st-ok">'+m.ms+' ms · '+m.kbps+' KB/s</span>'):'<span class="st-bad">不可用</span>';
+  return '<div class="mirrorrow"><span class="muted">#'+(m.rank||'-')+'</span><span class="mname">'+esc(m.mirror)+'</span>'+st+'</div>';
+ }).join('')+(d.mirrorTestedAt?'<p class="row"><span class="muted">测速于 '+fmtTs(d.mirrorTestedAt)+'，下载按此顺序挑最快的用</span></p>':'');
+}
 async function loadNet(){try{const d=await api('net');
- const mi=$('mirrorInput');if(mi&&document.activeElement!==mi)mi.value=d.githubMirror||'';
+ const mi=$('mirrorInput');if(mi&&document.activeElement!==mi)mi.value=(d.mirrors&&d.mirrors.length)?d.mirrors.map(m=>m.mirror).join('\n'):(d.githubMirror||'');
+ renderMirrorTest(d);
  const pm=$('appProxyMode');if(pm&&document.activeElement!==pm){pm.value=['auto','none','manual'].includes(d.appProxyMode)?d.appProxyMode:'auto';$('appProxyKind').value=d.appProxyKind==='http'?'http':'socks5';
   const editing=['appProxyHost','appProxyPort','appProxyUser','appProxyPass'].some(id=>document.activeElement===$(id));
   if(!editing){$('appProxyHost').value=d.appProxyHost||'';$('appProxyPort').value=d.appProxyPort||'';$('appProxyUser').value=d.appProxyUsername||'';$('appProxyPass').value=d.appProxyPassword||'';}
   syncAppProxyVis();syncCselLabels();}
  const au=$('autoUpdSel');if(au&&document.activeElement!==au){au.value=d.autoUpdateDownload?'true':'false';syncCselLabels();}
 }catch(e){}}
-async function saveMirror(){const t=toast('正在保存加速镜像…');try{const d=await api('net/mirror',{method:'PUT',body:JSON.stringify({mirror:$('mirrorInput').value.trim()})});
- $('mirrorInput').value=d.githubMirror||'';$('mirrorMsg').textContent=d.githubMirror?('已生效：GitHub 下载走 '+d.githubMirror):'已清空：直连官方';
- t.update(d.githubMirror?'加速镜像已保存，后续下载走镜像':'加速镜像已清空，直连官方','ok');}catch(e){$('mirrorMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
+async function saveMirror(){const t=toast('正在保存加速镜像…');try{const d=await api('net/mirror',{method:'PUT',body:JSON.stringify({mirror:$('mirrorInput').value})});
+ const n=(d.mirrors||[]).length;
+ $('mirrorInput').value=n?d.mirrors.map(m=>m.mirror).join('\n'):'';
+ $('mirrorMsg').textContent=n?('已生效：'+n+' 个镜像，下载时自动挑最快的'):'已清空：直连官方';
+ renderMirrorTest(d);
+ t.update(n?'加速镜像已保存，后续下载自动挑最快的镜像':'加速镜像已清空，直连官方','ok');}catch(e){$('mirrorMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
+async function testMirrors(){const btn=$('mirrorTestBtn');if(btn)btn.disabled=true;const t=toast('正在测速各镜像…');
+ try{const d=await api('net/mirror-test',{method:'POST',body:'{}'});renderMirrorTest(d);
+  const best=(d.mirrors||[]).find(m=>m.rank===1);
+  t.update(best&&best.ok?('测速完成，最快：'+best.mirror+'（'+best.ms+' ms）'):'测速完成，暂无可用镜像，将回退官方',best&&best.ok?'ok':'info',6000);
+ }catch(e){t.update('镜像测速失败：'+e.message,'err')}finally{if(btn)btn.disabled=false;}}
 function appProxyBody(){return {mode:$('appProxyMode').value,kind:$('appProxyKind').value,host:$('appProxyHost').value.trim(),port:+$('appProxyPort').value||0,username:$('appProxyUser').value.trim(),password:$('appProxyPass').value};}
 async function saveAppProxy(){const t=toast('正在保存应用内代理…');try{await api('net/proxy',{method:'PUT',body:JSON.stringify(appProxyBody())});
  $('appProxyMsg').textContent='已保存，后续检查/下载/订阅更新按此路线';t.update('应用内代理已保存','ok');}catch(e){$('appProxyMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
@@ -925,18 +953,18 @@ function applyRulesMeta(r,forceFill){curMode=r.mode||'whitelist';
  document.querySelectorAll('.presetBtn').forEach(b=>b.classList.toggle('on',b.dataset.mode===curMode));
  $('gfwRow').style.display=curMode==='gfwlist'?'':'none';
  $('sbRuleMode').value=curMode;syncCselLabels();
- if(r.gfwlistUpdatedAt!==undefined)$('gfwInfo').textContent=r.gfwlistUpdatedAt?('上次更新 '+fmtTs(r.gfwlistUpdatedAt)+' · '+r.gfwlistDomainCount+' 个域名'):'尚未更新';
- if(r.geoUpdatedAt!==undefined)$('geoInfo').textContent=r.geoUpdatedAt?('上次更新 '+fmtTs(r.geoUpdatedAt)):'尚未更新';}
+ if(r.gfwlistUpdatedAt!==undefined){$('gfwInfo').textContent=r.gfwlistUpdatedAt?('上次更新 '+fmtTs(r.gfwlistUpdatedAt)+' · '+r.gfwlistDomainCount+' 个域名'):'尚未更新';$('gfwInfo').className=r.gfwlistUpdatedAt?'st-info':'muted';}
+ if(r.geoUpdatedAt!==undefined){$('geoInfo').textContent=r.geoUpdatedAt?('上次更新 '+fmtTs(r.geoUpdatedAt)):'尚未更新';$('geoInfo').className=r.geoUpdatedAt?'st-info':'muted';}}
 async function setPreset(mode){const t=toast('正在切换分流模式…');try{const d=await api('rules/preset',{method:'PUT',body:JSON.stringify({mode})});applyRulesMeta({rules:d.rules,mode:d.mode},true);t.update(mode==='rules'?'已切回自定义规则':'已切换为 '+mode+' 模式','ok');if(mode==='rules'&&!$('page-rules').classList.contains('hidden'))$('rulesText').focus();}catch(e){t.update('切换失败：'+e.message,'err')}refresh();}
 function sbRuleChange(){setPreset($('sbRuleMode').value);}
 async function updateGfwlist(){const t=toast('正在下载 GFWList…');try{const d=await api('rules/gfwlist/update',{method:'POST'});t.update('GFWList 已更新：'+d.domainCount+' 个域名','ok');}catch(e){t.update('GFWList 更新失败：'+e.message,'err')}refresh();}
 async function updateGfwlistStandalone(){const b=$('gfwUpdBtn');if(b)b.disabled=true;const t=toast('正在下载 GFWList…');
  try{const d=await api('rules/gfwlist/update',{method:'POST',body:JSON.stringify({switchMode:false})});
   t.update('GFWList 已更新：'+d.domainCount+' 个域名'+(d.applied?'（已应用为当前规则）':'（已刷新清单，切到 GFWList 分流模式时生效）'),'ok',7000);
-  $('gfwInfoUpd').textContent='上次更新 '+fmtTs(d.updatedAt)+' · '+d.domainCount+' 个域名';
+  $('gfwInfoUpd').textContent='上次更新 '+fmtTs(d.updatedAt)+' · '+d.domainCount+' 个域名';$('gfwInfoUpd').className='st-info';
  }catch(e){t.update('GFWList 更新失败：'+e.message,'err',12000)}finally{if(b)b.disabled=false;}refresh();}
 let geoPoll=null;
-function geoFileStatusText(f){if(f.status==='done')return ['已完成 · '+fmtBytes(f.size),'ok'];if(f.status==='failed')return ['失败','bad'];if(f.status==='downloading')return ['下载中…',''];if(f.status==='redownloading')return ['官方地址重下中…',''];return ['等待中',''];}
+function geoFileStatusText(f){if(f.status==='done')return ['已完成 · '+fmtBytes(f.size)+(f.via?(' · 经 '+f.via):''),'ok'];if(f.status==='failed')return ['失败','bad'];if(f.status==='downloading')return ['下载中…',''];if(f.status==='redownloading')return ['官方地址重下中…',''];return ['等待中',''];}
 function renderGeoProgress(st){const box=$('geoProgress');if(!box)return;
  if(!st||!st.files||!st.files.length){box.innerHTML='';return;}
  const phaseText={downloading:'并行下载中',verifying:'校验中',installing:'安装中',done:'已完成',failed:'已失败'}[st.phase]||'';
@@ -949,7 +977,7 @@ function renderGeoProgress(st){const box=$('geoProgress');if(!box)return;
  box.innerHTML=h+'</div>';}
 async function pollGeoOnce(){try{const st=await api('geo/update/status');renderGeoProgress(st);
  if(!st.running){if(geoPoll){clearInterval(geoPoll);geoPoll=null;}const b=$('geoBtn');if(b)b.disabled=false;
-  if(st.phase==='done'){toast('Geo 数据已更新（5 个文件）','ok');if(st.updatedAt)$('geoInfo').textContent='上次更新 '+fmtTs(st.updatedAt);}
+  if(st.phase==='done'){toast('Geo 数据已更新（5 个文件）','ok');if(st.updatedAt){$('geoInfo').textContent='上次更新 '+fmtTs(st.updatedAt);$('geoInfo').className='st-info';}}
   else if(st.phase==='failed')toast('Geo 更新失败，详情见下方每文件错误','err',12000);
   refresh();}
  return st;}catch(e){return null;}}
@@ -962,11 +990,13 @@ let coreUpdLoaded=false;
 function verText(c){if(!c)return '—';const cur=c.current||'unknown';const lat=c.latest?(' · 最新 '+c.latest.replace(/^v/,'')):' · 最新版查询失败';const up=c.latest&&cur!=='unknown'&&c.latest.replace(/^v/,'')!==cur?'（可更新）':'';return '当前 '+cur+lat+up;}
 async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('core/updates');coreUpdLoaded=true;
  $('xrayVer').textContent=verText(d.xray);$('sbVer').textContent=verText(d.singbox);
+ const updCls=c=>(c&&c.latest&&c.current&&c.current!=='unknown'&&c.latest.replace(/^v/,'')!==c.current)?'st-warn':'';
+ $('xrayVer').className=updCls(d.xray);$('sbVer').className=updCls(d.singbox);
  const tsb=d.tunSingbox&&d.tunSingbox.current;
  $('tunSbRow').classList.toggle('hidden',!tsb);
  if(tsb)$('tunSbVer').textContent='TUN 内 sing-box：'+tsb;
- if(d.geoUpdatedAt)$('geoInfo').textContent='上次更新 '+fmtTs(d.geoUpdatedAt);
- const gi=$('gfwInfoUpd');if(gi)gi.textContent=d.gfwlistUpdatedAt?('上次更新 '+fmtTs(d.gfwlistUpdatedAt)+' · '+(d.gfwlistDomainCount||0)+' 个域名'):'尚未更新';
+ if(d.geoUpdatedAt){$('geoInfo').textContent='上次更新 '+fmtTs(d.geoUpdatedAt);$('geoInfo').className='st-info';}
+ const gi=$('gfwInfoUpd');if(gi){gi.textContent=d.gfwlistUpdatedAt?('上次更新 '+fmtTs(d.gfwlistUpdatedAt)+' · '+(d.gfwlistDomainCount||0)+' 个域名'):'尚未更新';gi.className=d.gfwlistUpdatedAt?'st-info':'muted';}
  if(manual)$('coreMsg').textContent='已检查';}catch(e){$('coreMsg').textContent=e.message}
  pollGeoOnce().then(st=>{if(st&&st.running&&!geoPoll){const b=$('geoBtn');if(b)b.disabled=true;geoPoll=setInterval(pollGeoOnce,1000);}});}
 async function updateCore(core){const t=toast('正在下载 '+core+' 最新版…');try{const d=await api('core/update',{method:'POST',body:JSON.stringify({core})});let msg=core+' 已更新到 '+d.version;if(d.tunHelperNote)msg+='。'+d.tunHelperNote;t.update(msg,'ok',d.tunHelperNote?9000:undefined);}catch(e){t.update(core+' 更新失败：'+e.message,'err')}loadCoreUpdates();refresh();}

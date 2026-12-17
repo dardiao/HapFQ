@@ -150,7 +150,8 @@ impl Setting {
     /// 下载加速与应用内代理校验（保存前调用）：镜像前缀须合法 URL；
     /// 手动代理模式下类型/地址/端口须合法。返回归一化后的镜像前缀。
     pub fn validate_net_settings(&self) -> Result<String, String> {
-        let mirror = crate::netroute::validate_github_mirror(&self.github_mirror)?;
+        // 多镜像：分号/逗号/换行分隔，逐项校验后以 ';' 连接归一（旧单镜像值兼容）
+        let mirror = crate::netroute::normalize_github_mirrors(&self.github_mirror)?;
         crate::netroute::validate_app_proxy(&self.app_proxy_mode, &self.app_proxy_kind, &self.app_proxy_host, self.app_proxy_port)?;
         Ok(mirror)
     }

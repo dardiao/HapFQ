@@ -15,7 +15,7 @@ use axum::{
 use rand::RngCore;
 use hapfq_core::{
     core_mgr::{observatory_pick, parse_observatory_log, CoreManager},
-    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, route_attempts},
+    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_mirrors, route_attempts, MirrorProbe},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_rules},
     selfupdate::{asset_url_allowed, parse_release_assets, select_asset, update_transition, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
@@ -522,6 +522,9 @@ struct App {
     geo_update: Mutex<GeoUpdateStatus>,
     /// 桌面紧急恢复入口自检状态（守护自检自愈，状态接口暴露给设置页）
     rescue_entry: Mutex<RescueEntryState>,
+    /// 多镜像测速缓存：镜像列表（归一串）+ 测速时刻 + 每镜像结果；
+    /// 10 分钟内复用，镜像列表变更即失效（key 对不上）
+    mirror_probe: Mutex<MirrorProbeCache>,
     selfupdate_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
     /// 避免旧守护还没退出时探活误报「已重启」
@@ -589,12 +592,14 @@ struct SelfUpdateState {
     error: String,
     /// 已下载校验通过的安装包文件名（数据目录 updates/ 下）
     installer_name: String,
+    /// 本次下载实际命中的来源（镜像名或「官方」），进度展示用
+    download_via: String,
     started_at: i64,
 }
 
 impl Default for SelfUpdateState {
     fn default() -> Self {
-        Self { phase: UpdatePhase::Idle, target_version: String::new(), downloaded_bytes: 0, total_bytes: 0, error: String::new(), installer_name: String::new(), started_at: 0 }
+        Self { phase: UpdatePhase::Idle, target_version: String::new(), downloaded_bytes: 0, total_bytes: 0, error: String::new(), installer_name: String::new(), download_via: String::new(), started_at: 0 }
     }
 }
 
@@ -2599,11 +2604,14 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
     log(app, format!("sing-box 下载路线依次尝试: {}", route_names.join(" -> "))).await;
     let seg_dir = tmp_dir.join("segs");
     let _ = std::fs::create_dir_all(&seg_dir);
-    let candidates = mirror_candidates_dl(&url, &github_mirror(app).await);
+    let candidates = mirror_candidates_dl(&url, &ranked_mirrors(app).await);
     let mut last_err = String::new();
-    for (ci, (dl_url, is_mirror)) in candidates.iter().enumerate() {
+    for (ci, (dl_url, mirror_name)) in candidates.iter().enumerate() {
     if ci > 0 {
-        log(app, "sing-box 镜像下载失败，已回退官方地址重试".into()).await;
+        match mirror_name {
+            Some(m) => log(app, format!("sing-box 上一个镜像下载失败，换镜像 {m} 重试")).await,
+            None => log(app, "sing-box 镜像下载失败，已回退官方地址重试".into()).await,
+        }
         // 镜像可能给了同大小的错文件：分段与成品全清，官方地址从头下
         let _ = std::fs::remove_dir_all(&seg_dir);
         let _ = std::fs::create_dir_all(&seg_dir);
@@ -2711,8 +2719,8 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
             Err(e) => {
                 // 镜像包安装校验失败（解压/version 不过）：回退官方地址重下；官方也失败才报错
                 last_err = e;
-                if *is_mirror && ci + 1 < candidates.len() {
-                    log(app, format!("sing-box 镜像包安装校验失败（{last_err}），回退官方地址")).await;
+                if mirror_name.is_some() && ci + 1 < candidates.len() {
+                    log(app, format!("sing-box 镜像包安装校验失败（{last_err}），换下一个候选重试")).await;
                     continue;
                 }
                 set_install_step(app, "").await;
@@ -2939,7 +2947,7 @@ async fn ensure_rulesets(app: &Shared) {
                 Ok(_) => {
                     last_err = "下载内容不是有效的 .srs 规则集".into();
                     let _ = std::fs::remove_file(&dest);
-                    if use_mirror && !github_mirror(app).await.is_empty() {
+                    if use_mirror && has_mirrors(app).await {
                         log(app, format!("规则集 {file} 镜像内容校验失败，已回退官方地址重试")).await;
                     }
                 }
@@ -2949,7 +2957,7 @@ async fn ensure_rulesets(app: &Shared) {
                 break;
             }
             // 镜像未配置时官方重试与首轮相同，不必重复
-            if github_mirror(app).await.is_empty() {
+            if !has_mirrors(app).await {
                 break;
             }
         }
@@ -4074,34 +4082,164 @@ fn write_meta(name: &str, v: &Value) {
     let _ = std::fs::write(data_dir().join(name), serde_json::to_string(v).unwrap_or_default());
 }
 
-/// 当前 GitHub 加速镜像前缀（空 = 直连官方）
-async fn github_mirror(app: &Shared) -> String {
-    app.state.lock().await.setting.github_mirror.clone()
+/// 多镜像测速缓存（10 分钟有效；key 为归一后的镜像串，列表变更自动失效）
+#[derive(Default)]
+struct MirrorProbeCache {
+    key: String,
+    at: Option<std::time::Instant>,
+    at_secs: i64,
+    probes: Vec<MirrorProbe>,
 }
 
-/// 下载 URL 候选：镜像可用且 URL 可镜像时先镜像、后官方（回退重试）；
-/// 否则只有官方一个。返回 (URL, 是否镜像)。只认 GitHub 文件下载主机，
-/// API 检查（api.github.com）不产生镜像候选。
-fn mirror_candidates(url: &str, mirror: &str) -> Vec<(String, bool)> {
-    if mirror.is_empty() || !is_mirrorable_github_url(url) {
-        return vec![(url.to_string(), false)];
+/// 当前配置的镜像列表（解析 Setting.github_mirror；存量坏值按无镜像处理，不阻断下载）
+async fn github_mirrors(app: &Shared) -> Vec<String> {
+    let raw = app.state.lock().await.setting.github_mirror.clone();
+    parse_github_mirrors(&raw).unwrap_or_default()
+}
+
+/// 是否配置了镜像（内容校验失败时决定要不要回退官方重下）
+async fn has_mirrors(app: &Shared) -> bool {
+    !github_mirrors(app).await.is_empty()
+}
+
+/// 镜像改写（含测试注入基址）：可镜像的 GitHub URL 走 apply_github_mirror；
+/// 测试注入的 API 基址（HAPFQ_GITHUB_API_BASE 本地模拟服务）下的资产 URL 也允许改写，
+/// 这样本地模拟服务能验证多镜像下载与回退；生产环境无此基址，不受影响。
+fn mirror_rewrite_dl(url: &str, mirror: &str) -> Option<String> {
+    if is_mirrorable_github_url(url) {
+        return Some(apply_github_mirror(url, mirror));
     }
-    vec![(apply_github_mirror(url, mirror), true), (url.to_string(), false)]
+    if asset_extra_prefix().map(|p| url.starts_with(&p)).unwrap_or(false) {
+        return Some(format!("{}/{}", mirror.trim_end_matches('/'), url));
+    }
+    None
 }
 
-/// 文件下载专用候选：在 mirror_candidates 之外，测试注入的 API 基址
-/// （HAPFQ_GITHUB_API_BASE 本地模拟服务）下的资产 URL 也允许镜像改写，
-/// 这样本地模拟服务能验证镜像下载与回退；生产环境无此基址，不受影响。
+/// 下载 URL 候选（多镜像）：按测速排序逐个镜像、最后官方兜底；
+/// 不可镜像的 URL（API 检查等）只有官方一个。返回 (URL, 镜像名)，官方为 None。
+fn mirror_candidates(url: &str, ranked: &[String]) -> Vec<(String, Option<String>)> {
+    mirror_candidates_multi(url, ranked)
+}
+
+/// 文件下载专用候选：在 mirror_candidates 之外，测试注入基址下的资产 URL
+/// 也产生镜像候选（与 mirror_rewrite_dl 同口径）。
 /// API 抓取（fetch_text_via_attempts）不用这个版本，避免把 API 请求也改写掉。
-fn mirror_candidates_dl(url: &str, mirror: &str) -> Vec<(String, bool)> {
-    let c = mirror_candidates(url, mirror);
-    if c.len() > 1 || mirror.is_empty() {
+fn mirror_candidates_dl(url: &str, ranked: &[String]) -> Vec<(String, Option<String>)> {
+    let c = mirror_candidates(url, ranked);
+    if c.len() > 1 || ranked.is_empty() {
         return c;
     }
     if asset_extra_prefix().map(|p| url.starts_with(&p)).unwrap_or(false) {
-        return vec![(format!("{}/{}", mirror.trim_end_matches('/'), url), true), (url.to_string(), false)];
+        let mut out: Vec<(String, Option<String>)> = ranked
+            .iter()
+            .filter_map(|m| mirror_rewrite_dl(url, m).map(|u| (u, Some(m.clone()))))
+            .collect();
+        out.push((url.to_string(), None));
+        return out;
     }
     c
+}
+
+/// 测速探针目标 URL：官方小文件（gfwlist.txt 约百 KB，range 取前 64KB 计时）；
+/// 测试注入基址时用基址下的 probe.bin（本地模拟服务任意路径可服务）。
+fn mirror_probe_url() -> String {
+    if let Some(p) = asset_extra_prefix() {
+        return format!("{}probe.bin", p);
+    }
+    "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt".to_string()
+}
+
+/// 对单个镜像测速：经当前下载路线依次尝试，range 请求取前 64KB，
+/// 5 秒超时判不可用。返回 (耗时 ms, 吞吐 KB/s)；全路线失败为 None。
+async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
+    let target = mirror_probe_url();
+    let Some(url) = mirror_rewrite_dl(&target, mirror) else {
+        return MirrorProbe { mirror: mirror.to_string(), ms: None, kbps: None };
+    };
+    let attempts = download_proxy_attempts(app).await;
+    for (_label, extra) in &attempts {
+        let mut args: Vec<String> = vec![
+            "curl".into(), "-sS".into(), "-fL".into(),
+            "--connect-timeout".into(), "5".into(), "--max-time".into(), "5".into(),
+            "-r".into(), "0-65535".into(),
+            "-o".into(), null_dev().into(),
+            "-w".into(), "%{time_total} %{size_download}".into(),
+        ];
+        args.extend(win_curl_extra());
+        args.extend(extra.iter().cloned());
+        args.push(url.clone());
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        if let Ok(out) = run_tool(&refs, Duration::from_secs(8)).await {
+            let mut it = out.split_whitespace();
+            let secs: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let bytes: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            if secs > 0.0 && bytes > 0.0 {
+                let ms = (secs * 1000.0).round() as u64;
+                let kbps = (bytes / secs / 1024.0).round() as u64;
+                return MirrorProbe { mirror: mirror.to_string(), ms: Some(ms.max(1)), kbps: Some(kbps) };
+            }
+        }
+    }
+    MirrorProbe { mirror: mirror.to_string(), ms: None, kbps: None }
+}
+
+/// 空设备路径（curl -o 丢弃响应体用）
+fn null_dev() -> &'static str {
+    if cfg!(target_os = "windows") { "NUL" } else { "/dev/null" }
+}
+
+/// 测速全部镜像并写缓存（并发逐个测，互不阻塞）；返回排序后的镜像列表。
+async fn probe_mirrors_now(app: &Shared, mirrors: &[String]) -> Vec<MirrorProbe> {
+    let mut handles = Vec::new();
+    for m in mirrors {
+        let app2 = app.clone();
+        let m2 = m.clone();
+        handles.push(tokio::spawn(async move { probe_one_mirror(&app2, &m2).await }));
+    }
+    let mut probes = Vec::new();
+    for h in handles {
+        if let Ok(p) = h.await {
+            probes.push(p);
+        }
+    }
+    // 保持输入顺序存缓存（排序由 rank_mirrors 做）
+    probes.sort_by_key(|p| mirrors.iter().position(|m| m == &p.mirror).unwrap_or(usize::MAX));
+    let key = mirrors.join(";");
+    let mut cache = app.mirror_probe.lock().await;
+    cache.key = key;
+    cache.at = Some(std::time::Instant::now());
+    cache.at_secs = now_secs();
+    cache.probes = probes.clone();
+    drop(cache);
+    let ranked = rank_mirrors(mirrors, &probes);
+    let desc: Vec<String> = probes
+        .iter()
+        .map(|p| match (p.ms, p.kbps) {
+            (Some(ms), Some(k)) => format!("{} {ms}ms {k}KB/s", p.mirror),
+            _ => format!("{} 不可用", p.mirror),
+        })
+        .collect();
+    log(app, format!("镜像测速完成：{}；下载顺序 {}", desc.join("；"), ranked.join(" -> "))).await;
+    probes
+}
+
+/// 按测速排序的镜像列表（下载候选顺序）：缓存 10 分钟内复用，
+/// 过期或列表变更时先测速再排序。无镜像返回空。
+async fn ranked_mirrors(app: &Shared) -> Vec<String> {
+    let mirrors = github_mirrors(app).await;
+    if mirrors.is_empty() {
+        return mirrors;
+    }
+    let key = mirrors.join(";");
+    {
+        let cache = app.mirror_probe.lock().await;
+        let fresh = cache.key == key && cache.at.map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false);
+        if fresh {
+            return rank_mirrors(&mirrors, &cache.probes);
+        }
+    }
+    let probes = probe_mirrors_now(app, &mirrors).await;
+    rank_mirrors(&mirrors, &probes)
 }
 
 /// 通用文件下载：依次尝试 download_proxy_attempts 的路线，curl -fL 落临时文件后改名，
@@ -4114,17 +4252,26 @@ async fn download_file(app: &Shared, url: &str, dest: &std::path::Path, timeout_
 /// download_file 的可选镜像版：use_mirror=false 时只走官方地址
 /// （调用方内容校验失败后回退官方重下时用）。
 async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64, use_mirror: bool) -> Result<u64, String> {
+    download_file_opts_via(app, url, dest, timeout_secs, use_mirror).await.map(|(size, _)| size)
+}
+
+/// 同 download_file_opts，另返回实际命中的来源（镜像名或「官方」），
+/// 供进度展示（Geo 每文件 via、本体更新进度）与日志核对。
+async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64, use_mirror: bool) -> Result<(u64, String), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let tmp = dest.with_extension("dl-tmp");
     let attempts = download_proxy_attempts(app).await;
-    let mirror = if use_mirror { github_mirror(app).await } else { String::new() };
-    let candidates = mirror_candidates_dl(url, &mirror);
+    let ranked = if use_mirror { ranked_mirrors(app).await } else { Vec::new() };
+    let candidates = mirror_candidates_dl(url, &ranked);
     let mut errs: Vec<String> = Vec::new();
-    for (ci, (cand_url, is_mirror)) in candidates.iter().enumerate() {
+    for (ci, (cand_url, mirror_name)) in candidates.iter().enumerate() {
         if ci > 0 {
-            log(app, format!("镜像下载失败，已回退官方地址重试: {url}")).await;
+            match mirror_name {
+                Some(m) => log(app, format!("上一个镜像下载失败，换镜像 {m} 重试: {url}")).await,
+                None => log(app, format!("镜像下载失败，已回退官方地址重试: {url}")).await,
+            }
         }
         for (label, extra) in &attempts {
             // 速度下限：30 秒内平均低于 10KB/s 判死换路线，死路线不再烧满 --max-time
@@ -4143,8 +4290,9 @@ async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, tim
                         continue;
                     }
                     std::fs::rename(&tmp, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
-                    log(app, format!("download ok via {label}{}: {url} ({size} B)", if *is_mirror { "（镜像）" } else { "" })).await;
-                    return Ok(size);
+                    let via = mirror_name.clone().unwrap_or_else(|| "官方".to_string());
+                    log(app, format!("download ok via {label}（{via}）: {url} ({size} B)")).await;
+                    return Ok((size, via));
                 }
                 Err(e) => errs.push(format!("{label}: {e}")),
             }
@@ -4158,7 +4306,7 @@ async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, tim
 /// API 地址不走镜像（改写规则只认文件下载主机）；镜像候选失败回退官方。
 async fn fetch_text_via_attempts(app: &Shared, url: &str) -> Result<String, String> {
     let attempts = download_proxy_attempts(app).await;
-    let candidates = mirror_candidates(url, &github_mirror(app).await);
+    let candidates = mirror_candidates(url, &ranked_mirrors(app).await);
     let mut errs: Vec<String> = Vec::new();
     for (ci, (cand_url, _)) in candidates.iter().enumerate() {
         if ci > 0 {
@@ -4498,6 +4646,8 @@ struct GeoFileProgress {
     status: String,
     size: u64,
     error: String,
+    /// 实际命中的下载来源（镜像名或「官方」），页面进度展示用
+    via: String,
 }
 
 #[derive(Clone, Default)]
@@ -4514,13 +4664,17 @@ fn geo_status_json(st: &GeoUpdateStatus) -> Value {
     json!({
         "running": st.running,
         "phase": if st.phase.is_empty() { "idle" } else { &st.phase },
-        "files": st.files.iter().map(|f| json!({"name": f.name, "status": f.status, "size": f.size, "error": f.error})).collect::<Vec<_>>(),
+        "files": st.files.iter().map(|f| json!({"name": f.name, "status": f.status, "size": f.size, "error": f.error, "via": f.via})).collect::<Vec<_>>(),
         "error": st.error,
         "updatedAt": st.updated_at,
     })
 }
 
 async fn geo_set_file(app: &Shared, name: &str, status: &str, size: u64, error: &str) {
+    geo_set_file_via(app, name, status, size, error, "").await;
+}
+
+async fn geo_set_file_via(app: &Shared, name: &str, status: &str, size: u64, error: &str, via: &str) {
     let mut st = app.geo_update.lock().await;
     if let Some(f) = st.files.iter_mut().find(|f| f.name == name) {
         f.status = status.to_string();
@@ -4528,6 +4682,9 @@ async fn geo_set_file(app: &Shared, name: &str, status: &str, size: u64, error: 
             f.size = size;
         }
         f.error = error.to_string();
+        if !via.is_empty() {
+            f.via = via.to_string();
+        }
     }
 }
 
@@ -4569,7 +4726,7 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
         st.error = String::new();
         st.files = ["geoip.dat", "geosite.dat", "geosite-cn.srs", "geoip-cn.srs", "geosite-gfw.srs"]
             .iter()
-            .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new() })
+            .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new(), via: String::new() })
             .collect();
     }
     let app2 = app.clone();
@@ -4604,9 +4761,9 @@ async fn run_geo_update(app: Shared) {
         handles.push(tokio::spawn(async move {
             geo_set_file(&app2, name, "downloading", 0, "").await;
             let tmp = dl2.join(name);
-            match download_file(&app2, &url, &tmp, 180).await {
-                Ok(size) => {
-                    geo_set_file(&app2, name, "done", size, "").await;
+            match download_file_opts_via(&app2, &url, &tmp, 180, true).await {
+                Ok((size, via)) => {
+                    geo_set_file_via(&app2, name, "done", size, "", &via).await;
                     Ok(())
                 }
                 Err(e) => {
@@ -4643,7 +4800,7 @@ async fn run_geo_update(app: Shared) {
                 file_size(p) > 100_000
             }
         };
-        if !check(&tmp) && !github_mirror(&app).await.is_empty() {
+        if !check(&tmp) && has_mirrors(&app).await {
             log(&app, format!("Geo 文件 {name} 镜像内容校验失败，已回退官方地址重试")).await;
             geo_set_file(&app, name, "redownloading", 0, "镜像内容校验失败，回退官方地址重下").await;
             let _ = std::fs::remove_file(&tmp);
@@ -4652,6 +4809,7 @@ async fn run_geo_update(app: Shared) {
                 geo_fail(&app, &dl_dir, format!("Geo 更新失败（{name}）: 官方地址重下失败: {e}")).await;
                 return;
             }
+            geo_set_file_via(&app, name, "done", file_size(&tmp), "", "官方").await;
         }
         let size = file_size(&tmp);
         if !check(&tmp) {
@@ -4847,6 +5005,7 @@ fn selfupdate_value(s: &SelfUpdateState, channel: &str) -> Value {
         "percent": (percent * 10.0).round() / 10.0,
         "error": s.error,
         "installerName": s.installer_name,
+        "downloadVia": s.download_via,
         "installerPath": if s.installer_name.is_empty() { String::new() } else { updates_dir().join(&s.installer_name).display().to_string() },
         "installChannel": channel,
         "busy": s.phase.busy()
@@ -4891,8 +5050,34 @@ fn net_value(s: &Setting) -> Value {
     })
 }
 
+/// 多镜像状态：解析列表 + 最近测速（时延/吞吐/可用）+ 当前下载排序。
+async fn mirrors_value(app: &Shared) -> Value {
+    let mirrors = github_mirrors(app).await;
+    let cache = app.mirror_probe.lock().await;
+    let ranked = rank_mirrors(&mirrors, &cache.probes);
+    let items: Vec<Value> = mirrors
+        .iter()
+        .map(|m| {
+            let p = cache.probes.iter().find(|p| &p.mirror == m);
+            json!({
+                "mirror": m,
+                "ms": p.and_then(|p| p.ms),
+                "kbps": p.and_then(|p| p.kbps),
+                "ok": p.map(|p| p.ms.is_some()).unwrap_or(false),
+                "tested": p.is_some(),
+                "rank": ranked.iter().position(|r| r == m).map(|i| i + 1).unwrap_or(0),
+            })
+        })
+        .collect();
+    json!({ "mirrors": items, "mirrorTestedAt": cache.at_secs })
+}
+
 async fn get_net(AxState(app): AxState<Shared>) -> Response {
-    ok(net_value(&app.state.lock().await.setting))
+    let mut v = net_value(&app.state.lock().await.setting);
+    let mv = mirrors_value(&app).await;
+    v["mirrors"] = mv["mirrors"].clone();
+    v["mirrorTestedAt"] = mv["mirrorTestedAt"].clone();
+    ok(v)
 }
 
 #[derive(Deserialize)]
@@ -4901,7 +5086,8 @@ struct MirrorBody {
 }
 
 async fn put_net_mirror(AxState(app): AxState<Shared>, Json(b): Json<MirrorBody>) -> Response {
-    let normalized = match hapfq_core::netroute::validate_github_mirror(&b.mirror) {
+    // 多镜像：分号/逗号/换行分隔，任一项非法报错指出哪一个
+    let normalized = match normalize_github_mirrors(&b.mirror) {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
@@ -4910,8 +5096,28 @@ async fn put_net_mirror(AxState(app): AxState<Shared>, Json(b): Json<MirrorBody>
         st.setting.github_mirror = normalized.clone();
         let _ = save_state(&st);
     }
-    log(&app, if normalized.is_empty() { "GitHub 加速镜像已清空（直连官方）".into() } else { format!("GitHub 加速镜像已设置: {normalized}") }).await;
+    // 列表变更：测速缓存失效，下次下载重新测速排序
+    {
+        let mut cache = app.mirror_probe.lock().await;
+        cache.key.clear();
+        cache.at = None;
+        cache.at_secs = 0;
+        cache.probes.clear();
+    }
+    let count = parse_github_mirrors(&normalized).map(|v| v.len()).unwrap_or(0);
+    log(&app, if normalized.is_empty() { "GitHub 加速镜像已清空（直连官方）".into() } else { format!("GitHub 加速镜像已设置（{count} 个）: {normalized}") }).await;
     get_net(AxState(app)).await
+}
+
+/// 立即测速全部镜像并返回排序结果（页面「测试镜像」按钮）。
+async fn post_net_mirror_test(AxState(app): AxState<Shared>) -> Response {
+    let mirrors = github_mirrors(&app).await;
+    if mirrors.is_empty() {
+        return fail("还没有设置镜像：先填至少一个镜像地址并保存".to_string());
+    }
+    probe_mirrors_now(&app, &mirrors).await;
+    let mv = mirrors_value(&app).await;
+    ok(json!({ "mirrors": mv["mirrors"].clone(), "mirrorTestedAt": mv["mirrorTestedAt"].clone() }))
 }
 
 #[derive(Deserialize)]
@@ -5074,12 +5280,19 @@ async fn selfupdate_download_task(app: Shared) {
         s.persist();
     }
     log(&app, format!("在线更新：开始下载 {}（{} B）", asset.name, asset.size)).await;
-    // 镜像候选：先镜像下载+校验，失败回退官方地址重试（校验标准不降）
-    let candidates = mirror_candidates_dl(&asset.url, &github_mirror(&app).await);
+    // 多镜像候选：按测速排序逐个镜像下载+校验，失败换下一个，最后官方（校验标准不降）
+    let candidates = mirror_candidates_dl(&asset.url, &ranked_mirrors(&app).await);
     let mut last_fail = String::new();
-    for (ci, (dl_url, is_mirror)) in candidates.iter().enumerate() {
+    for (ci, (dl_url, mirror_name)) in candidates.iter().enumerate() {
         if ci > 0 {
-            log(&app, "在线更新：镜像下载校验失败，已回退官方地址重试".into()).await;
+            match mirror_name {
+                Some(m) => log(&app, format!("在线更新：上一个镜像下载校验失败，换镜像 {m} 重试")).await,
+                None => log(&app, "在线更新：镜像下载校验失败，已回退官方地址重试".into()).await,
+            }
+        }
+        {
+            let mut s = app.selfupdate.lock().await;
+            s.download_via = mirror_name.clone().unwrap_or_else(|| "官方".to_string());
         }
         match selfupdate_try_download(&app, &asset, dl_url, &part).await {
             DlOutcome::Verified(size) => {
@@ -5108,8 +5321,8 @@ async fn selfupdate_download_task(app: Shared) {
             }
             DlOutcome::Failed(msg) => {
                 last_fail = msg;
-                if *is_mirror {
-                    log(&app, format!("在线更新：镜像下载失败（{last_fail}）")).await;
+                if let Some(m) = mirror_name {
+                    log(&app, format!("在线更新：镜像 {m} 下载失败（{last_fail}）")).await;
                 }
             }
         }
@@ -5137,7 +5350,8 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
         }
         let _ = std::fs::remove_file(part);
         app.selfupdate.lock().await.downloaded_bytes = 0;
-        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into()];
+        // 速度下限同通用下载：30 秒内平均低于 10KB/s 判死换路线/镜像
+        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
         args.extend(win_curl_extra());
         args.extend(extra.iter().cloned());
         args.push("-o".into());
@@ -5790,7 +6004,7 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
         if sha256_hex_bytes(&bytes) == expected {
             break;
         }
-        if use_mirror && !github_mirror(app).await.is_empty() {
+        if use_mirror && has_mirrors(app).await {
             log(app, "Xray 镜像包 SHA-256 校验失败，已回退官方地址重试".into()).await;
             continue;
         }
@@ -7482,6 +7696,7 @@ fn router(app: Shared) -> Router {
         .route("/api/update/open-installer", post(post_update_open_installer))
         .route("/api/net", get(get_net))
         .route("/api/net/mirror", axum::routing::put(put_net_mirror))
+        .route("/api/net/mirror-test", post(post_net_mirror_test))
         .route("/api/net/proxy", axum::routing::put(put_net_proxy))
         .route("/api/net/proxy-test", post(post_net_proxy_test))
         .route("/api/net/auto-update", axum::routing::put(put_net_auto_update))
@@ -7787,6 +8002,7 @@ async fn main() {
         selfupdate: Mutex::new(SelfUpdateState::from_meta()),
         geo_update: Mutex::new(GeoUpdateStatus::default()),
         rescue_entry: Mutex::new(RescueEntryState::default()),
+        mirror_probe: Mutex::new(MirrorProbeCache::default()),
         selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if let Some(e) = bind_err {
@@ -7878,7 +8094,7 @@ mod tests {
         assert_eq!(v["running"], false);
         st.running = true;
         st.phase = "downloading".into();
-        st.files = vec![super::GeoFileProgress { name: "geoip.dat".into(), status: "failed".into(), size: 0, error: "直连: 超时; SOCKS: 拒绝".into() }];
+        st.files = vec![super::GeoFileProgress { name: "geoip.dat".into(), status: "failed".into(), size: 0, error: "直连: 超时; SOCKS: 拒绝".into(), via: String::new() }];
         let v = super::geo_status_json(&st);
         assert_eq!(v["files"][0]["name"], "geoip.dat");
         assert_eq!(v["files"][0]["status"], "failed");
@@ -8032,17 +8248,19 @@ mod tests {
     #[test]
     fn mirror_candidates_ordering() {
         // 无镜像：只有官方一个候选
-        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", "");
-        assert_eq!(c, vec![("https://github.com/a/b/releases/download/v1/x.zip".to_string(), false)]);
-        // 有镜像：镜像在前、官方回退在后
-        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", "https://gh-proxy.com/");
-        assert_eq!(c.len(), 2);
-        assert_eq!(c[0], ("https://gh-proxy.com/https://github.com/a/b/releases/download/v1/x.zip".to_string(), true));
-        assert!(!c[1].1);
+        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", &[]);
+        assert_eq!(c, vec![("https://github.com/a/b/releases/download/v1/x.zip".to_string(), None)]);
+        // 多镜像：按排序逐个在前、官方回退在后
+        let ranked = vec!["https://fast.com/".to_string(), "https://gh-proxy.com/".to_string()];
+        let c = super::mirror_candidates("https://github.com/a/b/releases/download/v1/x.zip", &ranked);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0], ("https://fast.com/https://github.com/a/b/releases/download/v1/x.zip".to_string(), Some("https://fast.com/".to_string())));
+        assert_eq!(c[1].1.as_deref(), Some("https://gh-proxy.com/"));
+        assert_eq!(c[2].1, None);
         // API 与非 GitHub 不产生镜像候选
-        let c = super::mirror_candidates("https://api.github.com/repos/a/b/releases/latest", "https://gh-proxy.com/");
+        let c = super::mirror_candidates("https://api.github.com/repos/a/b/releases/latest", &ranked);
         assert_eq!(c.len(), 1);
-        let c = super::mirror_candidates("https://example.com/sub", "https://gh-proxy.com/");
+        let c = super::mirror_candidates("https://example.com/sub", &ranked);
         assert_eq!(c.len(), 1);
     }
 

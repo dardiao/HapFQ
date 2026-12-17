@@ -55,6 +55,93 @@ pub fn apply_github_mirror(url: &str, mirror: &str) -> String {
     format!("{}{}", mirror.trim_end_matches('/'), "/") + url
 }
 
+/// 拆分多镜像输入：分号（; 与 ；）、逗号（, 与 ，）、换行都算分隔符，
+/// 逐项 trim、跳空项、逐个校验并归一（单个 '/' 结尾），重复项只留首次。
+/// 任一项非法返回 Err 并指出是第几个、原文是什么（保存时直接报给页面）。
+/// 旧版单镜像字符串就是一项，天然兼容。
+pub fn parse_github_mirrors(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    for part in raw.split([';', '；', ',', '，', '\n', '\r']) {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        idx += 1;
+        let normalized = validate_github_mirror(item)
+            .map_err(|e| format!("第 {idx} 个镜像「{item}」不合法：{e}"))?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+/// 多镜像存储归一：解析后以 ';' 连接（Setting.github_mirror 的落盘格式）。
+/// 空输入（或全是分隔符）归一为空串 = 直连官方。
+pub fn normalize_github_mirrors(raw: &str) -> Result<String, String> {
+    Ok(parse_github_mirrors(raw)?.join(";"))
+}
+
+/// 一个镜像的测速结果：ms = 首字节/全程耗时（毫秒），kbps = 实测吞吐（KB/s）。
+/// None = 测速失败/超时（判不可用，排序排最后）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MirrorProbe {
+    pub mirror: String,
+    pub ms: Option<u64>,
+    pub kbps: Option<u64>,
+}
+
+/// 按测速结果给镜像排序（纯函数，下载候选顺序用）：
+/// 可用镜像按吞吐高→低（吞吐相同比耗时低→高）；未测速的保持输入顺序排中间；
+/// 测速失败的排最后（保持输入顺序）。probes 里没有的镜像视为未测速。
+pub fn rank_mirrors(mirrors: &[String], probes: &[MirrorProbe]) -> Vec<String> {
+    let mut scored: Vec<(usize, &String)> = mirrors.iter().enumerate().collect();
+    scored.sort_by(|(ia, a), (ib, b)| {
+        let pa = probes.iter().find(|p| &p.mirror == *a);
+        let pb = probes.iter().find(|p| &p.mirror == *b);
+        let bucket = |p: Option<&MirrorProbe>| match p {
+            Some(p) if p.ms.is_some() => 0u8, // 可用
+            Some(_) => 2u8,                    // 测速失败
+            None => 1u8,                       // 未测速
+        };
+        let (ba, bb) = (bucket(pa), bucket(pb));
+        if ba != bb {
+            return ba.cmp(&bb);
+        }
+        if ba == 0 {
+            let (pa, pb) = (pa.unwrap(), pb.unwrap());
+            // 吞吐高优先（None 吞吐按 0），再比耗时低
+            let ka = pa.kbps.unwrap_or(0);
+            let kb = pb.kbps.unwrap_or(0);
+            if ka != kb {
+                return kb.cmp(&ka);
+            }
+            let ma = pa.ms.unwrap_or(u64::MAX);
+            let mb = pb.ms.unwrap_or(u64::MAX);
+            if ma != mb {
+                return ma.cmp(&mb);
+            }
+        }
+        ia.cmp(ib)
+    });
+    scored.into_iter().map(|(_, m)| m.clone()).collect()
+}
+
+/// 多镜像下载候选：可镜像的 GitHub 文件下载按排序逐个给镜像候选、最后官方兜底；
+/// 不可镜像（API/订阅等）只有官方一个。返回 (URL, 镜像名)，官方的镜像名为 None。
+pub fn mirror_candidates_multi(url: &str, ranked_mirrors: &[String]) -> Vec<(String, Option<String>)> {
+    if ranked_mirrors.is_empty() || !is_mirrorable_github_url(url) {
+        return vec![(url.to_string(), None)];
+    }
+    let mut out: Vec<(String, Option<String>)> = ranked_mirrors
+        .iter()
+        .map(|m| (apply_github_mirror(url, m), Some(m.clone())))
+        .collect();
+    out.push((url.to_string(), None));
+    out
+}
+
 /// 百分号编码（RFC 3986 unreserved 之外全编码），用于代理 URL 里的账号密码。
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -230,6 +317,57 @@ mod tests {
         assert!(validate_github_mirror("ftp://gh-proxy.com/").is_err());
         assert!(validate_github_mirror("https://gh proxy.com/").is_err());
         assert!(validate_github_mirror("https://").is_err());
+    }
+
+    #[test]
+    fn multi_mirror_parse_and_normalize() {
+        // 分号 / 全角分号 / 逗号 / 全角逗号 / 换行都认，空项跳过，逐项归一补斜杠
+        let v = parse_github_mirrors("https://a.com; https://b.com/gh；https://c.com\nhttps://d.com，https://e.com,,").unwrap();
+        assert_eq!(v, vec!["https://a.com/", "https://b.com/gh/", "https://c.com/", "https://d.com/", "https://e.com/"]);
+        // 存储归一以 ';' 连接
+        assert_eq!(normalize_github_mirrors("https://a.com;https://b.com").unwrap(), "https://a.com/;https://b.com/");
+        // 旧单镜像值兼容（归一结果与旧 validate 一致）
+        assert_eq!(normalize_github_mirrors("https://gh-proxy.com").unwrap(), "https://gh-proxy.com/");
+        assert_eq!(parse_github_mirrors("https://gh-proxy.com/").unwrap(), vec!["https://gh-proxy.com/"]);
+        // 空 / 全分隔符 = 直连官方
+        assert_eq!(normalize_github_mirrors("").unwrap(), "");
+        assert_eq!(normalize_github_mirrors(" ; ；\n, ").unwrap(), "");
+        // 重复项去重保序
+        assert_eq!(parse_github_mirrors("https://a.com;https://a.com/;https://b.com").unwrap().len(), 2);
+        // 非法项报错指出第几个与原文
+        let e = parse_github_mirrors("https://a.com;not-a-url;https://b.com").unwrap_err();
+        assert!(e.contains("第 2 个") && e.contains("not-a-url"), "{e}");
+        assert!(parse_github_mirrors("ftp://a.com").is_err());
+    }
+
+    #[test]
+    fn mirror_ranking_and_candidates() {
+        let mirrors = vec!["https://slow.com/".to_string(), "https://fast.com/".to_string(), "https://dead.com/".to_string(), "https://unprobed.com/".to_string()];
+        let probes = vec![
+            MirrorProbe { mirror: "https://slow.com/".into(), ms: Some(900), kbps: Some(200) },
+            MirrorProbe { mirror: "https://fast.com/".into(), ms: Some(300), kbps: Some(5000) },
+            MirrorProbe { mirror: "https://dead.com/".into(), ms: None, kbps: None },
+        ];
+        // 可用按吞吐排（fast 先于 slow），未测速居中，失败垫底
+        assert_eq!(rank_mirrors(&mirrors, &probes), vec!["https://fast.com/", "https://slow.com/", "https://unprobed.com/", "https://dead.com/"]);
+        // 无测速结果：保持输入顺序
+        assert_eq!(rank_mirrors(&mirrors, &[]), mirrors);
+        // 吞吐相同比耗时
+        let probes2 = vec![
+            MirrorProbe { mirror: "https://slow.com/".into(), ms: Some(100), kbps: Some(1000) },
+            MirrorProbe { mirror: "https://fast.com/".into(), ms: Some(500), kbps: Some(1000) },
+        ];
+        assert_eq!(rank_mirrors(&mirrors[..2], &probes2), vec!["https://slow.com/", "https://fast.com/"]);
+
+        // 候选：排序后的镜像逐个 + 官方兜底
+        let ranked = rank_mirrors(&mirrors, &probes);
+        let c = mirror_candidates_multi("https://github.com/a/b/releases/download/v1/x.zip", &ranked);
+        assert_eq!(c.len(), 5);
+        assert_eq!(c[0], ("https://fast.com/https://github.com/a/b/releases/download/v1/x.zip".to_string(), Some("https://fast.com/".to_string())));
+        assert_eq!(c[4], ("https://github.com/a/b/releases/download/v1/x.zip".to_string(), None));
+        // 不可镜像 URL / 无镜像：只有官方
+        assert_eq!(mirror_candidates_multi("https://api.github.com/x", &ranked).len(), 1);
+        assert_eq!(mirror_candidates_multi("https://github.com/a/b", &[]), vec![("https://github.com/a/b".to_string(), None)]);
     }
 
     #[test]
