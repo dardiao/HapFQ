@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -499,8 +499,9 @@ struct App {
     install_step: Mutex<String>,
     /// start_core 进行中深度（巡检在此期间跳过，避免误杀启动中的 TUN/核心）
     starting: Mutex<u32>,
-    /// TUN 自动重试计数（尝试次数, 上次尝试时刻）：瞬时失败不清除偏好，看门狗有限重试
-    tun_retry: Mutex<(u32, Option<std::time::Instant>)>,
+    /// TUN 自动恢复重试状态：瞬时失败不清除偏好，看门狗退避重试（不放弃）；
+    /// attempts=已失败次数，last_error=最近一次失败原因（状态接口与状态栏展示用）
+    tun_retry: Mutex<TunRetryState>,
     /// 流量统计（本次运行累计 + 历史总量，见 traffic_loop）
     traffic: Mutex<TrafficState>,
     /// 流量历史采样（30 秒一轮按节点增量落库，见 sample_traffic_history）
@@ -519,6 +520,8 @@ struct App {
     selfupdate: Mutex<SelfUpdateState>,
     /// Geo 数据更新进度（5 文件并行下载，页面轮询显示每文件状态）
     geo_update: Mutex<GeoUpdateStatus>,
+    /// 桌面紧急恢复入口自检状态（守护自检自愈，状态接口暴露给设置页）
+    rescue_entry: Mutex<RescueEntryState>,
     selfupdate_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
     /// 避免旧守护还没退出时探活误报「已重启」
@@ -1214,6 +1217,23 @@ async fn get_backup(AxState(app): AxState<Shared>) -> Response {
         .into_response()
 }
 
+/// GET /api/rescue/entry：下载桌面紧急恢复入口文件（macOS）。守护自愈补写失败时用户可
+/// 下载后自己存到桌面（用户介导的保存不受 TCC 限制）。鉴权与其它 /api 一致（auth_mw）。
+async fn get_rescue_entry(AxState(_app): AxState<Shared>) -> Response {
+    if !rescue_entry_supported() {
+        return fail("当前平台不需要下载恢复入口文件（Windows 用安装器创建的桌面快捷方式）");
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            // filename* 带 UTF-8 中文名（紧急恢复 = %E7%B4%A7%E6%80%A5%E6%81%A2%E5%A4%8D），filename 为 ASCII 兜底
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"HapFQ-rescue.command\"; filename*=UTF-8''HapFQ%E7%B4%A7%E6%80%A5%E6%81%A2%E5%A4%8D.command".to_string()),
+        ],
+        RESCUE_ENTRY_CONTENT,
+    )
+        .into_response()
+}
+
 async fn post_backup_restore(AxState(app): AxState<Shared>, Json(v): Json<Value>) -> Response {
     let data = match validate_backup(&v) {
         Ok(d) => d,
@@ -1247,12 +1267,45 @@ fn fail(msg: impl Into<String>) -> Response {
     (StatusCode::OK, Json(json!({"ok": false, "error": msg.into()}))).into_response()
 }
 
-async fn log(app: &Shared, line: String) {
-    let mut logs = app.logs.lock().await;
-    logs.push_back(format!("[{}] {}", chrono_like(), line));
-    while logs.len() > 500 {
-        logs.pop_front();
+/// 守护日志落盘上限：~/.hapfq/daemon.log 超过 2MB 轮转到 daemon.log.1（只留两份）。
+/// 页面日志是内存环、守护重启即丢，更新后 TUN 恢复失败的证据全在环里会跟着丢——
+/// 落盘后重启/更新都还在，诊断报告也读它。/tmp/hapfq-daemon.log（launchd 标准输出）保持现状。
+const DAEMON_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn daemon_log_path() -> PathBuf {
+    data_dir().join("daemon.log")
+}
+
+/// 日志轮转（纯文件操作，可测）：当前文件超过上限时改名 .1（覆盖旧 .1），返回是否轮转了。
+fn rotate_daemon_log(path: &std::path::Path, max_bytes: u64) -> bool {
+    let over = std::fs::metadata(path).map(|m| m.len() > max_bytes).unwrap_or(false);
+    if !over {
+        return false;
     }
+    let bak = path.with_extension("log.1");
+    let _ = std::fs::remove_file(&bak);
+    std::fs::rename(path, &bak).is_ok()
+}
+
+fn append_daemon_log(line: &str) {
+    let path = daemon_log_path();
+    rotate_daemon_log(&path, DAEMON_LOG_MAX_BYTES);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+async fn log(app: &Shared, line: String) {
+    let entry = format!("[{}] {}", chrono_like(), line);
+    {
+        let mut logs = app.logs.lock().await;
+        logs.push_back(entry.clone());
+        while logs.len() > 500 {
+            logs.pop_front();
+        }
+    }
+    append_daemon_log(&entry);
 }
 fn chrono_like() -> String {
     // 不引 chrono：用 unix 秒即可，日志只做人读
@@ -1528,9 +1581,17 @@ fn state_value(st: &State, running: bool) -> Value {
 }
 
 async fn get_state(AxState(app): AxState<Shared>) -> Response {
-    let st = app.state.lock().await;
-    let running = core_running(&app).await;
-    ok(state_value(&st, running))
+    let mut v = {
+        let st = app.state.lock().await;
+        let running = core_running(&app).await;
+        state_value(&st, running)
+    };
+    // 桌面紧急恢复入口自检自愈（设置页按状态显示，缺失时指向 /Applications 保底入口）
+    let re = rescue_entry_status(&app).await;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("rescueEntry".into(), re);
+    }
+    ok(v)
 }
 
 #[derive(Deserialize)]
@@ -1844,6 +1905,141 @@ fn exe_dir() -> Option<PathBuf> {
 /// 用户主目录
 fn home_dir() -> String {
     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default()
+}
+
+/// 桌面紧急恢复入口（macOS）：页面打不开时双击即恢复。在线更新经 root installer 写桌面会被
+/// TCC 受保护文件夹拒绝（2026-12-17 四次在线更新实证 Operation not permitted），守护跑在
+/// 用户会话、写自己桌面不受限，故由守护自检自愈：启动与每次状态轮询检查，缺失/过期/不可
+/// 执行时原子补写；postinstall 另在 /Applications 写保底正本，设置页可下载入口文件手动
+/// 放桌面（三重兜底）。Windows 桌面快捷方式由安装器管理，不在此列。
+const RESCUE_ENTRY_NAME: &str = "HapFQ紧急恢复.command";
+const RESCUE_ENTRY_CONTENT: &str = "#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n";
+
+#[derive(Default)]
+struct RescueEntryState {
+    status: String,
+    error: String,
+    last_logged: String,
+}
+
+fn rescue_entry_supported() -> bool {
+    cfg!(unix)
+}
+
+fn rescue_entry_desktop_path(home: &str) -> PathBuf {
+    PathBuf::from(home).join("Desktop").join(RESCUE_ENTRY_NAME)
+}
+
+fn rescue_entry_fallback_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(PathBuf::from("/Applications").join(RESCUE_ENTRY_NAME))
+    } else {
+        None
+    }
+}
+
+fn rescue_entry_content_ok(content: &str) -> bool {
+    let norm = content.replace("\r\n", "\n");
+    norm == RESCUE_ENTRY_CONTENT || norm.trim_end() == RESCUE_ENTRY_CONTENT.trim_end()
+}
+
+fn rescue_entry_classify(exists: bool, content_ok: bool, executable: bool) -> &'static str {
+    if !exists {
+        "missing"
+    } else if !content_ok || !executable {
+        "outdated"
+    } else {
+        "ok"
+    }
+}
+
+fn rescue_entry_is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// 原子写恢复入口：同目录临时文件写好、设 755 后 rename，避免半截文件被双击。
+fn write_rescue_entry(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    let tmp = path.with_extension("command.hapfq-tmp");
+    std::fs::write(&tmp, RESCUE_ENTRY_CONTENT).map_err(|e| format!("写入失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("设置可执行权限失败: {e}"))?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| format!("替换失败: {e}"))?;
+    Ok(())
+}
+
+/// 检查桌面入口并在需要时自愈补写。返回 (status, error)：ok / healed / missing / outdated。
+fn check_rescue_entry_at(desktop: &Path) -> (String, String) {
+    let exists = desktop.is_file();
+    let content_ok = exists && std::fs::read_to_string(desktop).map(|c| rescue_entry_content_ok(&c)).unwrap_or(false);
+    let executable = exists && rescue_entry_is_executable(desktop);
+    let status = rescue_entry_classify(exists, content_ok, executable);
+    if status == "ok" {
+        return ("ok".into(), String::new());
+    }
+    match write_rescue_entry(desktop) {
+        Ok(()) => ("healed".into(), String::new()),
+        Err(e) => (status.into(), e),
+    }
+}
+
+/// 桌面恢复入口状态（状态接口 rescueEntry 字段）：每次调用都实查并自愈，状态变化时记日志。
+async fn rescue_entry_status(app: &Shared) -> Value {
+    if !rescue_entry_supported() {
+        return json!({"status": "unsupported", "desktopPath": "", "fallbackPath": Value::Null, "fallbackExists": false, "error": ""});
+    }
+    let desktop = rescue_entry_desktop_path(&home_dir());
+    let (status, error) = check_rescue_entry_at(&desktop);
+    let transition = {
+        let mut slot = app.rescue_entry.lock().await;
+        slot.status = status.clone();
+        slot.error = error.clone();
+        if slot.last_logged != status {
+            let prev = slot.last_logged.clone();
+            slot.last_logged = status.clone();
+            Some(prev)
+        } else {
+            None
+        }
+    };
+    if let Some(prev) = transition {
+        let msg = match status.as_str() {
+            "healed" => format!("桌面紧急恢复入口已自动补回: {}", desktop.display()),
+            "ok" if !prev.is_empty() => "桌面紧急恢复入口正常".to_string(),
+            "missing" => format!("桌面紧急恢复入口缺失且补写失败（{error}），保底入口在 /Applications，或在设置页下载后放桌面"),
+            "outdated" => format!("桌面紧急恢复入口内容过期且补写失败（{error}），保底入口在 /Applications，或在设置页下载后放桌面"),
+            _ => String::new(),
+        };
+        if !msg.is_empty() {
+            log(app, msg).await;
+        }
+    }
+    let fallback = rescue_entry_fallback_path();
+    let fallback_exists = fallback
+        .as_ref()
+        .map(|p| p.is_file() && std::fs::read_to_string(p).map(|c| rescue_entry_content_ok(&c)).unwrap_or(false))
+        .unwrap_or(false);
+    json!({
+        "status": status,
+        "desktopPath": desktop.to_string_lossy(),
+        "fallbackPath": fallback.map(|p| p.to_string_lossy().to_string()),
+        "fallbackExists": fallback_exists,
+        "error": error,
+    })
 }
 
 /// 核心二进制文件名（Windows 带 .exe）
@@ -2874,22 +3070,148 @@ async fn helper_start_tun(app: &Shared, cfg: serde_json::Value) -> Result<(), St
     }
 }
 
+/// TUN 自动恢复重试状态（内存态，守护重启清零——重启后 restore 会重新触发恢复）。
+#[derive(Default)]
+struct TunRetryState {
+    /// 已失败次数（tun_rollback / 原生整轮失败时 +1）
+    attempts: u32,
+    /// 上次失败时刻（退避节拍基准）
+    last: Option<std::time::Instant>,
+    /// 最近一次失败原因（socks 探测 / helper 启动错误原文 / TUN 自检归因）
+    last_error: String,
+    /// 最近一次失败的 unix 秒（状态接口展示）
+    last_at: i64,
+}
+
+/// 重试间隔（纯函数）：前 8 次失败后每 30 秒重试，之后每 2 分钟一次、不限次。
+/// 旧版 8 次上限真机实证不够：更新后 14 分钟仍未恢复且已放弃，用户只能手动开。
+fn tun_retry_interval(attempts_done: u32) -> Duration {
+    if attempts_done < 8 {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
+/// 是否到了下一次重试时刻（纯函数）。
+fn tun_retry_due(attempts_done: u32, last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    match last {
+        None => true,
+        Some(t) => now.duration_since(t) >= tun_retry_interval(attempts_done),
+    }
+}
+
+/// 下一次尝试是否升级为整轮 start_core 兜底（纯函数）：TUN-only 连续失败 3 次后，
+/// 第 4 次走与手动开启完全相同的整轮路径（重启核心、重生成配置、observatory 重新预热）。
+/// 真机实证（2026-12-17）：TUN-only 在旧核心上持续失败，手动整轮一次成功——
+/// 旧核心的 observatory/DNS 缓存/连接池状态可能持续性拖垮探测，整轮重启能清掉。
+fn tun_retry_escalate(attempts_done: u32) -> bool {
+    attempts_done > 0 && attempts_done % 3 == 0
+}
+
+/// 看门狗 TUN 对账重试的触发条件（纯函数）：偏好开、核心活着、TUN 没在跑。
+/// 用户手动关 TUN/停核心会清偏好（tun_pref=false），这里恒为 false——看门狗不得擅自重开。
+fn tun_watchdog_should_retry(tun_pref: bool, core_alive: bool, helper_running: bool) -> bool {
+    tun_pref && core_alive && !helper_running
+}
+
+/// 记录一次 TUN 恢复失败：计数 +1、记原因与时刻（状态接口/状态栏据此展示）。
+async fn tun_retry_note_failure(app: &Shared, reason: &str) {
+    let mut rt = app.tun_retry.lock().await;
+    rt.attempts += 1;
+    rt.last = Some(std::time::Instant::now());
+    rt.last_error = reason.to_string();
+    rt.last_at = now_secs();
+}
+
+/// TUN 恢复成功或用户手动关闭时清重试状态（状态栏不再显示「恢复重试中」）。
+async fn tun_retry_reset(app: &Shared) {
+    *app.tun_retry.lock().await = TunRetryState::default();
+}
+
+/// 解析 `xray api bi`（balancer info）输出：有没有活出口（纯函数）。
+/// 形状兼容：任一对象带 "alive": true，或 "selected" 非空数组，即算有活出口；
+/// 解析不了返回 false（调用方据此继续等，超时后仍走探测兜底，探测才是最终判据）。
+fn balancer_has_live_exit(text: &str) -> bool {
+    fn walk(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                if map.get("alive").and_then(|a| a.as_bool()) == Some(true) {
+                    return true;
+                }
+                if let Some(sel) = map.get("selected").and_then(|s| s.as_array()) {
+                    if !sel.is_empty() {
+                        return true;
+                    }
+                }
+                map.values().any(walk)
+            }
+            Value::Array(arr) => arr.iter().any(walk),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<Value>(text).map(|v| walk(&v)).unwrap_or(false)
+}
+
+/// 自动组 TUN 探测前等 observatory 有活出口：核心刚启动时 balancer 还没探测数据，
+/// 此时经 socks 探测可能打到未就绪的出口而误判不通（更新恢复冷启动的典型失败环）。
+/// 经 Xray stats API（`xray api bi -tag proxy`）每 2 秒查一次、最多等 60 秒；
+/// bi 命令本身跑不通（旧核心/无 API）时不阻塞，直接放行走探测。
+async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Setting, ports: &hapfq_core::setting::Ports) {
+    let xray = {
+        let t = app.traffic.lock().await;
+        t.xray_path.clone()
+    }
+    .or_else(|| find_xray(setting));
+    let Some(xray) = xray else { return };
+    let server = format!("127.0.0.1:{}", stats_api_port(ports));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut waited = false;
+    loop {
+        let fut = tokio::process::Command::new(&xray)
+            .args(["api", "bi", &format!("--server={server}"), "-tag", "proxy"])
+            .output();
+        match tokio::time::timeout(Duration::from_secs(3), fut).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if balancer_has_live_exit(&text) {
+                    if waited {
+                        log(app, "TUN 恢复：自动组 observatory 已有活出口，继续探测".into()).await;
+                    }
+                    return;
+                }
+            }
+            _ => {
+                // bi 查不了（核心还没起 API/旧版无此命令）：不阻塞，探测本身是最终判据
+                return;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            log(app, "TUN 恢复：等 observatory 活出口 60 秒未果，直接探测（探测结果为准）".into()).await;
+            return;
+        }
+        waited = true;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 async fn tun_rollback(app: &Shared, reason: &str) {
     let _ = helper_call(helper::stop).await;
     *app.tun_native.lock().await = false;
     // 不清 tun_enabled/gateway_enabled 偏好：探测/自检多为瞬时失败（更新后路由未就绪、
-    // 节点握手慢），清偏好会让 TUN 永久关掉且更新恢复失效。偏好保留，看门狗有限重试；
+    // 节点握手慢），清偏好会让 TUN 永久关掉且更新恢复失效。偏好保留，看门狗退避重试；
     // 只有用户手动关 TUN / 停核心（clear_tun_pref）才清偏好。网关运行时先停，TUN 起来后按偏好恢复。
     app.gateway.lock().await.active = false;
+    tun_retry_note_failure(app, reason).await;
     log(app, format!("warning: TUN 本次未开启（{reason}），核心保持 socks 模式可用；TUN 偏好保留，看门狗将自动重试")).await;
 }
 
 
-/// 链式 TUN 启动（核心已在跑时单独调用，不重启核心）：经 socks 探测节点（给自动组
-/// observatory 预热留足时间，8 次×2 秒——核心刚启动时探测过早会误判不通，
-/// 且看门狗重试若重启核心会把预热打回原点、越重试越不过，2026-12-17 真机实证）、
-/// 生成链式配置、经 helper 启动、自检 3 次重试。成功返回 true 并恢复网关；
-/// 失败回滚本次 TUN（保留偏好）返回 false，由看门狗有限重试。
+/// 链式 TUN 启动（核心已在跑时单独调用，不重启核心）：自动组先等 observatory 有活出口
+/// （核心刚启动时 balancer 无探测数据、探测会误判不通），再经 socks 双目标探测节点
+/// （主目标 + 备用 gstatic，任一通即算通）、生成链式配置、经 helper 启动、
+/// 15 秒窗口自检（失败区分 DNS 与流量不通）。成功返回 Ok 并恢复网关；
+/// 失败回滚本次 TUN（保留偏好、记失败原因）返回 Err(原因)，由看门狗退避重试。
 async fn start_tun_chain(
     app: &Shared,
     candidates: &[(String, hapfq_core::node::Node)],
@@ -2897,12 +3219,16 @@ async fn start_tun_chain(
     ports: &hapfq_core::setting::Ports,
     rules: &hapfq_core::rules::Rules,
     ext_outbounds: &[hapfq_core::rules::ExtOutbound],
-) -> bool {
+    auto_group: bool,
+) -> Result<(), String> {
     let probe_url = setting.node_probe_url.clone();
-    let socks_ok = hapfq_core::speedtest::probe_url_retries(Some(ports.socks5), &probe_url, Duration::from_secs(5), 8, Duration::from_secs(2)).await;
-    if !socks_ok {
-        tun_rollback(app, "节点经 socks 探测不通，未开启 TUN").await;
-        return false;
+    if auto_group {
+        wait_observatory_alive(app, setting, ports).await;
+    }
+    if let Err(e) = hapfq_core::speedtest::probe_urls_dual(Some(ports.socks5), &probe_url, Duration::from_secs(5), 4, Duration::from_secs(2)).await {
+        let reason = format!("节点经 socks 探测不通，未开启 TUN（{e}）");
+        tun_rollback(app, &reason).await;
+        return Err(reason);
     }
     ensure_rulesets(app).await;
     let mut cidrs: Vec<String> = Vec::new();
@@ -2936,39 +3262,37 @@ async fn start_tun_chain(
     let chain = generate_singbox_tun_chain(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds);
     match helper_start_tun(app, chain).await {
         Ok(()) => {
-            let mut tun_ok = false;
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+            // 自检窗口 15 秒：helper 启动后路由/DNS 接管要几秒才稳，窗口内每 2 秒双目标探一次
+            match hapfq_core::speedtest::probe_tun_traffic_window(&probe_url, Duration::from_secs(15)).await {
+                Ok(()) => {
+                    log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
+                    gateway_on_tun_up(app).await;
+                    Ok(())
                 }
-                if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
-                    tun_ok = true;
-                    break;
+                Err(reason) => {
+                    tun_rollback(app, &reason).await;
+                    Err(reason)
                 }
-            }
-            if tun_ok {
-                log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
-                gateway_on_tun_up(app).await;
-                true
-            } else {
-                tun_rollback(app, "TUN 流量自检未通过").await;
-                false
             }
         }
         Err(e) => {
-            tun_rollback(app, &format!("TUN 启动失败: {e}")).await;
-            false
+            let reason = format!("TUN 启动失败: {e}");
+            tun_rollback(app, &reason).await;
+            Err(reason)
         }
     }
 }
 
-/// 看门狗 TUN 重试的一次尝试：链式家族只补开 TUN（不重启核心，保住节点探测预热）；
-/// 原生家族 TUN 与核心一体，整轮 start_core。成功（TUN 在跑）返回 true。
-async fn tun_retry_once(app: &Shared) -> bool {
-    let (candidates, setting, ports, rules_text, native) = {
+/// TUN 恢复的一次尝试（看门狗与重启恢复共用）：链式家族只补开 TUN（不重启核心）；
+/// 原生家族 TUN 与核心一体，整轮 start_core。成功（helper 确认 TUN 在跑）返回 Ok；
+/// 失败返回 Err(原因)——链式路径的失败已由 tun_rollback 记入重试状态，
+/// 原生整轮的 core 级失败在这里补记，保证状态接口永远有最近失败原因。
+async fn tun_retry_once(app: &Shared) -> Result<(), String> {
+    let (candidates, setting, ports, rules_text, native, auto_group) = {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
-        let cands = if locator.starts_with("auto:") {
+        let auto_group = locator.starts_with("auto:");
+        let cands = if auto_group {
             st.auto_candidates(&locator)
         } else {
             match st.connected_node() {
@@ -2977,25 +3301,37 @@ async fn tun_retry_once(app: &Shared) -> bool {
             }
         };
         let native = cands.first().map(|(_, n)| n.uses_singbox()).unwrap_or(false);
-        (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), native)
+        (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), native, auto_group)
     };
     if candidates.is_empty() {
-        return false;
+        let reason = "没有可用节点（未连接节点或自动组无候选），TUN 恢复暂缓".to_string();
+        tun_retry_note_failure(app, &reason).await;
+        return Err(reason);
     }
     if native {
-        if start_core(app).await.is_err() {
-            return false;
+        if let Err(e) = start_core(app).await {
+            let reason = format!("原生 TUN 整轮重启失败: {e}");
+            tun_retry_note_failure(app, &reason).await;
+            return Err(reason);
         }
     } else {
         let (rules, ext_outbounds) = match (parse_rules(&rules_text), parse_ext_outbounds(&rules_text)) {
             (Ok(r), Ok(e)) => (r, e),
-            _ => return false,
+            (Err(e), _) | (_, Err(e)) => {
+                let reason = format!("分流规则解析失败，TUN 恢复暂缓: {e}");
+                tun_retry_note_failure(app, &reason).await;
+                return Err(reason);
+            }
         };
-        if !start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds).await {
-            return false;
-        }
+        start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto_group).await?;
     }
-    helper_call(helper::status).await.flatten().unwrap_or(false)
+    if helper_call(helper::status).await.flatten().unwrap_or(false) {
+        Ok(())
+    } else {
+        let reason = "TUN 启动后辅助服务状态未运行".to_string();
+        tun_retry_note_failure(app, &reason).await;
+        Err(reason)
+    }
 }
 
 /// start_core 入口：标记进行中（巡检跳过），失败时统一回滚系统代理，
@@ -3096,27 +3432,20 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            // TUN 自检：先经 socks 确认节点本身通，再直连确认 TUN 真的在捕获流量。
+            // TUN 自检：先经 socks 双目标确认节点本身通，再在 15 秒窗口内直连确认 TUN 真的在捕获流量。
             // 任一失败都回滚 TUN 并以非 TUN 模式重启核心——宁可退回 socks，也不留断网的 TUN。
             let probe_url = setting.node_probe_url.clone();
-            let socks_ok = hapfq_core::speedtest::probe_url_retries(Some(ports.socks5), &probe_url, Duration::from_secs(5), 3, Duration::from_secs(1)).await;
-            // TUN 自检重试 3 次（路由刚生效时首探可能未被捕获）
-            let mut tun_probe_ok = false;
-            if socks_ok {
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
-                        tun_probe_ok = true;
-                        break;
-                    }
-                }
-            }
-            let tun_ok = socks_ok && tun_probe_ok;
-            if !tun_ok {
-                let reason = if socks_ok { "TUN 流量自检未通过" } else { "节点经 socks 探测不通" };
-                tun_rollback(app, reason).await;
+            let socks_probe = hapfq_core::speedtest::probe_urls_dual(Some(ports.socks5), &probe_url, Duration::from_secs(5), 3, Duration::from_secs(1)).await;
+            let tun_check = match &socks_probe {
+                Ok(()) => hapfq_core::speedtest::probe_tun_traffic_window(&probe_url, Duration::from_secs(15)).await,
+                Err(_) => Ok(()),
+            };
+            if socks_probe.is_err() || tun_check.is_err() {
+                let reason = match socks_probe {
+                    Err(e) => format!("节点经 socks 探测不通（{e}）"),
+                    Ok(()) => tun_check.unwrap_err(),
+                };
+                tun_rollback(app, &reason).await;
                 return Box::pin(start_core_tun(app, false)).await;
             }
             log(app, "TUN self-check passed (traffic captured)".into()).await;
@@ -3178,7 +3507,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         traffic_set_source(app, TrafficSource::Xray, Some(core_path.clone()), stats_api_port(&ports), node_tags.clone()).await;
     }
     if tun_enabled {
-        start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds).await;
+        // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试
+        let _ = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -3252,6 +3582,8 @@ async fn stop_core(app: &Shared, clear_tun_pref: bool) {
             drop(st);
             log(app, "TUN 开关已随核心停止关闭".into()).await;
         }
+        // 用户停核心清偏好：重试状态一并清，看门狗不再擅自重开 TUN
+        tun_retry_reset(app).await;
     }
     if let Some(mut c) = app.core.lock().await.take() {
         c.stop().await;
@@ -4991,11 +5323,11 @@ async fn selfupdate_install_task(app: Shared) {
     }
     // 恢复意图快照（与守护重启同语义）：新守护起来后 restore_after_restart 自动恢复
     let running = core_running(&app).await;
-    let (tun_enabled, sys_on, sys_mode) = {
+    let (tun_enabled, gateway_enabled, sys_on, sys_mode) = {
         let st = app.state.lock().await;
-        (st.tun_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+        (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
     };
-    write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+    write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "gatewayEnabled": gateway_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
     log(&app, format!("在线更新：安装包已就绪，停核心/关系统代理后安装 v{target}（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
     stop_core(&app, false).await;
     turn_off_sysproxy_now(&app).await;
@@ -5111,11 +5443,11 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
         tokio::time::sleep(Duration::from_millis(400)).await;
         // 重启前快照运行状态落盘：新守护 bind 成功后按它自动恢复核心/TUN/系统代理
         let running = core_running(&app2).await;
-        let (tun_enabled, sys_on, sys_mode) = {
+        let (tun_enabled, gateway_enabled, sys_on, sys_mode) = {
             let st = app2.state.lock().await;
-            (st.tun_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+            (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
         };
-        write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
+        write_meta("restart-intent.json", &json!({"coreRunning": running, "tunEnabled": tun_enabled, "gatewayEnabled": gateway_enabled, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": now_secs()}));
         log(&app2, format!("守护重启：停核心、关系统代理后重启守护进程（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
         // 保留 TUN 偏好停核心（不像用户点「停止」那样清掉开关），新守护起核心时 TUN 随之恢复
         stop_core(&app2, false).await;
@@ -5126,8 +5458,17 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"restarting": true}))
 }
 
+/// 恢复意图有效期：在线更新的下载+安装在慢网络下可能超过 10 分钟，
+/// 过期太短会让新守护放弃恢复（核心/TUN 不自动回来）；放宽到 30 分钟。
+const RESTART_INTENT_TTL_SECS: i64 = 1800;
+
+/// 恢复意图是否过期（纯函数）。
+fn intent_expired(at: i64, now: i64) -> bool {
+    now - at > RESTART_INTENT_TTL_SECS
+}
+
 /// 新守护启动后的重启恢复：按重启前快照自动起核心并恢复系统代理模式，完成后清意图。
-/// 意图超过 10 分钟视为过期（守护长时间没起来时不擅自恢复旧状态）。
+/// 意图超过 30 分钟视为过期（守护长时间没起来时不擅自恢复旧状态）。
 async fn restore_after_restart(app: &Shared) {
     let intent = read_meta("restart-intent.json");
     let at = intent.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -5137,8 +5478,8 @@ async fn restore_after_restart(app: &Shared) {
     let clear = || {
         let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
     };
-    if now_secs() - at > 600 {
-        log(app, "守护重启恢复意图已过期（超过 10 分钟），丢弃不恢复".into()).await;
+    if intent_expired(at, now_secs()) {
+        log(app, "守护重启恢复意图已过期（超过 30 分钟），丢弃不恢复".into()).await;
         clear();
         return;
     }
@@ -5148,9 +5489,42 @@ async fn restore_after_restart(app: &Shared) {
     }
     let sys_on = intent.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
     let sys_mode = intent.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
+    // 意图里的 TUN/网关偏好回写状态：旧守护停机路径（或旧版本）可能已把偏好清掉，
+    // 只读意图不回写的话 start_core 读到的是「关」，TUN 永远不恢复、看门狗也不重试。
+    {
+        let tun_intent = intent.get("tunEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let gw_intent = intent.get("gatewayEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut st = app.state.lock().await;
+        let mut changed = false;
+        if tun_intent && !st.tun_enabled {
+            st.tun_enabled = true;
+            changed = true;
+        }
+        if gw_intent && !st.gateway_enabled {
+            st.gateway_enabled = true;
+            changed = true;
+        }
+        if changed {
+            let _ = save_state(&st);
+            log(app, format!("守护重启恢复：按恢复意图回写 TUN 偏好（TUN={tun_intent} 网关={gw_intent}）")).await;
+        }
+    }
     log(app, "守护重启恢复：自动启动核心…".into()).await;
     match start_core(app).await {
         Ok(()) => {
+            // TUN 偏好开但没随核心恢复（冷启动探测瞬时失败）：不等看门狗 30 秒节拍，
+            // 立即补开一次（带 observatory 等待与双目标探测）；仍失败则看门狗退避重试
+            let tun_pref = app.state.lock().await.tun_enabled;
+            if tun_pref && !helper_call(helper::status).await.flatten().unwrap_or(false) {
+                log(app, "守护重启恢复：TUN 未随核心恢复，立即重试开启".into()).await;
+                match tun_retry_once(app).await {
+                    Ok(()) => {
+                        tun_retry_reset(app).await;
+                        log(app, "守护重启恢复：TUN 立即重试成功，已恢复".into()).await;
+                    }
+                    Err(e) => log(app, format!("守护重启恢复：TUN 立即重试未成功（{e}），看门狗将退避重试")).await,
+                }
+            }
             if sys_on {
                 if helper_call(helper::status).await.flatten().unwrap_or(false) {
                     log(app, "守护重启恢复：TUN 已恢复，系统代理不重复开启".into()).await;
@@ -5246,7 +5620,16 @@ async fn get_diagnostics(AxState(app): AxState<Shared>) -> Response {
         let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
         run_tool(&refs, Duration::from_secs(8)).await.map(|s| s.trim().to_string()).unwrap_or_else(|_| "失败".into())
     };
-    let daemon_lines: Vec<String> = app.logs.lock().await.iter().cloned().collect();
+    // 守护日志优先读落盘文件尾部（跨重启/更新都在，内存环重启即丢）；文件读不到时回退内存环
+    let daemon_lines: Vec<String> = {
+        let file_text = std::fs::read_to_string(daemon_log_path()).unwrap_or_default();
+        let lines: Vec<String> = file_text.lines().map(|s| s.to_string()).collect();
+        if lines.is_empty() {
+            app.logs.lock().await.iter().cloned().collect()
+        } else {
+            lines
+        }
+    };
     let daemon_tail: Vec<&String> = daemon_lines.iter().rev().take(200).collect();
     let core_text = read_core_log_tail();
     let core_lines: Vec<&str> = core_text.lines().collect();
@@ -5263,6 +5646,13 @@ async fn get_diagnostics(AxState(app): AxState<Shared>) -> Response {
     report.push_str(&format!("- 端口：SOCKS {} / HTTP {} / 规则 {} / 页面 2017\n", ports.socks5, ports.http, ports.http_with_pac));
     report.push_str(&format!("- 核心运行：{}；当前连接：{}\n", if running { "运行中" } else { "未运行" }, connected));
     report.push_str(&format!("- TUN：开关 {} / 实际运行 {}\n", if tun_enabled { "开" } else { "关" }, if tun_running { "是" } else { "否" }));
+    {
+        let rt = app.tun_retry.lock().await;
+        if rt.attempts > 0 {
+            report.push_str(&format!("- TUN 自动恢复重试：已失败 {} 次；最近失败原因：{}\n", rt.attempts, rt.last_error));
+        }
+    }
+    report.push_str(&format!("- 守护日志文件：{}（落盘，2MB 轮转）\n", daemon_log_path().display()));
     {
         let gw = app.gateway.lock().await;
         let gw_pref = app.state.lock().await.gateway_enabled;
@@ -5848,6 +6238,7 @@ async fn core_watchdog_loop(app: Shared) {
                     let _ = save_state(&st);
                 }
             }
+            tun_retry_reset(&app).await;
             rollback_sysproxy_if_down(&app).await;
             continue;
         }
@@ -5866,6 +6257,7 @@ async fn core_watchdog_loop(app: Shared) {
                     let _ = save_state(&st);
                 }
             }
+            tun_retry_reset(&app).await;
             rollback_sysproxy_if_down(&app).await;
             continue;
         }
@@ -5881,48 +6273,69 @@ async fn core_watchdog_loop(app: Shared) {
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;
             app.gateway.lock().await.active = false;
-            // 不清偏好：sing-box 异常退出多为瞬时故障，保留偏好并有限重试整轮重启
+            // 不清偏好：sing-box 异常退出多为瞬时故障，保留偏好并退避重试整轮重启（不限次）
             log(&app, "TUN sing-box 已退出（异常）：保留 TUN 偏好，看门狗将自动重试".into()).await;
-            let (count, last) = *app.tun_retry.lock().await;
-            let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
-            if count < 5 && due {
-                *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
-                log(&app, format!("TUN 对账重试：原生 TUN 异常退出后自动重启（第 {} 次）", count + 1)).await;
+            let (attempts, last) = {
+                let rt = app.tun_retry.lock().await;
+                (rt.attempts, rt.last)
+            };
+            if tun_retry_due(attempts, last, std::time::Instant::now()) {
+                log(&app, format!("TUN 对账重试：原生 TUN 异常退出后自动重启（第 {} 次）", attempts + 1)).await;
                 match start_core(&app).await {
                     Ok(()) => {
                         if helper_call(helper::status).await.flatten().unwrap_or(false) {
-                            *app.tun_retry.lock().await = (0, None);
+                            tun_retry_reset(&app).await;
                             log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
                         }
+                        // Ok 但 TUN 没起来：start_core 内部回滚已记失败原因，下一轮退避再试
                     }
-                    Err(e) => log(&app, format!("TUN 对账重试失败: {e}")).await,
+                    Err(e) => {
+                        let reason = format!("原生 TUN 整轮重启失败: {e}");
+                        tun_retry_note_failure(&app, &reason).await;
+                        log(&app, format!("TUN 对账重试失败: {e}")).await;
+                    }
                 }
             }
         }
-        // TUN 对账重试：偏好开、核心在跑、TUN 却没起来（更新后恢复瞬时失败等）时
-        // 有限重试（最多 8 次、间隔 ≥30 秒；链式只补开 TUN 不重启核心）；成功或偏好关时清计数。
-        // start_core 内部探测/自检失败只回滚本次 TUN 并保留偏好，靠这里兜底重试。
+        // TUN 对账重试：偏好开、核心在跑、TUN 却没起来（更新后恢复瞬时失败等）时退避重试：
+        // 前 8 次每 30 秒、之后每 2 分钟、不限次（旧版 8 次上限真机实证会放弃恢复）；
+        // 链式家族先 TUN-only 补开（不重启核心），连续失败 3 次后升级整轮 start_core 兜底
+        // （与手动开启同路径：旧核心的 observatory/DNS 状态可能持续拖垮 TUN-only 探测）。
+        // 成功或偏好关（用户手动关 TUN/停核心）时清重试状态，看门狗不擅自重开。
         {
             let tun_pref = app.state.lock().await.tun_enabled;
             let core_alive2 = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false) || *app.tun_native.lock().await;
-            if tun_pref && core_alive2 && !helper_running {
-                let (count, last) = *app.tun_retry.lock().await;
-                let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
-                if count < 8 && due {
-                    *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
-                    log(&app, format!("TUN 对账重试：偏好开但 TUN 未运行，自动重试开启（第 {} 次）", count + 1)).await;
-                    // 链式家族只补开 TUN、不重启核心（重启会打掉节点探测预热，越重试越不过）
-                    if tun_retry_once(&app).await {
-                        *app.tun_retry.lock().await = (0, None);
-                        log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
+            if tun_watchdog_should_retry(tun_pref, core_alive2, helper_running) {
+                let (attempts, last) = {
+                    let rt = app.tun_retry.lock().await;
+                    (rt.attempts, rt.last)
+                };
+                if tun_retry_due(attempts, last, std::time::Instant::now()) {
+                    if tun_retry_escalate(attempts) {
+                        log(&app, format!("TUN 对账重试：TUN-only 已连续失败 {attempts} 次，整轮重启核心兜底（与手动开启同路径）")).await;
+                        match start_core(&app).await {
+                            Ok(()) => {
+                                if helper_call(helper::status).await.flatten().unwrap_or(false) {
+                                    tun_retry_reset(&app).await;
+                                    log(&app, "TUN 对账重试成功：整轮重启后 TUN 已恢复".into()).await;
+                                }
+                            }
+                            Err(e) => {
+                                let reason = format!("整轮重启核心失败: {e}");
+                                tun_retry_note_failure(&app, &reason).await;
+                                log(&app, format!("TUN 对账重试失败: {e}")).await;
+                            }
+                        }
+                    } else {
+                        log(&app, format!("TUN 对账重试：偏好开但 TUN 未运行，自动重试开启（第 {} 次）", attempts + 1)).await;
+                        if tun_retry_once(&app).await.is_ok() {
+                            tun_retry_reset(&app).await;
+                            log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
+                        }
                     }
-                } else if count == 8 && due {
-                    // 上限警告只记一次（计数推到 9 后静默），避免每 30 秒刷一行挤掉失败原因
-                    *app.tun_retry.lock().await = (9, Some(std::time::Instant::now()));
-                    log(&app, "warning: TUN 自动重试已达上限（8 次），不再自动重试；请在设置页手动开启 TUN 查看报错".into()).await;
                 }
             } else if helper_running || !tun_pref {
-                *app.tun_retry.lock().await = (0, None);
+                tun_retry_reset(&app).await;
             }
         }
         // 网关对账：偏好开、TUN 在跑、网关却没激活（helper 重启/恢复失败）时重试，
@@ -6371,10 +6784,29 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
         let rt = app.gateway.lock().await;
         (rt.active, rt.lan_ip.clone())
     };
+    // TUN 自动恢复重试状态：页面据此显示「恢复重试中（第 N 次）」与最近失败原因，
+    // 用户不用再猜为什么 TUN 没回来、还要等多久
+    let retry = {
+        let rt = app.tun_retry.lock().await;
+        let recovering = enabled && !running && rt.attempts > 0;
+        let next_in = if recovering {
+            let interval = tun_retry_interval(rt.attempts);
+            rt.last.map(|t| interval.saturating_sub(t.elapsed()).as_secs()).unwrap_or(0)
+        } else {
+            0
+        };
+        json!({
+            "attempts": rt.attempts,
+            "lastError": rt.last_error,
+            "lastAt": rt.last_at,
+            "nextInSecs": next_in,
+            "recovering": recovering,
+        })
+    };
     ok(json!({"enabled": enabled, "installed": installed, "running": running, "installStep": install_step,
         "helperVersion": helper_version, "helperOutdated": outdated,
         "externalProxyOn": external_on, "externalProxyServer": external_server,
-        "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip}))
+        "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip, "retry": retry}))
 }
 
 #[derive(Deserialize)]
@@ -6407,6 +6839,8 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
     }
     if !req.on {
         app.gateway.lock().await.active = false;
+        // 用户手动关 TUN：清重试状态，看门狗不擅自重开
+        tun_retry_reset(&app).await;
     }
     // TUN 与系统代理互斥：开 TUN 时关系统代理（TUN 已覆盖全机流量）
     if req.on {
@@ -7052,6 +7486,7 @@ fn router(app: Shared) -> Router {
         .route("/api/net/proxy-test", post(post_net_proxy_test))
         .route("/api/net/auto-update", axum::routing::put(put_net_auto_update))
         .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/rescue/entry", get(get_rescue_entry))
         .route("/api/daemon/restart", post(post_daemon_restart))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
         // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
@@ -7314,7 +7749,7 @@ async fn main() {
         juicity: Mutex::new(Vec::new()),
         logs: Mutex::new(VecDeque::new()),
         tun_native: Mutex::new(false),
-        tun_retry: Mutex::new((0, None)),
+        tun_retry: Mutex::new(TunRetryState::default()),
         install_step: Mutex::new(String::new()),
         starting: Mutex::new(0),
         traffic: Mutex::new(TrafficState::load()),
@@ -7351,6 +7786,7 @@ async fn main() {
         }),
         selfupdate: Mutex::new(SelfUpdateState::from_meta()),
         geo_update: Mutex::new(GeoUpdateStatus::default()),
+        rescue_entry: Mutex::new(RescueEntryState::default()),
         selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if let Some(e) = bind_err {
@@ -7360,6 +7796,9 @@ async fn main() {
     log(&app, format!("hapfq {VERSION} listening on {local_addr}, data {}", data_dir().display())).await;
     println!("hapfq {VERSION} listening on http://{local_addr}  data={}", data_dir().display());
     startup_reconcile(&app).await;
+    // 桌面紧急恢复入口自检：在线更新时 root installer 写桌面会被 TCC 拒绝，守护（用户会话）补写
+    let re = rescue_entry_status(&app).await;
+    log(&app, format!("桌面紧急恢复入口自检: {}", re["status"].as_str().unwrap_or("?"))).await;
     tokio::spawn(subscription_auto_update_loop(app.clone()));
     tokio::spawn(gfwlist_auto_update_loop(app.clone()));
     tokio::spawn(core_watchdog_loop(app.clone()));
@@ -7376,9 +7815,13 @@ async fn main() {
             r.expect("serve failed");
         }
         _ = shutdown_signal() => {
-            // 优雅停机：停核心/TUN/系统代理后再退出，升级 bootout 不再留孤儿
-            log(&app, "收到停机信号，优雅停机：停核心、停 TUN、关系统代理".into()).await;
-            stop_core(&app, true).await;
+            // 优雅停机：停核心/TUN/系统代理后再退出，升级 bootout 不再留孤儿。
+            // 必须保留 TUN/网关偏好（stop_core(false)）：在线更新时 postinstall bootout 本守护，
+            // SIGTERM 走到这里若清偏好，新守护的恢复意图再全也起不了 TUN（start_core 读偏好、
+            // 看门狗看偏好），TUN 更新后永远不自恢复——2026-12-17 真机根因。偏好只由用户
+            // 手动关 TUN/停核心清除；守护下次启动无恢复意图时不会擅自起核心，保留偏好无害。
+            log(&app, "收到停机信号，优雅停机：停核心、停 TUN、关系统代理（保留 TUN 偏好）".into()).await;
+            stop_core(&app, false).await;
             turn_off_sysproxy_now(&app).await;
             log(&app, "hapfq 已停机".into()).await;
         }
@@ -7388,7 +7831,44 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::is_subscription_url;
-    use super::{should_cleanup_dead_core, sysproxy_needs_rollback, tun_display_running};
+    use super::{balancer_has_live_exit, intent_expired, rotate_daemon_log, should_cleanup_dead_core, sysproxy_needs_rollback, tun_display_running, tun_retry_due, tun_retry_escalate, tun_retry_interval, tun_watchdog_should_retry};
+
+    #[test]
+    fn rescue_entry_classify_and_content() {
+        assert_eq!(super::rescue_entry_classify(false, false, false), "missing");
+        assert_eq!(super::rescue_entry_classify(true, false, true), "outdated");
+        assert_eq!(super::rescue_entry_classify(true, true, false), "outdated");
+        assert_eq!(super::rescue_entry_classify(true, true, true), "ok");
+        assert!(super::rescue_entry_content_ok(super::RESCUE_ENTRY_CONTENT));
+        assert!(super::rescue_entry_content_ok("#!/bin/zsh\r\n/usr/local/hapfq/hapfq rescue\r\n"));
+        assert!(super::rescue_entry_content_ok("#!/bin/zsh\n/usr/local/hapfq/hapfq rescue"));
+        assert!(!super::rescue_entry_content_ok("#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\nrm -rf /\n"));
+        assert!(!super::rescue_entry_content_ok(""));
+        let p = super::rescue_entry_desktop_path("/Users/x");
+        assert!(p.ends_with("Desktop/HapFQ紧急恢复.command"), "{p:?}");
+    }
+
+    #[test]
+    fn rescue_entry_heal_writes_and_fixes() {
+        let dir = std::env::temp_dir().join(format!("hapfq-rescue-test-{}-{}", std::process::id(), super::now_secs()));
+        let desktop = dir.join("Desktop").join(super::RESCUE_ENTRY_NAME);
+        // 缺失 → 自愈写入（Desktop 目录不存在也一并建好）
+        let (s, e) = super::check_rescue_entry_at(&desktop);
+        assert_eq!(s, "healed", "{e}");
+        assert_eq!(std::fs::read_to_string(&desktop).unwrap(), super::RESCUE_ENTRY_CONTENT);
+        #[cfg(unix)]
+        assert!(super::rescue_entry_is_executable(&desktop));
+        // 内容正确 → ok，不再改写
+        assert_eq!(super::check_rescue_entry_at(&desktop).0, "ok");
+        // 内容被改 → 自愈回正
+        std::fs::write(&desktop, "tampered").unwrap();
+        assert_eq!(super::check_rescue_entry_at(&desktop).0, "healed");
+        assert_eq!(std::fs::read_to_string(&desktop).unwrap(), super::RESCUE_ENTRY_CONTENT);
+        // 删掉 → 再次自愈
+        std::fs::remove_file(&desktop).unwrap();
+        assert_eq!(super::check_rescue_entry_at(&desktop).0, "healed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn geo_status_json_shape() {
@@ -7472,6 +7952,81 @@ mod tests {
         assert!(super::helper_outdated(true, Some("1.4.0"), "1.5.0"));
         assert!(super::helper_outdated(true, None, "1.5.0"));
         assert!(!super::helper_outdated(false, None, "1.5.0"));
+    }
+
+    #[test]
+    fn tun_retry_backoff_and_escalation() {
+        // 退避：前 8 次失败后 30 秒，之后 2 分钟不限次（旧版 8 次上限会放弃恢复）
+        assert_eq!(tun_retry_interval(0), std::time::Duration::from_secs(30));
+        assert_eq!(tun_retry_interval(7), std::time::Duration::from_secs(30));
+        assert_eq!(tun_retry_interval(8), std::time::Duration::from_secs(120));
+        assert_eq!(tun_retry_interval(100), std::time::Duration::from_secs(120));
+        // 到期判定：无上次记录立即重试；30 秒档未满不重试、满了重试；2 分钟档同理
+        let base = std::time::Instant::now();
+        assert!(tun_retry_due(0, None, base));
+        assert!(!tun_retry_due(1, Some(base), base + std::time::Duration::from_secs(29)));
+        assert!(tun_retry_due(1, Some(base), base + std::time::Duration::from_secs(30)));
+        assert!(!tun_retry_due(9, Some(base), base + std::time::Duration::from_secs(119)));
+        assert!(tun_retry_due(9, Some(base), base + std::time::Duration::from_secs(120)));
+        // 整轮兜底：连续失败 3 次后下一次升级整轮 start_core（与手动开启同路径）
+        assert!(!tun_retry_escalate(0));
+        assert!(!tun_retry_escalate(2));
+        assert!(tun_retry_escalate(3));
+        assert!(!tun_retry_escalate(4));
+        assert!(tun_retry_escalate(6));
+        assert!(tun_retry_escalate(9));
+    }
+
+    #[test]
+    fn tun_watchdog_manual_off_never_reopens() {
+        // 触发条件：偏好开 + 核心活 + TUN 没跑
+        assert!(tun_watchdog_should_retry(true, true, false));
+        // 用户手动关 TUN/停核心会清偏好 -> 恒不重试，看门狗不擅自重开
+        assert!(!tun_watchdog_should_retry(false, true, false));
+        assert!(!tun_watchdog_should_retry(false, false, false));
+        // 核心没活着不重试（核心死亡清理会清偏好）；TUN 已在跑不重试
+        assert!(!tun_watchdog_should_retry(true, false, false));
+        assert!(!tun_watchdog_should_retry(true, true, true));
+    }
+
+    #[test]
+    fn restart_intent_ttl_30min() {
+        assert!(!intent_expired(1000, 1000 + 600));
+        assert!(!intent_expired(1000, 1000 + 1800));
+        assert!(intent_expired(1000, 1000 + 1801));
+    }
+
+    #[test]
+    fn balancer_live_exit_parse() {
+        // observatory 有活出口（alive true 深层嵌套也认）
+        assert!(balancer_has_live_exit(r#"{"balancer":{"tag":"proxy","outbounds":[{"tag":"proxy-1","alive":false},{"tag":"proxy-2","alive":true}]}}"#));
+        // selected 非空也算有活出口
+        assert!(balancer_has_live_exit(r#"{"balancer":{"tag":"proxy","selected":["proxy-3"]}}"#));
+        // 全死 / selected 空 / 垃圾输入 -> 无活出口
+        assert!(!balancer_has_live_exit(r#"{"balancer":{"tag":"proxy","outbounds":[{"tag":"proxy-1","alive":false}]}}"#));
+        assert!(!balancer_has_live_exit(r#"{"balancer":{"tag":"proxy","selected":[]}}"#));
+        assert!(!balancer_has_live_exit("not json"));
+        assert!(!balancer_has_live_exit(""));
+    }
+
+    #[test]
+    fn daemon_log_rotation() {
+        let dir = std::env::temp_dir().join(format!("hapfq-logtest-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("daemon.log");
+        std::fs::write(&path, "x".repeat(100)).unwrap();
+        // 未超上限不轮转
+        assert!(!rotate_daemon_log(&path, 200));
+        assert!(path.exists());
+        // 超上限：改名 .1，原文件消失
+        assert!(rotate_daemon_log(&path, 50));
+        assert!(!path.exists());
+        assert!(dir.join("daemon.log.1").exists());
+        // 再次超限轮转覆盖旧 .1
+        std::fs::write(&path, "y".repeat(100)).unwrap();
+        assert!(rotate_daemon_log(&path, 50));
+        assert_eq!(std::fs::read_to_string(dir.join("daemon.log.1")).unwrap(), "y".repeat(100));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

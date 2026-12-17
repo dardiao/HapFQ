@@ -8,36 +8,166 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// 探测一个 URL 是否可达：via_socks=Some(port) 时经本地 socks 代理，None 时直连
-/// （TUN 开启后「直连」实际走 TUN 捕获，守护进程用它做 TUN 流量自检）。
+/// 备用探测目标：主目标（setting.node_probe_url，默认 google 204）不通时换它再探。
+/// 单目标会被单域名 DNS 污染/节点对单站点的握手问题误伤，双目标任一通即算通。
+pub const FALLBACK_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// 探测失败分类：TUN 恢复重试要把「为什么没通」如实报给用户，笼统的 false 不够。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProbeFail {
+    /// DNS 解析失败（域名解析不到 IP：本地 DNS 污染/未就绪，或 TUN DNS 未接管）
+    Dns(String),
+    /// TCP/TLS 连接失败（节点握手失败、出口未就绪等）
+    Connect(String),
+    /// 超时（链路太慢或黑洞）
+    Timeout,
+    /// 拿到了 HTTP 响应但状态码 ≥400
+    Http(u16),
+    /// 其他（代理配置错误等）
+    Other(String),
+}
+
+impl ProbeFail {
+    pub fn describe(&self) -> String {
+        match self {
+            ProbeFail::Dns(m) => format!("DNS 解析失败（{m}）"),
+            ProbeFail::Connect(m) => format!("连接失败（{m}）"),
+            ProbeFail::Timeout => "探测超时".into(),
+            ProbeFail::Http(c) => format!("HTTP {c}"),
+            ProbeFail::Other(m) => m.clone(),
+        }
+    }
+}
+
+/// 把 reqwest 错误归类（纯函数，便于单测）：超时优先，其次连接类里再分 DNS。
+pub fn classify_probe_error(is_timeout: bool, is_connect: bool, msg: &str) -> ProbeFail {
+    if is_timeout {
+        return ProbeFail::Timeout;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let dns_markers = ["dns", "failed to lookup", "name or service not known", "nodename", "no such host", "temporary failure in name resolution"];
+    if dns_markers.iter().any(|m| lower.contains(m)) {
+        return ProbeFail::Dns(msg.to_string());
+    }
+    if is_connect {
+        return ProbeFail::Connect(msg.to_string());
+    }
+    ProbeFail::Other(msg.to_string())
+}
+
+fn probe_error_chain(e: &reqwest::Error) -> String {
+    let mut chain = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        chain.push_str(&format!(" <- {s}"));
+        src = s.source();
+    }
+    chain
+}
+
+/// 探测一个 URL 是否可达（带失败分类版）：via_socks=Some(port) 时经本地 socks 代理，
+/// None 时直连（TUN 开启后「直连」实际走 TUN 捕获，守护进程用它做 TUN 流量自检）。
 /// generate_204 类 URL 返回 204/200/3xx 均算通；任何错误或 4xx/5xx 算不通。
-pub async fn probe_url(via_socks: Option<u16>, url: &str, timeout: Duration) -> bool {
+pub async fn probe_url_detail(via_socks: Option<u16>, url: &str, timeout: Duration) -> Result<(), ProbeFail> {
     let mut builder = reqwest::Client::builder().no_proxy().timeout(timeout);
     if let Some(port) = via_socks {
         match reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}")) {
             Ok(proxy) => builder = builder.proxy(proxy),
-            Err(_) => return false,
+            Err(e) => return Err(ProbeFail::Other(format!("代理配置错误: {e}"))),
         }
     }
-    let Ok(client) = builder.build() else { return false };
+    let client = builder.build().map_err(|e| ProbeFail::Other(format!("探测客户端构建失败: {e}")))?;
     match client.get(url).send().await {
-        Ok(resp) => resp.status().as_u16() < 400,
-        Err(_) => false,
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if code < 400 {
+                Ok(())
+            } else {
+                Err(ProbeFail::Http(code))
+            }
+        }
+        Err(e) => Err(classify_probe_error(e.is_timeout(), e.is_connect(), &probe_error_chain(&e))),
     }
 }
 
-/// TUN 流量自检：主探测 URL 不通时再试备用主机，任一通即算 TUN 在捕获流量。
-/// 单主机探测会被本机 DNS 缓存误伤（TUN 开启前缓存的污染解析结果会让探测打到错 IP，
-/// TUN 明明在工作却被判失败回滚）；备用主机换一个域名，缓存污染概率低得多。
+/// 探测一个 URL 是否可达（布尔版，兼容既有调用方）。
+pub async fn probe_url(via_socks: Option<u16>, url: &str, timeout: Duration) -> bool {
+    probe_url_detail(via_socks, url, timeout).await.is_ok()
+}
+
+/// 双目标探测：每轮先探主目标、再探备用目标（主目标即备用时只探一次），
+/// 任一通即算通；rounds 轮全败返回带两路最后错误摘要的 Err。
+/// TUN 开启前的 socks 探测用它：单目标失败可能只是单域名问题，不该误判节点不通。
+pub async fn probe_urls_dual(via_socks: Option<u16>, primary: &str, timeout: Duration, rounds: u32, interval: Duration) -> Result<(), String> {
+    let mut last_primary = String::new();
+    let mut last_fallback = String::new();
+    for i in 0..rounds.max(1) {
+        match probe_url_detail(via_socks, primary, timeout).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_primary = e.describe(),
+        }
+        if primary != FALLBACK_PROBE_URL {
+            match probe_url_detail(via_socks, FALLBACK_PROBE_URL, timeout).await {
+                Ok(()) => return Ok(()),
+                Err(e) => last_fallback = e.describe(),
+            }
+        }
+        if i + 1 < rounds {
+            tokio::time::sleep(interval).await;
+        }
+    }
+    if primary == FALLBACK_PROBE_URL {
+        Err(format!("探测目标不通：{last_primary}"))
+    } else {
+        Err(format!("主探测目标不通（{last_primary}）；备用目标不通（{last_fallback}）"))
+    }
+}
+
+/// 从 URL 里取主机名（纯函数；自检失败时拿它做 DNS 归因）。
+pub fn probe_host(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = if let Some(stripped) = host.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        host.split(':').next()?
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// TUN 流量自检（窗口版）：helper 启动后路由/DNS 接管需要几秒才稳，
+/// 在 window 内每 2 秒双目标探一次，任一通即算 TUN 在捕获流量。
+/// 全败时区分归因：探测域名本机解析都失败 → DNS 问题；解析正常但流量不通 → 捕获/转发问题。
+pub async fn probe_tun_traffic_window(primary_url: &str, window: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + window;
+    let mut last_err = String::new();
+    loop {
+        match probe_urls_dual(None, primary_url, Duration::from_secs(3), 1, Duration::ZERO).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+        if Instant::now() + Duration::from_secs(2) > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    // 归因：先看探测域名在本机能不能解析（TUN DNS 未接管/污染时这里先失败）
+    if let Some(host) = probe_host(primary_url) {
+        if tokio::net::lookup_host((host.as_str(), 443)).await.is_err() {
+            return Err(format!("TUN 自检未通过：DNS 解析失败（{host} 本机解析不到，TUN 的 DNS 接管可能未生效）"));
+        }
+    }
+    Err(format!("TUN 自检未通过：流量不通（{last_err}）"))
+}
+
+/// TUN 流量自检（兼容版）：主探测 URL 不通时再试备用主机，任一通即算 TUN 在捕获流量。
 pub async fn probe_tun_traffic(primary_url: &str, timeout: Duration) -> bool {
-    if probe_url_retries(None, primary_url, timeout, 3, Duration::from_millis(1200)).await {
-        return true;
-    }
-    const FALLBACK: &str = "https://www.gstatic.com/generate_204";
-    if primary_url != FALLBACK {
-        return probe_url_retries(None, FALLBACK, timeout, 3, Duration::from_millis(1200)).await;
-    }
-    false
+    probe_urls_dual(None, primary_url, timeout, 3, Duration::from_millis(1200)).await.is_ok()
 }
 
 /// 带重试的探测：attempts 次、间隔 interval，任一成功即返回 true。
@@ -233,6 +363,25 @@ mod tests {
     async fn tcping_dead_node_times_out() {
         let node = Node { name: "dead".into(), protocol: Protocol::Vless, address: "127.0.0.1".into(), port: 1, ..Default::default() };
         assert!(tcping(&node, Duration::from_millis(500)).await.is_err());
+    }
+
+    #[test]
+    fn classify_probe_errors() {
+        assert_eq!(classify_probe_error(true, false, "operation timed out"), ProbeFail::Timeout);
+        assert!(matches!(classify_probe_error(false, true, "dns error: failed to lookup address information"), ProbeFail::Dns(_)));
+        assert!(matches!(classify_probe_error(false, true, "tcp connect error: Connection refused"), ProbeFail::Connect(_)));
+        assert!(matches!(classify_probe_error(false, false, "builder error"), ProbeFail::Other(_)));
+        // 超时优先于 DNS 字样（reqwest 超时链里可能带 dns 字样）
+        assert_eq!(classify_probe_error(true, true, "dns lookup timed out"), ProbeFail::Timeout);
+    }
+
+    #[test]
+    fn probe_host_extraction() {
+        assert_eq!(probe_host("https://www.google.com/generate_204").as_deref(), Some("www.google.com"));
+        assert_eq!(probe_host("https://www.gstatic.com:443/generate_204").as_deref(), Some("www.gstatic.com"));
+        assert_eq!(probe_host("http://127.0.0.1:8080/x").as_deref(), Some("127.0.0.1"));
+        assert_eq!(probe_host("https://[::1]:443/x").as_deref(), Some("::1"));
+        assert_eq!(probe_host("not a url"), None);
     }
 
     #[tokio::test]

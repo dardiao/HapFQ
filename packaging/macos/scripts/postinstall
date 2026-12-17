@@ -83,14 +83,24 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     esac
     i=$((i+1))
   done
-  # 桌面一键恢复：页面打不开时双击即可（停 TUN/核心/代理 + 拉起守护 + 开页面）
-  RESCUE_CMD="$USER_HOME/Desktop/HapFQ紧急恢复.command"
-  # 桌面文件写入失败不能阻断安装与开页面（set -e 下裸命令失败会中断脚本）
-  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_CMD" 2>/dev/null; then
-    chmod +x "$RESCUE_CMD" 2>/dev/null || true
-    chown "$CONSOLE_USER" "$RESCUE_CMD" 2>/dev/null || true
+  # 一键恢复入口双写：页面打不开时双击即可（停 TUN/核心/代理 + 拉起守护 + 开页面）。
+  # 保底正本写 /Applications（root 可写、不受 TCC 限制）；桌面在在线更新（root installer）
+  # 时会被 TCC 受保护文件夹拒绝，写失败只记录——守护跑在用户会话，启动后会自检补写桌面。
+  # 写入失败不能阻断安装与开页面（set -e 下裸命令失败会中断脚本）
+  RESCUE_FALLBACK="/Applications/HapFQ紧急恢复.command"
+  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_FALLBACK" 2>/dev/null; then
+    chmod 755 "$RESCUE_FALLBACK" 2>/dev/null || true
+    echo "保底恢复入口已写入: $RESCUE_FALLBACK"
   else
-    echo "WARN: 桌面恢复入口写入失败（不影响守护与页面）"
+    echo "WARN: 保底恢复入口写入失败: $RESCUE_FALLBACK"
+  fi
+  RESCUE_CMD="$USER_HOME/Desktop/HapFQ紧急恢复.command"
+  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_CMD" 2>/dev/null; then
+    chmod 755 "$RESCUE_CMD" 2>/dev/null || true
+    chown "$CONSOLE_USER" "$RESCUE_CMD" 2>/dev/null || true
+    echo "桌面恢复入口已写入: $RESCUE_CMD"
+  else
+    echo "WARN: 桌面恢复入口写入失败（在线更新时 TCC 拒绝属预期，保底入口在 /Applications，守护启动后自检补写）"
   fi
   if [ -n "$OK" ]; then
     echo "daemon $EXPECTED up"
