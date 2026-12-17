@@ -143,7 +143,7 @@ jobs:
       - name: Package Inno Setup installer
         shell: pwsh
         run: |
-          Copy-Item packaging\windows\hapfq.iss, packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1 .
+          Copy-Item packaging\windows\hapfq.iss, packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1, packaging\windows\launch-daemon.ps1 .
           $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
             $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
@@ -170,7 +170,7 @@ jobs:
       - name: Package portable zip
         shell: pwsh
         run: |
-          Copy-Item packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1 stage\
+          Copy-Item packaging\windows\run-hidden.vbs, packaging\windows\tun-setup.ps1, packaging\windows\tun-remove.ps1, packaging\windows\open-page.ps1, packaging\windows\launch-daemon.ps1 stage\
           Compress-Archive -Path stage\* -DestinationPath "HapFQ-$env:HAPFQ_VERSION-windows-x86_64-portable.zip" -Force
       - name: Upload artifact
         uses: actions/upload-artifact@v4
