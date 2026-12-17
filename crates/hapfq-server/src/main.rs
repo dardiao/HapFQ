@@ -551,6 +551,10 @@ struct App {
     gateway: Mutex<GatewayRuntimeState>,
     /// 连接页速率差分基线（clash 总量上次值）
     conn_prev: Mutex<Option<(u64, u64, std::time::Instant)>>,
+    /// TUN 层逐连接字节缓存（clash 只给活连接，缓存保留已关闭连接最终字节 10 分钟）
+    tun_bytes_cache: Mutex<hapfq_core::traffic::TunBytesCache>,
+    /// TUN 字节零匹配日志节流（上次打日志的 epoch，5 分钟至多一行）
+    tun_match_log_at: Mutex<i64>,
     /// 守护实际监听地址（启动时定死；改 allowLanUi 后与设置不一致即提示重启）
     bind_addr: String,
     /// 真测速进度（手动与定时自动共用，页面轮询显示）
@@ -1010,6 +1014,13 @@ async fn sample_traffic_inner(app: &Shared, force_hist: bool) {
                     .collect();
                 hist.record(cur);
             }
+            // TUN 链式时持续喂 TUN 字节缓存（3 秒一轮）：clash 只给活连接，
+            // 不持续采样的话短连接关闭后字节就丢、连接页整表横线（2.3.6 真机实证）。
+            // Xray 模式下 clash_api 有响应即 TUN sing-box 在跑（本地连接拒绝即刻返回，不拖慢循环）。
+            if let Some(v) = fetch_clash_connections().await {
+                let conns = hapfq_core::traffic::parse_clash_connection_list(&v);
+                app.tun_bytes_cache.lock().await.update(&conns, now_secs());
+            }
         }
         TrafficSource::Singbox => {
             let Some(v) = fetch_clash_connections().await else { return };
@@ -1059,6 +1070,9 @@ async fn traffic_set_source(app: &Shared, source: TrafficSource, xray_path: Opti
     hist.counters.reset_with_zero(&keys);
     hist.conn_tracker.reset();
     hist.last_at = None;
+    drop(hist);
+    // 换核/重启核心：旧 TUN 连接字节缓存作废，避免旧连接字节串到新会话
+    app.tun_bytes_cache.lock().await.clear();
 }
 
 async fn get_traffic(AxState(app): AxState<Shared>) -> Response {
@@ -1134,7 +1148,7 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
             });
             let total = conns.len();
             conns.truncate(500);
-            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "tunBytesAvailable": true, "note": ""}))
+            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "tunBytesAvailable": true, "matchedCount": total, "clashCount": total, "note": ""}))
         }
         Some(TrafficSource::Xray) => {
             // 过滤 api 入站的噪音行：守护每 3 秒 statsquery 一次，access 日志里全是 api->api，
@@ -1158,29 +1172,20 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
             // 嗅探域名来源：同尾部 [Info] 隧道日志（目标为 IP 时按同网络/端口/±2 秒唯一匹配）
             let infos: Vec<_> = tail.lines().filter_map(hapfq_core::traffic::parse_xray_info_tunnel_line).collect();
             let entries: Vec<_> = all_entries.into_iter().filter(|e| e.inbound != "api").take(200).collect();
-            // TUN 链式时 TUN 层 sing-box 的 clash_api 有逐连接真字节：拉来与 access 事件匹配合并
+            // TUN 链式时 TUN 层 sing-box 的 clash_api 有逐连接真字节：拉活连接并入缓存，
+            // 再用缓存快照（活连接+10 分钟内已关闭连接的最终字节）与 access 事件匹配合并。
+            // Xray 模式下 clash_api 有响应即 TUN sing-box 在跑；helper status 只作 note 区分。
             let tun_running = helper_call(helper::status).await.flatten().unwrap_or(false);
-            let tun_conns: Vec<hapfq_core::traffic::TunConnBytes> = if tun_running {
-                match fetch_clash_connections().await {
-                    Some(v) => hapfq_core::traffic::parse_clash_connection_list(&v)
-                        .into_iter()
-                        .map(|c| {
-                            let (host, port) = hapfq_core::traffic::split_host_port(&c.target);
-                            hapfq_core::traffic::TunConnBytes {
-                                host,
-                                port,
-                                start_ts: hapfq_core::traffic::parse_rfc3339_epoch(&c.start),
-                                up: c.up,
-                                down: c.down,
-                            }
-                        })
-                        .collect(),
-                    None => Vec::new(),
+            let clash_live = fetch_clash_connections().await;
+            let tun_bytes_available = clash_live.is_some();
+            let tun_conns: Vec<hapfq_core::traffic::TunConnBytes> = {
+                let mut cache = app.tun_bytes_cache.lock().await;
+                if let Some(v) = &clash_live {
+                    let conns = hapfq_core::traffic::parse_clash_connection_list(v);
+                    cache.update(&conns, now);
                 }
-            } else {
-                Vec::new()
+                cache.snapshot(now)
             };
-            let tun_bytes_available = tun_running && !tun_conns.is_empty();
             let hist = app.hist.lock().await;
             // 先算每条的匹配键与展示字段，再统一匹配 TUN 字节（匹配需全表视角按时间配对）
             struct Row {
@@ -1241,7 +1246,7 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                 })
                 .collect();
             let keys: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
-            let matched = hapfq_core::traffic::match_tun_bytes(&keys, &tun_conns, 180);
+            let (matched, match_stats) = hapfq_core::traffic::match_tun_bytes(&keys, &tun_conns);
             let conns: Vec<Value> = rows
                 .into_iter()
                 .zip(matched)
@@ -1264,15 +1269,30 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                 (t.up_rate, t.down_rate)
             };
             let total = conns.len();
-            let note = if tun_bytes_available {
-                "TUN 模式：逐连接字节来自 TUN 层统计，未匹配到的连接显示 —"
+            // 零匹配可观测：note 带匹配数；日志 5 分钟至多一行原因分类，不刷屏
+            if tun_bytes_available && match_stats.matched == 0 && total > 0 {
+                let mut last = app.tun_match_log_at.lock().await;
+                if now - *last >= 300 {
+                    *last = now;
+                    drop(last);
+                    log(&app, format!(
+                        "TUN 字节匹配为零：access {} 条、TUN 连接 {} 条、键不匹配 {} 条（clash 有响应，连接多为已关闭或键形态不一致）",
+                        total, match_stats.clash_total, match_stats.key_miss
+                    )).await;
+                }
+            }
+            let note = if tun_bytes_available && match_stats.matched > 0 {
+                format!("TUN 模式：逐连接字节来自 TUN 层统计，已匹配 {}/{} 条，未匹配到的连接显示 —", match_stats.matched, total)
+            } else if tun_bytes_available {
+                format!("TUN 模式：TUN 层字节暂未匹配到连接（TUN 连接 {} 条，键不匹配 {} 条；已关闭连接字节保留 10 分钟）", match_stats.clash_total, match_stats.key_miss)
             } else if tun_running {
-                "TUN 运行中但 TUN 层连接数据暂不可用（核心可能正在启动），先显示连接事件与时长"
+                "TUN 运行中但 TUN 层连接数据暂不可用（核心可能正在启动），先显示连接事件与时长".to_string()
             } else {
-                "Xray 模式显示最近的连接事件与持续时长（access 日志）；开启 TUN 后可显示逐连接字节"
+                "Xray 模式显示最近的连接事件与持续时长（access 日志）；开启 TUN 后可显示逐连接字节".to_string()
             };
             ok(json!({"mode": "xray", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate,
-                "tunBytesAvailable": tun_bytes_available, "note": note}))
+                "tunBytesAvailable": tun_bytes_available, "matchedCount": match_stats.matched,
+                "clashCount": match_stats.clash_total, "note": note}))
         }
         None => ok(json!({"mode": "none", "connections": [], "total": 0, "upRate": 0, "downRate": 0, "note": "核心未运行"})),
     }
@@ -3936,6 +3956,8 @@ async fn stop_core(app: &Shared, clear_tun_pref: bool) {
 async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
     // 停核前冲刷最后一截流量增量进历史（核心还活着时采样才有数）
     sample_traffic_inner(app, true).await;
+    // 核心停止：TUN 字节缓存一并清（连接页随核心停进入 none 模式，不留旧字节）
+    app.tun_bytes_cache.lock().await.clear();
     // TUN 先停（sing-box 退出时恢复路由），再停核心；helper stop 内含网关恢复
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
         match helper_call(helper::stop).await {
@@ -8892,6 +8914,8 @@ async fn main() {
         hist: Mutex::new(HistState::default()),
         gateway: Mutex::new(GatewayRuntimeState::default()),
         conn_prev: Mutex::new(None),
+        tun_bytes_cache: Mutex::new(hapfq_core::traffic::TunBytesCache::default()),
+        tun_match_log_at: Mutex::new(0),
         bind_addr: local_addr.clone(),
         boot_id: format!("{}-{}", now_secs(), random_hex(8)),
         env_override,

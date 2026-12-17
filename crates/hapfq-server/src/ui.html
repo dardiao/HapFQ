@@ -50,6 +50,7 @@ pre{background:#0f172a;color:#e2e8f0;border-radius:10px;padding:12px;font-size:1
 .toast.err{background:#7f1d1d}
 .toast.ok{background:#14532d}
 .toast .x{position:absolute;right:8px;top:6px;cursor:pointer;opacity:.7;font-size:14px;line-height:1}
+button.busy{opacity:.65;cursor:wait}
 .toast .bar{position:absolute;left:0;bottom:0;height:3px;background:rgba(255,255,255,.55);width:100%;transform-origin:left}
 @keyframes tin{from{transform:translateY(8px);opacity:0}to{transform:none;opacity:1}}
 .hidden{display:none}
@@ -200,7 +201,7 @@ input,textarea{max-width:100%}
 <body>
 <div id="loginCard" class="card hidden"><h3>HapFQ 登录</h3>
 <p><input id="u" placeholder="用户名"></p><p><input id="p" type="password" placeholder="密码"></p>
-<p class="row"><button onclick="login()">登录</button> <button class="ghost" onclick="register()">首次注册</button> <span class="muted" id="loginMsg"></span></p></div>
+<p class="row"><button onclick="withBusy(this,login)">登录</button> <button class="ghost" onclick="withBusy(this,register)">首次注册</button> <span class="muted" id="loginMsg"></span></p></div>
 <div id="app" class="hidden">
 <div class="topbar"><header><div class="logo"><img src="data:image/png;base64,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" alt="HapFQ" style="width:26px;height:26px;border-radius:6px;vertical-align:-6px;margin-right:6px">Hap<span>FQ</span></div><span class="pill" id="verPill">…</span><a class="pill hidden" id="updBadge" target="_blank" rel="noopener" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;text-decoration:none;font-weight:600"></a><span class="pill" id="corePill">核心未运行</span><label class="coreswitch" title="启动 / 停止核心"><input type="checkbox" id="coreSwitch" onchange="coreToggle(this)"><span class="track"><span class="knob"></span></span></label><button id="helpBtn" class="helpbtn" title="使用帮助" onclick="startTour()">?</button>
 <span style="flex:1"></span><div class="avatarwrap"><button class="avatar" onclick="toggleAvatarMenu(event)" title="账号"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button><div class="avatarmenu" id="avatarMenu"><div class="amhead">已登录</div><button onclick="logout()">退出登录</button></div></div></header>
@@ -234,22 +235,22 @@ input,textarea{max-width:100%}
 <input id="logFilter" placeholder="过滤（关键字）" style="width:200px" oninput="debounceLoadLogs()">
 <label class="muted"><input type="checkbox" id="logAuto" style="width:auto" checked> 自动刷新</label>
 <label class="muted"><input type="checkbox" id="logScroll" style="width:auto" checked> 自动滚动</label>
-<button class="ghost sm" onclick="loadLogs()">刷新</button>
+<button class="ghost sm" onclick="withBusy(this,loadLogs)">刷新</button>
 <span style="flex:1"></span><button class="chevbtn" id="logToggle" onclick="toggleLogPanel()" title="折叠/展开"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button></div>
 <pre id="logs"></pre></div>
 </section>
 <section id="page-rules" class="page hidden">
 <div class="card"><h3>分流规则</h3>
 <p class="row">模式：
-<button class="ghost presetBtn" data-mode="whitelist" onclick="setPreset('whitelist')">白名单</button>
-<button class="ghost presetBtn" data-mode="blacklist" onclick="setPreset('blacklist')">黑名单</button>
-<button class="ghost presetBtn" data-mode="gfwlist" onclick="setPreset('gfwlist')">GFWList</button>
-<button class="ghost presetBtn" data-mode="global" onclick="setPreset('global')">全局</button>
-<button class="ghost presetBtn" data-mode="rules" onclick="setPreset('rules')">自定义</button>
+<button class="ghost presetBtn" data-mode="whitelist" onclick="withBusy(this,()=>setPreset('whitelist'))">白名单</button>
+<button class="ghost presetBtn" data-mode="blacklist" onclick="withBusy(this,()=>setPreset('blacklist'))">黑名单</button>
+<button class="ghost presetBtn" data-mode="gfwlist" onclick="withBusy(this,()=>setPreset('gfwlist'))">GFWList</button>
+<button class="ghost presetBtn" data-mode="global" onclick="withBusy(this,()=>setPreset('global'))">全局</button>
+<button class="ghost presetBtn" data-mode="rules" onclick="withBusy(this,()=>setPreset('rules'))">自定义</button>
 <span class="muted" id="presetMsg"></span></p>
-<p class="row" id="gfwRow"><button class="ghost" onclick="updateGfwlist()">更新 GFWList</button> <span class="muted" id="gfwInfo">尚未更新</span></p>
+<p class="row" id="gfwRow"><button class="ghost" onclick="withBusy(this,updateGfwlist)">更新 GFWList</button> <span class="muted" id="gfwInfo">尚未更新</span></p>
 <textarea id="rulesText" style="height:110px" placeholder="在这里编辑分流规则（保存后生效），一行一条：类型:值 -> 出口（proxy/direct/block）。示例：&#10;geosite:cn -> direct&#10;suffix:baidu.com -> direct&#10;keyword:ads -> block&#10;ip:192.168.0.0/16 -> direct&#10;default -> proxy"></textarea>
-<p class="row"><button onclick="saveRules()">保存并生效</button> <span class="muted" id="rulesMsg">手动保存后模式变为「自定义」</span></p></div>
+<p class="row"><button onclick="withBusy(this,saveRules)">保存并生效</button> <span class="muted" id="rulesMsg">手动保存后模式变为「自定义」</span></p></div>
 </section>
 <section id="page-traffic" class="page hidden">
 <div class="card"><h3>当前连接</h3>
@@ -259,9 +260,9 @@ input,textarea{max-width:100%}
 <tbody id="connBody"></tbody></table></div>
 <p class="row"><span class="muted" id="connNote"></span></p></div>
 <div class="card"><h3>流量统计</h3>
-<p class="row"><button class="ghost histRangeBtn" data-range="today" onclick="loadHistory('today')">今日</button>
-<button class="ghost histRangeBtn" data-range="7d" onclick="loadHistory('7d')">近 7 天</button>
-<button class="ghost histRangeBtn" data-range="30d" onclick="loadHistory('30d')">近 30 天</button>
+<p class="row"><button class="ghost histRangeBtn" data-range="today" onclick="withBusy(this,()=>loadHistory('today'))">今日</button>
+<button class="ghost histRangeBtn" data-range="7d" onclick="withBusy(this,()=>loadHistory('7d'))">近 7 天</button>
+<button class="ghost histRangeBtn" data-range="30d" onclick="withBusy(this,()=>loadHistory('30d'))">近 30 天</button>
 <span class="muted" id="histTotals">读取中…</span></p>
 <div id="histEmpty" class="muted hidden">这段时间还没有流量记录。开启核心并产生流量后，守护每 30 秒采样一次按节点记账（保留 90 天）。</div>
 <div id="histCharts">
@@ -282,14 +283,14 @@ input,textarea{max-width:100%}
 <div class="subpage" data-subpage="proxy">
 <div class="card"><h3>TUN 透明代理</h3>
  <div class="row"><span>状态：</span><span class="muted" id="tunState">读取中…</span>
- <button id="tunInstallBtn" class="hidden" onclick="installTun()">安装 TUN 辅助服务</button>
+ <button id="tunInstallBtn" class="hidden" onclick="withBusy(this,installTun)">安装 TUN 辅助服务</button>
  <button id="tunBtn" class="primary hidden" onclick="toggleTun()">开启 TUN</button></div>
  <div class="muted hidden" id="tunRetryInfo" style="margin-top:6px;color:#92400e"></div>
  <div class="muted" style="margin-top:6px">开启后全机流量进代理（终端、Docker、不认系统代理的软件也走），国内与内网直连。TUN 与系统代理互斥；停止核心时 TUN 自动关闭并恢复路由。安装需下载 sing-box 时会依次尝试 HapFQ 核心、系统代理、直连；开启 TUN 前请关闭其他 VPN 的 TUN/全局模式，避免双 TUN 冲突。</div></div>
 <div class="card"><h3>系统代理</h3>
 <p class="row"><span class="flabel">系统代理</span><span class="muted" id="sysproxyState">读取中…</span>
 <select id="sysproxyMode" style="width:auto"><option value="global">全局（SOCKS 20170）</option><option value="rule">规则（规则口 20172，国内直连）</option></select>
-<button onclick="toggleSysProxy()" id="sysproxyBtn">开启系统代理</button>
+<button onclick="withBusy(this,toggleSysProxy)" id="sysproxyBtn">开启系统代理</button>
 <span class="muted">停止核心时自动关闭；与 TUN 二选一</span></p></div>
 <div class="card"><h3>IP 转发网关模式</h3>
  <div class="row"><span>状态：</span><span class="muted" id="gwState">读取中…</span>
@@ -300,7 +301,7 @@ input,textarea{max-width:100%}
 <div class="card"><h3>订阅更新</h3>
 <p class="row"><span class="flabel">订阅自动更新</span><select id="subAutoMode" style="width:auto"><option value="autoUpdate">开启</option><option value="notAutoUpdate">关闭</option></select>
 间隔 <select id="subAutoInterval" style="width:auto"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select>
-<button onclick="saveSubAuto()">保存</button> <button class="ghost" onclick="updateAllSubs()">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p>
+<button onclick="withBusy(this,saveSubAuto)">保存</button> <button class="ghost" onclick="withBusy(this,updateAllSubs)">立即更新全部订阅</button> <span class="muted" id="subMsg"></span></p>
 <p class="row"><span class="flabel">订阅更新路线</span><select id="advSubRoute" style="width:auto"><option value="proxy">代理优先</option><option value="direct">直连优先</option></select>
 <span class="muted">代理优先：先走 HapFQ 核心；直连优先：不走 HapFQ 核心（与高级设置共用保存）</span></p></div>
 <div class="card"><h3>定时测速与本地端口</h3>
@@ -309,9 +310,9 @@ input,textarea{max-width:100%}
 <p class="row"><span class="flabel">本地端口</span>SOCKS <input id="portSocks" type="number" min="1024" max="65535" style="width:90px">
 HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px">
 规则口 <input id="portRule" type="number" min="1024" max="65535" style="width:90px">
-<button class="ghost" onclick="savePorts()">保存端口</button> <span class="muted" id="portsMsg"></span></p>
+<button class="ghost" onclick="withBusy(this,savePorts)">保存端口</button> <span class="muted" id="portsMsg"></span></p>
 <p class="row"><span class="muted">端口范围 1024–65535，三者不能相同，也不能用页面端口 2017 与核心内部端口 20173/20174；改端口后核心自动重启、系统代理自动改指新端口（原模式不变）。定时测速与订阅更新路线在「高级设置」点保存并生效</span></p>
-<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg2"></span></p></div>
+<p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="advMsg2"></span></p></div>
 </div>
 <div class="subpage hidden" data-subpage="appproxy">
 <div class="card"><h3>应用内代理</h3>
@@ -324,7 +325,7 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <p class="row"><span class="flabel">用户名（可选）</span><input id="appProxyUser" style="width:180px" placeholder="proxy-user">
 <span class="flabel">密码（可选）</span><input id="appProxyPass" type="password" style="width:180px" placeholder="proxy-password"></p>
 </div>
-<p class="row"><button onclick="saveAppProxy()">保存</button> <button class="ghost" onclick="testAppProxy()">测试连接</button> <span class="muted" id="appProxyMsg"></span></p>
+<p class="row"><button onclick="withBusy(this,saveAppProxy)">保存</button> <button class="ghost" onclick="withBusy(this,testAppProxy)">测试连接</button> <span class="muted" id="appProxyMsg"></span></p>
 <p class="row"><span class="muted">手动模式下手动代理优先、失败回退直连；与更新页的 GitHub 加速镜像可叠加（先改写下载地址，再按这里的代理路线请求）。测试连接会经所填代理请求 GitHub 并显示耗时</span></p></div>
 </div>
 <div class="subpage hidden" data-subpage="system">
@@ -332,13 +333,13 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
 <button class="ghost" onclick="withBusy(this,restartDaemon)">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
 <p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
-<p class="row"><button onclick="saveAdvSettings()">保存并生效</button></p></div>
+<p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
 <p class="row"><span class="muted" id="rescueIntro">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</span></p>
-<p class="row" id="rescueEntryRow"><span class="muted" id="rescueEntryState"></span> <button class="ghost hidden" id="rescueEntryDl" onclick="downloadRescueEntry()">下载桌面恢复入口</button></p>
+<p class="row" id="rescueEntryRow"><span class="muted" id="rescueEntryState"></span> <button class="ghost hidden" id="rescueEntryDl" onclick="withBusy(this,downloadRescueEntry)">下载桌面恢复入口</button></p>
 <p class="row"><code id="rescueCmd" style="background:#f1f5f9;color:#1e293b;border:1px solid #e2e8f0;padding:6px 10px;border-radius:6px;font-size:13px">/usr/local/hapfq/hapfq rescue</code>
 <button class="ghost" onclick="copyRescue()">复制命令</button> <span class="muted" id="rescueMsg"></span></p>
-<p class="row"><button class="ghost" onclick="downloadDiagnostics()">导出诊断报告</button> <span class="muted">生成脱敏诊断文件（版本、端口、TUN/系统代理状态、节点计数与最近日志；不含订阅链接与凭据），报问题时附上它</span></p></div>
+<p class="row"><button class="ghost" onclick="withBusy(this,downloadDiagnostics)">导出诊断报告</button> <span class="muted">生成脱敏诊断文件（版本、端口、TUN/系统代理状态、节点计数与最近日志；不含订阅链接与凭据），报问题时附上它</span></p></div>
 </div>
 <div class="subpage hidden" data-subpage="advanced">
 <div class="card"><h3>高级设置</h3>
@@ -363,18 +364,18 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="row"><span class="flabel">DNS hosts</span></p>
 <textarea id="advDnsHosts" style="height:74px" placeholder="自定义域名解析映射，一行一条：域名=IP（多 IP 逗号分隔，# 开头为注释）。例：&#10;example.com=1.2.3.4&#10;nas.home=192.168.1.10,192.168.1.11"></textarea>
 <p class="row"><span class="muted">命中 hosts 的域名直接用所填 IP 应答，优先于其他 DNS 规则；留空不启用。DNS 劫持关闭时不生效</span></p>
-<p class="row"><button onclick="saveAdvSettings()">保存并生效</button> <span class="muted" id="advMsg"></span></p></div>
+<p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="advMsg"></span></p></div>
 </div>
 </section>
 <section id="page-update" class="page hidden">
 <div class="card"><h3>下载加速</h3>
 <p class="row"><span class="flabel">GitHub 加速镜像</span></p>
 <textarea id="mirrorInput" style="height:74px" placeholder="可填多个镜像，一行一个（也可用分号分隔），如：&#10;https://gh-proxy.com/&#10;https://moeyy.cn/gh-proxy/"></textarea>
-<p class="row"><button onclick="saveMirror()">保存</button> <button class="ghost" id="mirrorTestBtn" onclick="testMirrors()">测试镜像</button> <span class="muted" id="mirrorMsg"></span></p>
+<p class="row"><button onclick="withBusy(this,saveMirror)">保存</button> <button class="ghost" id="mirrorTestBtn" onclick="withBusy(this,testMirrors)">测试镜像</button> <span class="muted" id="mirrorMsg"></span></p>
 <div id="mirrorTestResult"></div>
 <p class="row"><span class="muted">没有 VPN、直连 GitHub 慢或不通时，填 GitHub 加速镜像前缀（可多个，一行一个或分号隔开），HapFQ 本体、Xray、sing-box、Geo 数据、规则集与 GFWList 的下载都会自动走镜像；程序会测速并自主挑最快的用，某个镜像失败自动换下一个、最后回退官方；留空则直连官方。镜像只加速下载：所有校验照常（本体与 Xray 的 SHA-256、文件大小与核心校验门），镜像给了错文件会自动换下一个镜像或回退官方重试。版本检查走 GitHub API，不经镜像。</span></p></div>
 <div class="card"><h3>HapFQ 本体更新</h3>
-<p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="checkAppUpdate()">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="startSelfUpdate()">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="cancelSelfUpdate()">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="openInstaller()">手动打开安装包</button></p>
+<p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="withBusy(this,checkAppUpdate)">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="withBusy(this,startSelfUpdate)">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="withBusy(this,cancelSelfUpdate)">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="withBusy(this,openInstaller)">手动打开安装包</button></p>
 <p class="row hidden" id="appUpdProgRow"><span id="appUpdProg" style="flex:1"></span></p>
 <p class="row"><span class="flabel">自动升级</span><select id="autoUpdSel" style="width:auto" onchange="saveAutoUpdate()"><option value="false">关（手动点立即更新）</option><option value="true">开（发现新版自动下载）</option></select>
 <span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的镜像与应用内代理路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
@@ -383,7 +384,7 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="carddesc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
 <p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button class="ghost" onclick="withBusy(this,()=>updateCore('xray'))">更新 Xray</button></p>
 <p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button class="ghost" onclick="withBusy(this,()=>updateCore('sing-box'))">更新 sing-box</button>
-<button class="ghost" onclick="loadCoreUpdates(true)">检查更新</button> <span class="muted" id="coreMsg"></span></p>
+<button class="ghost" onclick="withBusy(this,()=>loadCoreUpdates(true))">检查更新</button> <span class="muted" id="coreMsg"></span></p>
 <p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p></div>
 <div class="card"><h3>数据更新</h3>
 <p class="carddesc">Geo 数据是分流用的 IP/域名规则库（geoip/geosite 数据 + sing-box 规则集，5 个文件并行下载）；GFWList 是被墙域名清单，可在这里单独更新（只刷新清单缓存，不切换当前分流模式；切到 GFWList 模式时自动用最新清单）。</p>
@@ -392,7 +393,7 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="row"><span class="flabel">GFWList</span><button class="ghost" id="gfwUpdBtn" onclick="updateGfwlistStandalone()">更新 GFWList</button> <span class="muted" id="gfwInfoUpd">尚未更新</span></p>
 <p class="row"><span class="muted">Geo 更新失败时下方会列出每个文件每条路线（镜像/官方 × 代理/直连）的错误摘要；校验门不变（.srs 魔数、.dat 大小、真核心校验、原子替换与回滚）。</span></p></div>
 <div class="card"><h3>配置备份</h3>
- <div class="row"><button onclick="downloadBackup()">导出备份</button>
+ <div class="row"><button onclick="withBusy(this,downloadBackup)">导出备份</button>
  <button onclick="document.getElementById('restoreFile').click()">导入恢复</button>
  <input type="file" id="restoreFile" accept=".json,application/json" style="display:none" onchange="restoreBackup(this)">
  <span class="muted" id="backupMsg">备份含节点、订阅、规则与设置，不含账号密码</span></div></div>
@@ -421,17 +422,69 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <div id="toasts"></div>
 <script>
 const $=id=>document.getElementById(id);
-function toast(msg,kind='info',ms){const t=document.createElement('div');
- t.innerHTML='<span></span><span class="x">×</span><div class="bar"></div>';
- $('toasts').appendChild(t);const bar=t.querySelector('.bar');let timer=null;
- const close=()=>{t.style.opacity='0';t.style.transition='opacity .2s';setTimeout(()=>t.remove(),200);};
- const arm=(dur)=>{clearTimeout(timer);bar.style.transition='none';bar.style.transform='scaleX(1)';
-  requestAnimationFrame(()=>{bar.style.transition=`transform ${dur}ms linear`;bar.style.transform='scaleX(0)';});
-  timer=setTimeout(close,dur);};
- const set=(m,k)=>{t.className='toast'+(k==='err'?' err':k==='ok'?' ok':'');t.querySelector('span').textContent=m;};
- set(msg,kind);if(kind==='info'&&!ms){bar.style.transform='scaleX(1)';}else{arm(ms||(kind==='err'?6000:3500));}
- t.querySelector('.x').onclick=()=>{clearTimeout(timer);close();};
- return {update:(m,k='ok',ms2)=>{set(m,k);arm(ms2||(k==='err'?6000:3500));},setText:(m)=>{t.querySelector('span').textContent=m;},close};}
+/*TOAST-CORE-BEGIN*/
+// Toast 核心（纯逻辑，可单测）：按 key 去重（同 key 原地替换、完成态替换进度态）、
+// 可见上限 3 条（超了挤掉最旧的非进度条）、相同文案合并计数、
+// 进度态不自动消失但有 600 秒看门狗转失败态，杜绝悬空「正在…」。
+// 旧实现每次调用新建 DOM 且 info 无时长时不启动消失计时，连点保存即堆十几行。
+function createToastCore(opts){
+ const max=(opts&&opts.max)||3;
+ const setT=(opts&&opts.setTimeout)||setTimeout;
+ const clearT=(opts&&opts.clearTimeout)||clearTimeout;
+ const onChange=(opts&&opts.onChange)||(()=>{});
+ const entries=[];
+ const durFor=(kind,ms)=>ms||(kind==='err'?6000:kind==='ok'?3000:6000);
+ function remove(e){const i=entries.indexOf(e);if(i>=0)entries.splice(i,1);if(e.timer)clearT(e.timer);e.timer=null;e.dead=true;}
+ function evict(){while(entries.length>max){const v=entries.find(x=>!x.progress)||entries[0];remove(v);}}
+ function arm(e,kind,ms){
+  if(e.timer)clearT(e.timer);e.timer=null;e.stamp=(e.stamp||0)+1;
+  if(e.progress){e.dur=0;
+   e.timer=setT(()=>{e.progress=false;e.kind='err';e.msg='操作长时间未完成，请检查守护状态后重试';e.count=1;arm(e,'err');onChange(entries.slice());},600000);
+   return;}
+  e.dur=durFor(kind,ms);
+  e.timer=setT(()=>{remove(e);onChange(entries.slice());},e.dur);}
+ function show(msg,kind,ms,key){
+  kind=kind||'info';
+  const progress=(kind==='info'&&!ms);
+  const k=key||(kind+'|'+msg);
+  let e=entries.find(x=>x.key===k);
+  if(e){
+   if(!progress&&!e.progress&&e.msg===msg&&e.kind===kind)e.count++;
+   else e.count=1;
+   e.msg=msg;e.kind=kind;e.progress=progress;e.dead=false;
+   arm(e,kind,ms);onChange(entries.slice());return e;}
+  e={key:k,msg:msg,kind:kind,count:1,progress:progress,timer:null,dead:false,dur:0,stamp:0};
+  entries.push(e);evict();
+  if(!e.dead)arm(e,kind,ms);
+  onChange(entries.slice());return e;}
+ function update(e,msg,kind,ms){
+  if(!e||e.dead||entries.indexOf(e)<0)return show(msg,kind||'ok',ms,e?e.key:undefined);
+  kind=kind||'ok';
+  e.msg=msg;e.kind=kind;e.progress=(kind==='info'&&!ms);e.count=1;
+  arm(e,kind,ms);onChange(entries.slice());return e;}
+ function setText(e,msg){if(e&&!e.dead){e.msg=msg;onChange(entries.slice());}}
+ function close(e){if(e){remove(e);onChange(entries.slice());}}
+ return {show:show,update:update,setText:setText,close:close,entries:()=>entries.slice()};}
+/*TOAST-CORE-END*/
+const toastEls=new Map();
+function renderToasts(entries){
+ const box=$('toasts');if(!box)return;
+ const alive=new Set(entries);
+ for(const pair of Array.from(toastEls)){if(!alive.has(pair[0])){pair[1].remove();toastEls.delete(pair[0]);}}
+ entries.forEach(e=>{
+  let el=toastEls.get(e);
+  if(!el){el=document.createElement('div');el.innerHTML='<span></span><span class="x">×</span><div class="bar"></div>';el.querySelector('.x').onclick=()=>toastCore.close(e);toastEls.set(e,el);box.appendChild(el);}
+  el.className='toast'+(e.kind==='err'?' err':e.kind==='ok'?' ok':'');
+  el.querySelector('span').textContent=e.msg+(e.count>1?(' ×'+e.count):'');
+  const bar=el.querySelector('.bar');
+  if(el._stamp!==e.stamp){el._stamp=e.stamp;
+   if(e.progress||!e.dur){bar.style.transition='none';bar.style.transform='scaleX(1)';}
+   else{bar.style.transition='none';bar.style.transform='scaleX(1)';requestAnimationFrame(()=>{bar.style.transition='transform '+e.dur+'ms linear';bar.style.transform='scaleX(0)';});}}});
+}
+const toastCore=createToastCore({max:3,onChange:renderToasts});
+function toast(msg,kind='info',ms,opts){
+ const e=toastCore.show(msg,kind,ms,opts&&opts.key);
+ return {update:(m,k='ok',ms2)=>{toastCore.update(e,m,k,ms2);},setText:(m)=>toastCore.setText(e,m),close:()=>toastCore.close(e)};}
 let token=localStorage.getItem('hapfq_token')||'';
 let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
@@ -542,12 +595,13 @@ function autoRow(seg,conn){const isAuto=conn===seg.autoLoc;
  <td class="alias">${esc(alias)}</td><td class="addr">${cand} 个候选</td><td></td><td></td><td></td><td>${esc(seg.title)}</td>
  <td>${isAuto&&connInfo()&&connInfo().autoCurrent&&connInfo().autoCurrent.delayMs!=null?'<span class="lat good" style="font-size:12px">'+connInfo().autoCurrent.delayMs+'ms</span>':''}</td>
  <td><div class="opsmenu"><button class="ghost" onclick="event.stopPropagation();toggleOpsMenu(this)">操作 ${CARET_SVG}</button><div class="menu" onclick="event.stopPropagation()"><button onclick="closeOpsMenus();connect('${seg.autoLoc}')">${isAuto?'已连接':'连接自动组'}</button></div></div></td></tr>`;}
-async function groupOp(body,okMsg){try{await api('groups',{method:'POST',body:JSON.stringify(body)});if(okMsg)toast(okMsg,'ok');refresh();}catch(e){toast('分组操作失败：'+e.message,'err');}}
+async function groupOp(body,okMsg){return busyGuard('group',async()=>{try{await api('groups',{method:'POST',body:JSON.stringify(body)});if(okMsg)toast(okMsg,'ok');refresh();}catch(e){toast('分组操作失败：'+e.message,'err');}});}
 async function createGroup(){const name=prompt('新分组名');if(!name)return;await groupOp({action:'create',name},'分组已创建');}
 async function renameGroup(idx){const cur=idx===0?(stateData.manualGroupName||'手动节点'):(stateData.manualGroups||[])[idx-1];const name=prompt('分组改名',cur||'');if(!name)return;await groupOp({action:'rename',index:idx,name},'分组已改名');}
 async function deleteGroup(idx){const cur=(stateData.manualGroups||[])[idx-1];if(!confirm('删除分组「'+cur+'」？组内节点回到默认分组。'))return;curTab='grp:0';await groupOp({action:'delete',index:idx},'分组已删除');}
-async function pingManualGroup(grpIdx){const seg=segments().find(x=>x.grp===grpIdx);if(!seg||!seg.nodes.length){toast('本组没有节点','info');return;}
- const t=toast('本组真测速中（0/'+seg.nodes.length+'）…');let done=0;
+async function pingManualGroup(grpIdx){return busyGuard('ping',()=>pingManualGroupInner(grpIdx));}
+async function pingManualGroupInner(grpIdx){const seg=segments().find(x=>x.grp===grpIdx);if(!seg||!seg.nodes.length){toast('本组没有节点','info',4000);return;}
+ const t=toast('本组真测速中（0/'+seg.nodes.length+'）…','info',undefined,{key:'ping-manual:'+grpIdx});let done=0;
  for(const n of seg.nodes){try{await api('latency?locator='+encodeURIComponent(n.locator)+'&method=http');}catch(e){}done++;t.setText('本组真测速中（'+done+'/'+seg.nodes.length+'）…');}
  t.update('本组真测速完成','ok');refresh();}
 async function moveToGroup(locator,group){await groupOp({action:'move',locator,group},group?('已移到「'+group+'」'):'已移到默认分组');}
@@ -640,7 +694,10 @@ function daemonDownUI(){
 }
 setInterval(pollStatus,5000);
 let logOpen=true;
-async function withBusy(btn,fn){if(!btn)return fn();if(btn.disabled)return;btn.disabled=true;try{return await fn();}finally{btn.disabled=false;}}
+async function withBusy(btn,fn){if(!btn)return fn();if(btn.disabled||btn._busy)return;btn._busy=true;btn.disabled=true;btn.classList.add('busy');try{return await fn();}finally{btn._busy=false;btn.disabled=false;btn.classList.remove('busy');}}
+// 非按钮入口（行点击/菜单/下拉）的异步防重复：同 key 进行中直接忽略重复触发
+const busyKeys=new Set();
+async function busyGuard(key,fn){if(busyKeys.has(key))return;busyKeys.add(key);try{return await fn();}finally{busyKeys.delete(key);}}
 // 输入防抖：500 节点时逐键全量重绘会卡，停键 150ms 后再渲染
 let renderNodesTimer=null;function debounceRenderNodes(){clearTimeout(renderNodesTimer);renderNodesTimer=setTimeout(renderNodes,150);}
 let loadLogsTimer=null;function debounceLoadLogs(){clearTimeout(loadLogsTimer);loadLogsTimer=setTimeout(loadLogs,300);}
@@ -670,12 +727,13 @@ async function loadPorts(){try{const p=await api('ports');$('sbPorts').textConte
  const ps=$('portSocks');if(ps&&document.activeElement!==ps&&document.activeElement!==$('portHttp')&&document.activeElement!==$('portRule')){ps.value=p.socks5;$('portHttp').value=p.http;$('portRule').value=p.httpWithPac;}
  const sm=$('sysproxyMode');if(sm&&sm.options.length>=2){sm.options[0].text='全局（SOCKS '+p.socks5+'）';sm.options[1].text='规则（规则口 '+p.httpWithPac+'，国内直连）';syncCselLabels();}}catch(e){const sb=$('sbPorts');if(sb&&sb.textContent.includes('读取中'))sb.textContent='本地端口读取失败，自动重试中…';}}
 async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp').value,httpWithPac=+$('portRule').value;
- const t=toast('正在保存端口…');try{const cur=await api('ports');await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0})});
+ const t=toast('正在保存端口…','info',undefined,{key:'ports-save'});try{const cur=await api('ports');await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0})});
  $('portsMsg').textContent='已保存';t.update('端口已保存并生效','ok');}catch(e){$('portsMsg').textContent=e.message;t.update('端口保存失败：'+e.message,'err')}loadPorts();loadSysProxy();refresh();}
 function sbTunClick(){if(!tunState.installed){switchTab('settings');switchSub('proxy');toast('先在设置页安装 TUN 辅助服务','info',4000);return;}toggleTun();}
-async function sbSysChange(){const v=$('sbSysMode').value;const on=v!=='off';
- const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…');
- try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:on?v:($('sysproxyMode').value||'rule')})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
+async function sbSysChange(){return busyGuard('sysproxy',sbSysChangeInner);}
+async function sbSysChangeInner(){const sel=$('sbSysMode');sel.disabled=true;const v=sel.value;const on=v!=='off';
+ const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…','info',undefined,{key:'sysproxy'});
+ try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:on?v:($('sysproxyMode').value||'rule')})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}sel.disabled=false;loadSysProxy();}
 async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderNodes();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
 // 页面自愈：守护更新/重启后 bootId 变化，说明内存里跑的可能是旧前端 JS，
@@ -715,7 +773,7 @@ async function restartDaemon(){
  if(!confirm(warn))return;
  let oldBoot=lastBootId;
  try{const v0=await fetchVersionTimeout(2500);oldBoot=v0.bootId||oldBoot;}catch(e){}
- const t=toast('守护重启中，页面将自动恢复…');
+ const t=toast('守护重启中，页面将自动恢复…','info',undefined,{key:'restart'});
  try{await api('daemon/restart',{method:'POST',body:'{}'});}catch(e){t.update('重启被拒绝：'+e.message,'err',8000);return;}
  let n=0;const iv=setInterval(async()=>{n++;try{const d=await fetchVersionTimeout(2500);if(d.bootId&&d.bootId!==oldBoot){clearInterval(iv);t.update('守护已重启（v'+d.version+'）','ok');loadVersion();refresh();}}catch(e){}if(n>40){clearInterval(iv);t.update('守护重启超时：Mac '+rescueHintMac()+'，Windows 双击 HapFQ 快捷方式','err',12000);}},1000);}
 let spWasRunning=false;
@@ -770,9 +828,10 @@ function startSelfUpdPoll(){if(selfUpdPoll)return;let installTicks=0;
   }catch(e){}
   if(installTicks>180){clearInterval(selfUpdPoll);selfUpdPoll=null;const p=$('appUpdProg');if(p)p.textContent='安装超时：新守护未在 180 秒内接管。日志：/tmp/hapfq-install.log（Mac）或 %ProgramData%\\HapFQ\\update-install.log（Windows）；可点「手动打开安装包」重试，或'+rescueHintMac();const o=$('appUpdOpenBtn');if(o)o.classList.remove('hidden');}
  },1000);}
-async function startSelfUpdate(){
+async function startSelfUpdate(){return busyGuard('selfupdate',startSelfUpdateInner);}
+async function startSelfUpdateInner(){
  try{const v0=await fetchVersionTimeout(2500);selfUpdOldBoot=v0.bootId||'';}catch(e){}
- const t=toast('正在准备更新…');
+ const t=toast('正在准备更新…','info',undefined,{key:'selfupdate'});
  try{
   let d=await api('update/status');
   const su=d.selfUpdate||{};
@@ -784,9 +843,9 @@ async function startSelfUpdate(){
   renderSelfUpdate(d);startSelfUpdPoll();
   // 只下载不自动安装：轮询到 ready 只刷新按钮与提示，等用户点「重启并安装」
  }catch(e){t.update('更新失败：'+e.message,'err',10000);loadAppUpdate();}}
-async function cancelSelfUpdate(){try{await api('update/cancel',{method:'POST',body:'{}'});toast('已取消下载','info');}catch(e){toast('取消失败：'+e.message,'err')}loadAppUpdate();}
+async function cancelSelfUpdate(){try{await api('update/cancel',{method:'POST',body:'{}'});toast('已取消下载','info',4000);}catch(e){toast('取消失败：'+e.message,'err')}loadAppUpdate();}
 async function openInstaller(){try{await api('update/open-installer',{method:'POST',body:'{}'});toast('已打开安装包，请按安装向导完成升级','ok',8000);}catch(e){toast(e.message,'err',10000);}}
-async function checkAppUpdate(){const btn=$('appUpdCheckBtn');if(btn)btn.disabled=true;const t=toast('正在检查 HapFQ 新版本…');
+async function checkAppUpdate(){const t=toast('正在检查 HapFQ 新版本…','info',undefined,{key:'appupd-check'});
  try{let d=await api('update/check',{method:'POST',body:'{}'});
   let n=0;while(d&&d.checking&&n<30){await new Promise(r=>setTimeout(r,1000));d=await api('update/status');n++;}
   if(d&&d.checking)t.update('检查仍在进行中，稍后刷新查看','info',6000);
@@ -813,26 +872,27 @@ async function loadNet(){try{const d=await api('net');
   syncAppProxyVis();syncCselLabels();}
  const au=$('autoUpdSel');if(au&&document.activeElement!==au){au.value=d.autoUpdateDownload?'true':'false';syncCselLabels();}
 }catch(e){}}
-async function saveMirror(){const t=toast('正在保存加速镜像…');try{const d=await api('net/mirror',{method:'PUT',body:JSON.stringify({mirror:$('mirrorInput').value})});
+async function saveMirror(){const t=toast('正在保存加速镜像…','info',undefined,{key:'mirror-save'});try{const d=await api('net/mirror',{method:'PUT',body:JSON.stringify({mirror:$('mirrorInput').value})});
  const n=(d.mirrors||[]).length;
  $('mirrorInput').value=n?d.mirrors.map(m=>m.mirror).join('\n'):'';
  $('mirrorMsg').textContent=n?('已生效：'+n+' 个镜像，下载时自动挑最快的'):'已清空：直连官方';
  renderMirrorTest(d);
  t.update(n?'加速镜像已保存，后续下载自动挑最快的镜像':'加速镜像已清空，直连官方','ok');}catch(e){$('mirrorMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
-async function testMirrors(){const btn=$('mirrorTestBtn');if(btn)btn.disabled=true;const t=toast('正在测速各镜像…');
+async function testMirrors(){const t=toast('正在测速各镜像…','info',undefined,{key:'mirror-test'});
  try{const d=await api('net/mirror-test',{method:'POST',body:'{}'});renderMirrorTest(d);
   const best=(d.mirrors||[]).find(m=>m.rank===1);
   t.update(best&&best.ok?('测速完成，最快：'+best.mirror+'（'+best.ms+' ms）'):'测速完成，暂无可用镜像，将回退官方',best&&best.ok?'ok':'info',6000);
- }catch(e){t.update('镜像测速失败：'+e.message,'err')}finally{if(btn)btn.disabled=false;}}
+ }catch(e){t.update('镜像测速失败：'+e.message,'err')}}
 function appProxyBody(){return {mode:$('appProxyMode').value,kind:$('appProxyKind').value,host:$('appProxyHost').value.trim(),port:+$('appProxyPort').value||0,username:$('appProxyUser').value.trim(),password:$('appProxyPass').value};}
-async function saveAppProxy(){const t=toast('正在保存应用内代理…');try{await api('net/proxy',{method:'PUT',body:JSON.stringify(appProxyBody())});
+async function saveAppProxy(){const t=toast('正在保存应用内代理…','info',undefined,{key:'appproxy-save'});try{await api('net/proxy',{method:'PUT',body:JSON.stringify(appProxyBody())});
  $('appProxyMsg').textContent='已保存，后续检查/下载/订阅更新按此路线';t.update('应用内代理已保存','ok');}catch(e){$('appProxyMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
 async function testAppProxy(){const b=appProxyBody();if(b.mode!=='manual'){$('appProxyMsg').textContent='先把模式切到「手动设置」并填好代理再测试';return;}
- const t=toast('正在经所填代理连接 GitHub…');$('appProxyMsg').textContent='测试中…';
+ const t=toast('正在经所填代理连接 GitHub…','info',undefined,{key:'appproxy-test'});$('appProxyMsg').textContent='测试中…';
  try{const d=await api('net/proxy-test',{method:'POST',body:JSON.stringify(b)});$('appProxyMsg').textContent='连接成功（'+d.ms+' ms）';t.update('代理连接成功（'+d.ms+' ms）','ok');}
  catch(e){$('appProxyMsg').textContent=e.message;t.update('代理测试失败：'+e.message,'err',9000)}}
-async function saveAutoUpdate(){const on=$('autoUpdSel').value==='true';try{await api('net/auto-update',{method:'PUT',body:JSON.stringify({enabled:on})});
- toast(on?'自动升级已开启：发现新版将自动后台下载':'自动升级已关闭','ok');if(on){loadAppUpdate();}}catch(e){toast('保存失败：'+e.message,'err');loadNet();}}
+async function saveAutoUpdate(){return busyGuard('autoupd',saveAutoUpdateInner);}
+async function saveAutoUpdateInner(){const sel=$('autoUpdSel');sel.disabled=true;const on=sel.value==='true';try{await api('net/auto-update',{method:'PUT',body:JSON.stringify({enabled:on})});
+ toast(on?'自动升级已开启：发现新版将自动后台下载':'自动升级已关闭','ok');if(on){loadAppUpdate();}}catch(e){toast('保存失败：'+e.message,'err');loadNet();}sel.disabled=false;}
 async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',{headers:{Authorization:'Bearer '+token}});
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('导出失败');
@@ -860,35 +920,46 @@ function closeOpsMenus(){document.querySelectorAll('.opsmenu.open').forEach(m=>m
 function toggleOpsMenu(btn){const box=btn.closest('.opsmenu');const was=box.classList.contains('open');closeOpsMenus();closeCselMenus();if(was)return;box.classList.add('open');const menu=box.querySelector('.menu');const r=btn.getBoundingClientRect();menu.style.position='fixed';menu.style.right='auto';menu.style.left=Math.max(8,Math.min(r.right-140,innerWidth-170))+'px';const mh=menu.offsetHeight||220;menu.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px'}
 document.addEventListener('click',e=>{if(!e.target.closest('.opsmenu'))closeOpsMenus()});
 document.addEventListener('DOMContentLoaded',()=>{enhanceSelects();$('rulesText').addEventListener('input',()=>{rulesDirty=true;});$('advDnsMode').addEventListener('change',syncDnsCustomVis);syncDnsCustomVis();});
-async function connect(loc){const wasRunning=stateData&&stateData.running;const t=toast(wasRunning?'切换节点中…':'正在连接…');try{await api('connect',{method:'POST',body:JSON.stringify({locator:loc})});
+async function connect(loc){return busyGuard('connect',()=>connectInner(loc));}
+async function connectInner(loc){const wasRunning=stateData&&stateData.running;const t=toast(wasRunning?'切换节点中…':'正在连接…','info',undefined,{key:'connect'});try{await api('connect',{method:'POST',body:JSON.stringify({locator:loc})});
  if(wasRunning){await api('core',{method:'POST',body:'{}'});t.update('已切换节点','ok');}else{t.update('已连接，打开顶部核心开关开始','ok');}
  refresh();}catch(e){t.update('连接失败：'+e.message,'err');refresh();}}
-async function delNode(loc){let label=loc;const sm=/^sub:(\d+)$/.exec(loc);if(sm){const sb=(stateData.subscriptions||[])[+sm[1]-1];if(sb)label='订阅「'+(sb.remarks||sb.host||loc)+'」及其全部节点';}else{const nd=findNode(loc);if(nd)label='节点「'+nd.name+'」';}if(!confirm('删除 '+label+'？'))return;try{await api('nodes',{method:'DELETE',body:JSON.stringify({locator:loc})});toast('已删除 '+loc,'ok');}catch(e){toast('删除失败：'+e.message,'err')}refresh();}
+async function delNode(loc){let label=loc;const sm=/^sub:(\d+)$/.exec(loc);if(sm){const sb=(stateData.subscriptions||[])[+sm[1]-1];if(sb)label='订阅「'+(sb.remarks||sb.host||loc)+'」及其全部节点';}else{const nd=findNode(loc);if(nd)label='节点「'+nd.name+'」';}if(!confirm('删除 '+label+'？'))return;return busyGuard('node:'+loc,async()=>{try{await api('nodes',{method:'DELETE',body:JSON.stringify({locator:loc})});toast('已删除 '+loc,'ok');}catch(e){toast('删除失败：'+e.message,'err')}refresh();});}
 async function moveNewToCurGroup(before){const gm=/^grp:(\d+)$/.exec(curTab||'');if(!gm||+gm[1]===0)return;const gname=(stateData.manualGroups||[])[+gm[1]-1];if(!gname)return;await refresh();const after=(stateData.servers||[]).length;for(let i=before;i<after;i++){try{await api('groups',{method:'POST',body:JSON.stringify({action:'move',locator:'server:'+(i+1),group:gname})});}catch(e){}}}
-async function doImport(){const t=$('importText').value.trim();if(!t){toast('先粘贴订阅链接或节点链接再导入','err');return;}const kind=$('importKind').value;
+async function doImport(){return busyGuard('import',doImportInner);}
+async function doImportInner(){const t=$('importText').value.trim();if(!t){toast('先粘贴订阅链接或节点链接再导入','err');return;}const kind=$('importKind').value;
  const before=(stateData.servers||[]).length;
  try{const d=await api('nodes/import',{method:'POST',body:JSON.stringify(kind?{url:t,kind}:{url:t})});
   let msg=`导入成功 ${d.imported??''} 个`;if(d.deduped)msg+=`，去重去掉 ${d.deduped} 个重复节点`;if(d.filtered)msg+=`，过滤去掉 ${d.filtered} 个`;if(d.skippedCount)msg+=`，跳过 ${d.skippedCount} 条：`+(d.skipped||[]).slice(0,3).join('；');if(d.cleaned)msg+=`，清理假节点 ${d.cleaned} 个`;
   $('importMsg').textContent=msg;toast(msg,'ok',5000);$('importText').value='';
   await moveNewToCurGroup(before);
   refresh();}catch(e){$('importMsg').textContent=e.message}}
-async function pingOne(loc,m){const t=toast(m==='http'?'真测速中…':'TCPing 中…');try{const d=await api('latency?locator='+encodeURIComponent(loc)+'&method='+m);t.update('测速结果：'+((d.results&&d.results[0])?d.results[0].latency:''),'ok');}catch(e){t.update('测速失败：'+e.message,'err')}refresh();}
-async function pingAll(m){$('pingMsg').textContent=m==='http'?'全部真测速中（并发 4）…':'全部 TCPing 中…';try{await api('latency?all=1&method='+m);$('pingMsg').textContent='测速完成';toast('全部测速完成','ok');}catch(e){$('pingMsg').textContent=e.message}refresh();}
-async function pingGroup(si){$('pingMsg').textContent='本组真测速中…';try{await api('latency?sub='+si+'&method=http');$('pingMsg').textContent='本组测速完成';toast('本组测速完成','ok');}catch(e){$('pingMsg').textContent=e.message}refresh();}
-async function updateSub(addr){$('subMsg').textContent='更新中…';try{await api('subscriptions',{method:'PUT',body:JSON.stringify({address:addr})});$('subMsg').textContent='订阅已更新';toast('订阅已更新','ok');}catch(e){$('subMsg').textContent=e.message}refresh();}
+async function pingOne(loc,m){return busyGuard('ping:'+loc+':'+m,()=>pingOneInner(loc,m));}
+async function pingOneInner(loc,m){const t=toast(m==='http'?'真测速中…':'TCPing 中…','info',undefined,{key:'ping:'+loc});try{const d=await api('latency?locator='+encodeURIComponent(loc)+'&method='+m);t.update('测速结果：'+((d.results&&d.results[0])?d.results[0].latency:''),'ok');}catch(e){t.update('测速失败：'+e.message,'err')}refresh();}
+async function pingAll(m){return busyGuard('ping-all',()=>pingAllInner(m));}
+async function pingAllInner(m){$('pingMsg').textContent=m==='http'?'全部真测速中（并发 4）…':'全部 TCPing 中…';try{await api('latency?all=1&method='+m);$('pingMsg').textContent='测速完成';toast('全部测速完成','ok');}catch(e){$('pingMsg').textContent=e.message}refresh();}
+async function pingGroup(si){return busyGuard('ping-group:'+si,()=>pingGroupInner(si));}
+async function pingGroupInner(si){$('pingMsg').textContent='本组真测速中…';try{await api('latency?sub='+si+'&method=http');$('pingMsg').textContent='本组测速完成';toast('本组测速完成','ok');}catch(e){$('pingMsg').textContent=e.message}refresh();}
+async function updateSub(addr){return busyGuard('sub:'+addr,()=>updateSubInner(addr));}
+async function updateSubInner(addr){$('subMsg').textContent='更新中…';try{await api('subscriptions',{method:'PUT',body:JSON.stringify({address:addr})});$('subMsg').textContent='订阅已更新';toast('订阅已更新','ok');}catch(e){$('subMsg').textContent=e.message}refresh();}
 function updateSubIdx(idx){const s=(stateData.subscriptions||[])[idx-1];if(s)updateSub(s.address);}
-async function dedupeSub(idx){const t=toast('正在去重…');try{const d=await api('subscriptions/dedupe',{method:'POST',body:JSON.stringify({subscriptionId:idx})});t.update(d.deduped?`去重完成：去掉 ${d.deduped} 个重复节点，剩 ${d.remaining} 个`:'没有重复节点','ok');}catch(e){t.update('去重失败：'+e.message,'err')}refresh();}
-async function filterSub(idx){const s=(stateData.subscriptions||[])[idx-1];if(!s)return;
+async function dedupeSub(idx){return busyGuard('sub:'+idx,()=>dedupeSubInner(idx));}
+async function dedupeSubInner(idx){const t=toast('正在去重…','info',undefined,{key:'dedupe:'+idx});try{const d=await api('subscriptions/dedupe',{method:'POST',body:JSON.stringify({subscriptionId:idx})});t.update(d.deduped?`去重完成：去掉 ${d.deduped} 个重复节点，剩 ${d.remaining} 个`:'没有重复节点','ok');}catch(e){t.update('去重失败：'+e.message,'err')}refresh();}
+async function filterSub(idx){return busyGuard('sub:'+idx,()=>filterSubInner(idx));}
+async function filterSubInner(idx){const s=(stateData.subscriptions||[])[idx-1];if(!s)return;
  const inc=prompt('保留关键词（逗号分隔，匹配节点名；留空 = 全部保留）。\n例：日本,香港',s.filterInclude||'');if(inc===null)return;
  const exc=prompt('排除关键词（逗号分隔，排除优先于保留；留空 = 不排除）。\n例：过期,测试',s.filterExclude||'');if(exc===null)return;
- const t=toast('正在保存过滤设置…');try{const d=await api('subscriptions/filter',{method:'PUT',body:JSON.stringify({subscriptionId:idx,include:inc.trim(),exclude:exc.trim()})});
+ const t=toast('正在保存过滤设置…','info',undefined,{key:'filter:'+idx});try{const d=await api('subscriptions/filter',{method:'PUT',body:JSON.stringify({subscriptionId:idx,include:inc.trim(),exclude:exc.trim()})});
  if(d.filterWarning)t.update(d.filterWarning,'err',12000);else t.update(d.filtered?`过滤已生效：去掉 ${d.filtered} 个，剩 ${d.remaining} 个`:'过滤已保存，当前节点全部保留','ok');}catch(e){t.update('过滤设置失败：'+e.message,'err')}refresh();}
-async function updateAllSubs(){$('subMsg').textContent='更新中…';try{const d=await api('subscriptions/update-all',{method:'POST',body:'{}'});$('subMsg').textContent=d.results.map(r=>r.ok?`成功 ${r.nodes} 个节点`:'失败：'+r.error).join('；');}catch(e){$('subMsg').textContent=e.message}refresh();}
+async function updateAllSubs(){return busyGuard('suball',updateAllSubsInner);}
+async function updateAllSubsInner(){$('subMsg').textContent='更新中…';try{const d=await api('subscriptions/update-all',{method:'POST',body:'{}'});$('subMsg').textContent=d.results.map(r=>r.ok?`成功 ${r.nodes} 个节点`:'失败：'+r.error).join('；');}catch(e){$('subMsg').textContent=e.message}refresh();}
 async function coreToggle(el){el.disabled=true;try{if(el.checked){await startCore();}else{if(stateData&&stateData.restoring)toast('恢复期间停核心：TUN 偏好保留，下次开核心将连 TUN 一起开启','ok');await stopCore();}}finally{el.disabled=false;refresh();}}
 function toggleAvatarMenu(e){e.stopPropagation();$('avatarMenu').classList.toggle('open');}
 document.addEventListener('click',()=>{const m=$('avatarMenu');if(m)m.classList.remove('open');});
-async function startCore(){const t=toast('正在启动核心…');try{await api('core',{method:'POST',body:'{}'});t.update('核心已启动','ok');}catch(e){t.update('启动失败：'+e.message,'err')}refresh();}
-async function stopCore(){const wasTun=tunState&&(tunState.running||tunState.enabled);const t=toast('正在停止核心…');try{await api('core',{method:'DELETE'});t.update(wasTun?'核心已停止，TUN 状态已保存（下次启动核心时自动恢复）':'核心已停止','ok');}catch(e){t.update('停止失败：'+e.message,'err')}refresh();}
+async function startCore(){return busyGuard('core',startCoreInner);}
+async function startCoreInner(){const t=toast('正在启动核心…','info',undefined,{key:'core'});try{await api('core',{method:'POST',body:'{}'});t.update('核心已启动','ok');}catch(e){t.update('启动失败：'+e.message,'err')}refresh();}
+async function stopCore(){return busyGuard('core',stopCoreInner);}
+async function stopCoreInner(){const wasTun=tunState&&(tunState.running||tunState.enabled);const t=toast('正在停止核心…','info',undefined,{key:'core'});try{await api('core',{method:'DELETE'});t.update(wasTun?'核心已停止，TUN 状态已保存（下次启动核心时自动恢复）':'核心已停止','ok');}catch(e){t.update('停止失败：'+e.message,'err')}refresh();}
 let sysproxyOn=false;
 let tunState={enabled:false,installed:false,running:false};
 async function loadTun(){try{tunState=await api('tun');
@@ -909,16 +980,18 @@ async function loadTun(){try{tunState=await api('tun');
  const ri=$('tunRetryInfo');if(ri){ri.classList.toggle('hidden',!recovering);if(recovering)ri.textContent='TUN 自动恢复重试中（已失败 '+rt.attempts+' 次）：最近失败 '+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后，连续失败会整轮重启核心兜底。守护日志：~/.hapfq/daemon.log';}
  updateGwChip(!!tunState.gatewayActive,tunState.gatewayLanIp||'');
  if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){daemonDownUI();}}
-async function installTun(){const t=toast('正在安装 TUN 辅助服务…');
+async function installTun(){return busyGuard('tun-install',installTunInner);}
+async function installTunInner(){const ib=$('tunInstallBtn');if(ib)ib.disabled=true;const t=toast('正在安装 TUN 辅助服务…','info',undefined,{key:'tun-install'});
  const poll=setInterval(async()=>{try{const d=await api('tun');if(d.installStep)t.setText('正在安装 TUN 辅助服务：'+d.installStep);}catch(e){}},2000);
- try{await api('tun/install',{method:'POST',body:'{}'});clearInterval(poll);t.update('辅助服务已安装','ok');}catch(e){clearInterval(poll);t.update('安装失败：'+e.message,'err',12000);}loadTun();}
-async function toggleTun(){const tb=$('tunBtn'),sb=$('sbTunBtn');if(tb&&tb.disabled)return;if(tb)tb.disabled=true;if(sb)sb.disabled=true;const on=!tunState.enabled;const t=toast(on?'正在开启 TUN…':'正在关闭 TUN…');try{await api('tun',{method:'POST',body:JSON.stringify({on})});t.update(on?'TUN 已开启':'TUN 已关闭','ok');}catch(e){t.update('TUN 操作失败：'+e.message,'err');}finally{if(tb)tb.disabled=false;if(sb)sb.disabled=false;}loadTun();loadSysProxy();refresh();}
+ try{await api('tun/install',{method:'POST',body:'{}'});clearInterval(poll);t.update('辅助服务已安装','ok');}catch(e){clearInterval(poll);t.update('安装失败：'+e.message,'err',12000);}if(ib)ib.disabled=false;loadTun();}
+async function toggleTun(){const tb=$('tunBtn'),sb=$('sbTunBtn');if(tb&&tb.disabled)return;if(tb)tb.disabled=true;if(sb)sb.disabled=true;const on=!tunState.enabled;const t=toast(on?'正在开启 TUN…':'正在关闭 TUN…','info',undefined,{key:'tun'});try{await api('tun',{method:'POST',body:JSON.stringify({on})});t.update(on?'TUN 已开启':'TUN 已关闭','ok');}catch(e){t.update('TUN 操作失败：'+e.message,'err');}finally{if(tb)tb.disabled=false;if(sb)sb.disabled=false;}loadTun();loadSysProxy();refresh();}
 async function loadSysProxy(){try{const d=await api('sysproxy');sysproxyOn=!!(d.on??d.enabled);
  if(d.mode)$('sysproxyMode').value=d.mode;
  $('sysproxyState').textContent=!d.supported?'当前系统不支持':sysproxyOn?('已开启（'+(d.mode==='rule'?'规则模式':'全局模式')+'）'):d.externalOn?('其他软件已开启系统代理（'+(d.externalServer||'')+'），HapFQ 未开启'):'未开启';
  $('sysproxyBtn').textContent=sysproxyOn?'关闭系统代理':'开启系统代理';
  $('sbSysMode').value=sysproxyOn?(d.mode==='global'?'global':'rule'):'off';syncCselLabels();}catch(e){$('sysproxyState').textContent=e.message}}
-async function toggleSysProxy(){const on=!sysproxyOn;const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…');try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:$('sysproxyMode').value})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}loadSysProxy();}
+async function toggleSysProxy(){return busyGuard('sysproxy',toggleSysProxyInner);}
+async function toggleSysProxyInner(){const b=$('sysproxyBtn');if(b)b.disabled=true;const on=!sysproxyOn;const t=toast(on?'正在开启系统代理…':'正在关闭系统代理…','info',undefined,{key:'sysproxy'});try{await api('sysproxy',{method:'POST',body:JSON.stringify({on,mode:$('sysproxyMode').value})});t.update(on?'系统代理已开启':'系统代理已关闭','ok');}catch(e){t.update('系统代理操作失败：'+e.message,'err')}if(b)b.disabled=false;loadSysProxy();}
 let subAutoDirty=false;
 async function loadSubAuto(){if(subAutoDirty)return;try{const s=await api('settings');$('subAutoMode').value=s.subscriptionAutoUpdateMode||'autoUpdate';$('subAutoInterval').value=String(s.subscriptionAutoUpdateIntervalHour||24);syncCselLabels();}catch(e){}}
 async function saveSubAuto(){try{const s=await api('settings');s.subscriptionAutoUpdateMode=$('subAutoMode').value;s.subscriptionAutoUpdateIntervalHour=+$('subAutoInterval').value;await api('settings',{method:'PUT',body:JSON.stringify(s)});subAutoDirty=false;$('subMsg').textContent='已保存';toast('设置已保存','ok');}catch(e){$('subMsg').textContent=e.message}}
@@ -960,24 +1033,27 @@ async function saveAdvSettings(){try{const s=await api('settings');
  if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
  else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效','info',8000);}
  else{setMsg('已保存');toast('设置已保存并生效','ok');}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});}}
-async function shareNode(loc){try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
+async function shareNode(loc){return busyGuard('share:'+loc,async()=>{try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
  $('shareTitle').textContent='分享节点：'+(d.name||'');
  $('shareQr').innerHTML=d.svg;$('shareLink').value=d.link||'';
- $('shareModal').style.display='flex';}catch(e){toast('生成分享失败：'+e.message,'err')}}
+ $('shareModal').style.display='flex';}catch(e){toast('生成分享失败：'+e.message,'err')}});}
 function closeShare(){$('shareModal').style.display='none';}
 async function copyShareLink(){const v=$('shareLink').value;try{await navigator.clipboard.writeText(v);toast('链接已复制','ok');}catch(e){$('shareLink').select();document.execCommand('copy');toast('链接已复制','ok');}}
-async function doImportQr(input){const file=input.files&&input.files[0];input.value='';if(!file)return;
+async function doImportQr(input){const file=input.files&&input.files[0];input.value='';if(!file)return;return busyGuard('import',()=>doImportQrInner(file));}
+async function doImportQrInner(file){
  const before=(stateData.servers||[]).length;
- const t=toast('正在识别二维码…');
+ const t=toast('正在识别二维码…','info',undefined,{key:'qr-import'});
  try{const b64=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file);});
   const d=await api('nodes/import-qr',{method:'POST',body:JSON.stringify({image:b64})});
   let msg=`二维码导入成功 ${d.imported??''} 个`;if(d.skippedCount)msg+=`，跳过 ${d.skippedCount} 条`;
   $('importMsg').textContent=msg;t.update(msg,'ok',5000);await moveNewToCurGroup(before);refresh();}
  catch(e){$('importMsg').textContent=e.message;t.update('二维码导入失败：'+e.message,'err')}}
-async function renameNode(loc){const n=findNode(loc);const name=prompt('输入新名称',n?n.name:'');if(name===null)return;
+async function renameNode(loc){return busyGuard('rename:'+loc,()=>renameNodeInner(loc));}
+async function renameNodeInner(loc){const n=findNode(loc);const name=prompt('输入新名称',n?n.name:'');if(name===null)return;
  if(!name.trim()){toast('名称不能为空','err');return}
  try{await api('rename',{method:'PUT',body:JSON.stringify({locator:loc,name:name.trim()})});toast('已改名','ok');}catch(e){toast('改名失败：'+e.message,'err')}refresh();}
-async function renameSub(id){const s=(stateData.subscriptions||[])[id-1];const name=prompt('输入订阅新名称',s?(s.remarks||s.host||''):'');if(name===null)return;
+async function renameSub(id){return busyGuard('rename-sub:'+id,()=>renameSubInner(id));}
+async function renameSubInner(id){const s=(stateData.subscriptions||[])[id-1];const name=prompt('输入订阅新名称',s?(s.remarks||s.host||''):'');if(name===null)return;
  if(!name.trim()){toast('名称不能为空','err');return}
  try{await api('rename',{method:'PUT',body:JSON.stringify({subscriptionId:id,name:name.trim()})});toast('已改名','ok');}catch(e){toast('改名失败：'+e.message,'err')}refresh();}
 async function saveRules(){try{await api('rules',{method:'PUT',body:JSON.stringify({rules:$('rulesText').value})});rulesDirty=false;$('rulesMsg').textContent='已保存（自定义模式）';toast('分流规则已保存','ok');}catch(e){$('rulesMsg').textContent=e.message}refresh();}
@@ -993,10 +1069,11 @@ function applyRulesMeta(r,forceFill){curMode=r.mode||'whitelist';
  $('sbRuleMode').value=curMode;syncCselLabels();
  if(r.gfwlistUpdatedAt!==undefined){$('gfwInfo').textContent=r.gfwlistUpdatedAt?('上次更新 '+fmtTs(r.gfwlistUpdatedAt)+' · '+r.gfwlistDomainCount+' 个域名'):'尚未更新';$('gfwInfo').className=r.gfwlistUpdatedAt?'st-info':'muted';}
  if(r.geoUpdatedAt!==undefined){$('geoInfo').textContent=r.geoUpdatedAt?('上次更新 '+fmtTs(r.geoUpdatedAt)):'尚未更新';$('geoInfo').className=r.geoUpdatedAt?'st-info':'muted';}}
-async function setPreset(mode){const t=toast('正在切换分流模式…');try{const d=await api('rules/preset',{method:'PUT',body:JSON.stringify({mode})});applyRulesMeta({rules:d.rules,mode:d.mode},true);t.update(mode==='rules'?'已切回自定义规则':'已切换为 '+mode+' 模式','ok');if(mode==='rules'&&!$('page-rules').classList.contains('hidden'))$('rulesText').focus();}catch(e){t.update('切换失败：'+e.message,'err')}refresh();}
+async function setPreset(mode){return busyGuard('preset',()=>setPresetInner(mode));}
+async function setPresetInner(mode){document.querySelectorAll('.presetBtn').forEach(b=>b.disabled=true);const srm=$('sbRuleMode');if(srm)srm.disabled=true;const t=toast('正在切换分流模式…','info',undefined,{key:'preset'});try{const d=await api('rules/preset',{method:'PUT',body:JSON.stringify({mode})});applyRulesMeta({rules:d.rules,mode:d.mode},true);t.update(mode==='rules'?'已切回自定义规则':'已切换为 '+mode+' 模式','ok');if(mode==='rules'&&!$('page-rules').classList.contains('hidden'))$('rulesText').focus();}catch(e){t.update('切换失败：'+e.message,'err')}document.querySelectorAll('.presetBtn').forEach(b=>b.disabled=false);if(srm)srm.disabled=false;refresh();}
 function sbRuleChange(){setPreset($('sbRuleMode').value);}
-async function updateGfwlist(){const t=toast('正在下载 GFWList…');try{const d=await api('rules/gfwlist/update',{method:'POST'});t.update('GFWList 已更新：'+d.domainCount+' 个域名','ok');}catch(e){t.update('GFWList 更新失败：'+e.message,'err')}refresh();}
-async function updateGfwlistStandalone(){const b=$('gfwUpdBtn');if(b)b.disabled=true;const t=toast('正在下载 GFWList…');
+async function updateGfwlist(){const t=toast('正在下载 GFWList…','info',undefined,{key:'gfwlist'});try{const d=await api('rules/gfwlist/update',{method:'POST'});t.update('GFWList 已更新：'+d.domainCount+' 个域名','ok');}catch(e){t.update('GFWList 更新失败：'+e.message,'err')}refresh();}
+async function updateGfwlistStandalone(){const b=$('gfwUpdBtn');if(b)b.disabled=true;const t=toast('正在下载 GFWList…','info',undefined,{key:'gfwlist'});
  try{const d=await api('rules/gfwlist/update',{method:'POST',body:JSON.stringify({switchMode:false})});
   t.update('GFWList 已更新：'+d.domainCount+' 个域名'+(d.applied?'（已应用为当前规则）':'（已刷新清单，切到 GFWList 分流模式时生效）'),'ok',7000);
   $('gfwInfoUpd').textContent='上次更新 '+fmtTs(d.updatedAt)+' · '+d.domainCount+' 个域名';$('gfwInfoUpd').className='st-info';
@@ -1013,12 +1090,13 @@ function renderGeoProgress(st){const box=$('geoProgress');if(!box)return;
   h+='</div>';}
  if(st.phase==='failed'&&st.error)h+='<div class="gf"><span class="gerr">'+esc(st.error)+'</span></div>';
  box.innerHTML=h+'</div>';}
-async function pollGeoOnce(){try{const st=await api('geo/update/status');renderGeoProgress(st);
+let geoFailCount=0;
+async function pollGeoOnce(){try{const st=await api('geo/update/status');geoFailCount=0;renderGeoProgress(st);
  if(!st.running){if(geoPoll){clearInterval(geoPoll);geoPoll=null;}const b=$('geoBtn');if(b)b.disabled=false;
   if(st.phase==='done'){toast('Geo 数据已更新（5 个文件）','ok');if(st.updatedAt){$('geoInfo').textContent='上次更新 '+fmtTs(st.updatedAt);$('geoInfo').className='st-info';}}
   else if(st.phase==='failed')toast('Geo 更新失败，详情见下方每文件错误','err',12000);
   refresh();}
- return st;}catch(e){return null;}}
+ return st;}catch(e){if(++geoFailCount>=10){if(geoPoll){clearInterval(geoPoll);geoPoll=null;}const b=$('geoBtn');if(b)b.disabled=false;toast('Geo 更新状态查询连续失败，请稍后重试','err',12000);}return null;}}
 async function updateGeo(){const b=$('geoBtn');if(b)b.disabled=true;
  try{const d=await api('geo/update',{method:'POST'});renderGeoProgress(d.status);
   if(!geoPoll)geoPoll=setInterval(pollGeoOnce,1000);
@@ -1037,7 +1115,7 @@ async function loadCoreUpdates(manual){loadAppUpdate();try{const d=await api('co
  const gi=$('gfwInfoUpd');if(gi){gi.textContent=d.gfwlistUpdatedAt?('上次更新 '+fmtTs(d.gfwlistUpdatedAt)+' · '+(d.gfwlistDomainCount||0)+' 个域名'):'尚未更新';gi.className=d.gfwlistUpdatedAt?'st-info':'muted';}
  if(manual)$('coreMsg').textContent='已检查';}catch(e){$('coreMsg').textContent=e.message}
  pollGeoOnce().then(st=>{if(st&&st.running&&!geoPoll){const b=$('geoBtn');if(b)b.disabled=true;geoPoll=setInterval(pollGeoOnce,1000);}});}
-async function updateCore(core){const t=toast('正在下载 '+core+' 最新版…');try{const d=await api('core/update',{method:'POST',body:JSON.stringify({core})});let msg=core+' 已更新到 '+d.version;if(d.tunHelperNote)msg+='。'+d.tunHelperNote;t.update(msg,'ok',d.tunHelperNote?9000:undefined);}catch(e){t.update(core+' 更新失败：'+e.message,'err')}loadCoreUpdates();refresh();}
+async function updateCore(core){const t=toast('正在下载 '+core+' 最新版…','info',undefined,{key:'coreupd:'+core});try{const d=await api('core/update',{method:'POST',body:JSON.stringify({core})});let msg=core+' 已更新到 '+d.version;if(d.tunHelperNote)msg+='。'+d.tunHelperNote;t.update(msg,'ok',d.tunHelperNote?9000:undefined);}catch(e){t.update(core+' 更新失败：'+e.message,'err')}loadCoreUpdates();refresh();}
 async function loadLogs(){try{const d=await api('logs');const pre=$('logs');let lines=[...(d.lines||[]),...(d.coreLines||[]).map(l=>'[core] '+l)];
  const q=($('logFilter').value||'').trim().toLowerCase();if(q)lines=lines.filter(l=>l.toLowerCase().includes(q));
  pre.textContent=lines.length?lines.join('\n'):'（暂无日志）';if($('logScroll').checked)pre.scrollTop=pre.scrollHeight;}catch(e){}}
@@ -1065,7 +1143,7 @@ function updateGwChip(active,ip){const chip=$('sbGateway');if(!chip)return;
 async function toggleGateway(){const gb=$('gwBtn');if(gb&&gb.disabled)return;if(gb)gb.disabled=true;try{await toggleGatewayInner();}finally{if(gb)gb.disabled=false;}}
 async function toggleGatewayInner(){const on=!gwState.active;
  if(on&&!confirm('开启网关模式后，局域网其他设备把网关和 DNS 填成本机 IP 即可经 HapFQ 出网。系统 IP 转发会被打开，关闭网关/TUN/核心时自动恢复。仅限可信局域网。继续？'))return;
- const t=toast(on?'正在开启网关模式…':'正在关闭网关模式…');
+ const t=toast(on?'正在开启网关模式…':'正在关闭网关模式…','info',undefined,{key:'gateway'});
  try{await api('gateway',{method:'POST',body:JSON.stringify({on})});t.update(on?'网关模式已开启':'网关模式已关闭','ok');}
  catch(e){t.update('网关操作失败：'+e.message,'err',10000);}
  loadGateway();}
@@ -1082,7 +1160,7 @@ function connColumns(mode,tunBytes){return (mode==='singbox'||tunBytes)?['源','
 function renderConns(){const tb=$('connBody');if(!tb||!connData)return;
  const q=($('connFilter').value||'').trim().toLowerCase();
  const list=(connData.connections||[]).filter(c=>!q||(c.target||'').toLowerCase().includes(q)||(c.domain||'').toLowerCase().includes(q)||(c.node||'').toLowerCase().includes(q));
- $('connSummary').textContent=(connData.mode==='xray'?'最近连接事件 ':'当前连接 ')+(connData.total||0)+' 条 · ↑ '+fmtBytes(connData.upRate||0)+'/s ↓ '+fmtBytes(connData.downRate||0)+'/s'+(q?' · 过滤后 '+list.length+' 条':'');
+ $('connSummary').textContent=(connData.mode==='xray'?'最近连接事件 ':'当前连接 ')+(connData.total||0)+' 条 · ↑ '+fmtBytes(connData.upRate||0)+'/s ↓ '+fmtBytes(connData.downRate||0)+'/s'+(connData.tunBytesAvailable&&connData.mode==='xray'?' · 字节匹配 '+(connData.matchedCount||0)+'/'+(connData.total||0):'')+(q?' · 过滤后 '+list.length+' 条':'');
  $('connNote').textContent=connData.note||'';
  const cols=connColumns(connData.mode,connData.tunBytesAvailable);
  const head=$('connHead');if(head)head.innerHTML='<tr>'+cols.map(h=>'<th>'+h+'</th>').join('')+'</tr>';
@@ -1090,10 +1168,11 @@ function renderConns(){const tb=$('connBody');if(!tb||!connData)return;
  const sb=connShowBytes(connData);
  tb.innerHTML=list.map(c=>{const tgt=c.targetIp?'<span title="IP: '+esc(c.targetIp)+'">'+esc(c.target||'')+'</span>':esc(c.target||'');
   return '<tr><td>'+esc(c.source||'—')+'</td><td>'+tgt+(c.status==='rejected'?' <span class="lat bad">已拒绝</span>':'')+'</td><td>'+esc(c.node||c.outbound||'')+'</td>'+(sb?'<td>'+(c.up==null?'—':fmtBytes(c.up))+'</td><td>'+(c.down==null?'—':fmtBytes(c.down))+'</td>':'')+'<td>'+connDuration(c)+'</td><td>'+esc(fmtConnTime(c.start))+'</td></tr>';}).join('');}
-async function loadHistory(range){histRange=range;
+let histSeq=0;
+async function loadHistory(range){const seq=++histSeq;histRange=range;
  document.querySelectorAll('.histRangeBtn').forEach(b=>b.classList.toggle('primary',b.dataset.range===range));
  try{const off=-new Date().getTimezoneOffset();
- const d=await api('traffic/history?range='+range+'&utcOffsetMin='+off);
+ const d=await api('traffic/history?range='+range+'&utcOffsetMin='+off);if(seq!==histSeq)return;
  $('histTotals').textContent='总上传 '+fmtBytes(d.totalUp||0)+' · 总下载 '+fmtBytes(d.totalDown||0);
  const empty=!(d.totalUp||d.totalDown);
  $('histEmpty').classList.toggle('hidden',!empty);
@@ -1132,7 +1211,8 @@ function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,
   ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
 async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();URL.revokeObjectURL(a.href);toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
-async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!confirm('恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。继续？'))return;const t=toast('正在恢复备份…');try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
+async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!confirm('恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。继续？'))return;return busyGuard('restore',()=>restoreBackupInner(f));}
+async function restoreBackupInner(f){const t=toast('正在恢复备份…','info',undefined,{key:'restore'});try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
 setInterval(async()=>{if(document.hidden||!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
  try{const nd=await api('state');const sig=JSON.stringify([nd.connectedServer,(nd.servers||[]).map(x=>[x.latency,x.tcpLatency,x.exit]),(nd.subscriptions||[]).map(x=>(x.nodes||[]).map(y=>[y.latency,y.tcpLatency,y.exit]))]);if(sig!==window.__nodeSig){window.__nodeSig=sig;stateData=nd;if(!document.querySelector('.opsmenu.open'))renderNodes();}}catch(e){}},15000);
 function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.offsetHeight;document.body.style.paddingBottom=(h+10)+'px';$('toasts').style.bottom=(h+10)+'px';fitTableSoon();}

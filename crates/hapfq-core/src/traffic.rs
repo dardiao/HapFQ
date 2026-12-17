@@ -109,6 +109,14 @@ pub struct ClashConn {
     pub id: String,
     pub source: String,
     pub target: String,
+    /// metadata.host：嗅探到的域名（可能为空串）。实测 sing-box 1.14 clash
+    /// 在 sniff 后 host=域名、destinationIP=真实 IP，两者独立存在，
+    /// 匹配 TUN 字节时两个形态都要留作键（只留一个会在域名/IP 形态不一致时零匹配）。
+    pub host: String,
+    /// metadata.destinationIP：目标 IP 字面量（可能为空串）
+    pub dest_ip: String,
+    /// metadata.destinationPort
+    pub dest_port: Option<u16>,
     /// 出站链，尾巴是实际出口 tag（如 proxy-2 / direct）
     pub chains: Vec<String>,
     pub up: u64,
@@ -145,6 +153,9 @@ pub fn parse_clash_connection_list(v: &Value) -> Vec<ClashConn> {
             id,
             source,
             target,
+            host: host.to_string(),
+            dest_ip: get("destinationIP").to_string(),
+            dest_port: dest_port.parse().ok(),
             chains,
             up: c.get("upload").and_then(|x| x.as_u64()).unwrap_or(0),
             down: c.get("download").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -382,14 +393,37 @@ pub fn sniffed_domain_for(entry: &AccessEntry, infos: &[InfoTunnel]) -> Option<S
     found.map(|d| d.to_string())
 }
 
-/// TUN 层一条连接的字节（sing-box clash /connections 解析后的精简形）
+/// TUN 层一条连接的字节（sing-box clash /connections 解析后的精简形）。
+/// hosts 双形态：嗅探域名（metadata.host）与目标 IP（destinationIP）都留作键——
+/// Xray access 目标可能是域名也可能是 IP（取决于哪一侧先嗅探覆盖），
+/// 只留一种形态会在形态不一致时整表零匹配（2.3.6 真机实证）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunConnBytes {
-    pub host: String,
+    pub id: String,
+    pub hosts: Vec<String>,
     pub port: Option<u16>,
     pub start_ts: Option<i64>,
     pub up: u64,
     pub down: u64,
+}
+
+impl TunConnBytes {
+    pub fn from_clash(c: &ClashConn) -> TunConnBytes {
+        let mut hosts = Vec::new();
+        for h in [&c.host, &c.dest_ip] {
+            if !h.is_empty() && !hosts.contains(h) {
+                hosts.push(h.clone());
+            }
+        }
+        TunConnBytes {
+            id: c.id.clone(),
+            hosts,
+            port: c.dest_port,
+            start_ts: parse_rfc3339_epoch(&c.start),
+            up: c.up,
+            down: c.down,
+        }
+    }
 }
 
 /// 一条 Xray access 事件的匹配键：hosts 含嗅探域名与 IP 两种形态（任一命中即可）
@@ -400,58 +434,155 @@ pub struct AccessConnRef {
     pub start_ts: Option<i64>,
 }
 
+/// host 归一：去方括号/尾点/小写；IP 字面量按 IpAddr 规范形输出
+/// （IPv6 压缩/展开形态、IPv4-mapped IPv6 与纯 IPv4 统一），避免同 IP 不同写法对不上。
 fn norm_host(h: &str) -> String {
-    h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_lowercase()
+    let t = h.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => v6.to_string(),
+            },
+            v4 => v4.to_string(),
+        };
+    }
+    t.to_lowercase()
 }
 
-/// 把 TUN 层逐连接字节匹配到 Xray access 事件：同端口、host 任一形态命中、
-/// 开始时间差在窗口内（两边时间都已知时）；同目标多条时按开始时间顺序逐条配对
-/// （access 按开始升序处理，每条取时间差最小的未用 TUN 连接）。
-/// 返回与 access 等长的 Vec，None 表示未匹配（字节未知，不编造）。
-pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes], window_secs: i64) -> Vec<Option<(u64, u64)>> {
+/// TUN 字节匹配统计（页面 note 与日志的原因分类用）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TunMatchStats {
+    /// 成功配对的 access 条数
+    pub matched: usize,
+    /// 参与匹配的 TUN 连接条数（活连接+缓存）
+    pub clash_total: usize,
+    /// 键（host 交集+端口）完全对不上的 access 条数
+    pub key_miss: usize,
+}
+
+/// 把 TUN 层逐连接字节匹配到 Xray access 事件。
+/// 主键 = 端口相容（任一未知放行）且 host 双形态有交集；时间只作同键多条时的
+/// tiebreak（取开始时间差最小者，时间未知给大罚分但仍可配）——不再用硬时间窗否决：
+/// access 事件多为已关闭连接、TUN 侧靠缓存保留最终字节，两边开始时间本应接近，
+/// 硬窗只会把时间基准的小误差放大成整表零匹配。
+/// access 按开始升序处理，每条 TUN 连接至多配一条 access（不串字节）。
+/// 返回与 access 等长的 Vec（None=未匹配，字节未知不编造）与匹配统计。
+pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes]) -> (Vec<Option<(u64, u64)>>, TunMatchStats) {
     let mut out: Vec<Option<(u64, u64)>> = vec![None; access.len()];
     let mut used = vec![false; tun.len()];
+    let tun_hosts: Vec<Vec<String>> = tun
+        .iter()
+        .map(|t| t.hosts.iter().map(|h| norm_host(h)).filter(|h| !h.is_empty()).collect())
+        .collect();
     let mut order: Vec<usize> = (0..access.len()).collect();
     order.sort_by_key(|&i| access[i].start_ts.unwrap_or(i64::MAX));
+    let mut stats = TunMatchStats { matched: 0, clash_total: tun.len(), key_miss: 0 };
     for ai in order {
         let a = &access[ai];
         let a_hosts: Vec<String> = a.hosts.iter().map(|h| norm_host(h)).filter(|h| !h.is_empty()).collect();
         if a_hosts.is_empty() {
+            stats.key_miss += 1;
             continue;
         }
         let mut best: Option<(i64, usize)> = None;
+        let mut any_key = false;
         for (ti, t) in tun.iter().enumerate() {
-            if used[ti] {
-                continue;
-            }
             if let (Some(ap), Some(tp)) = (a.port, t.port) {
                 if ap != tp {
                     continue;
                 }
             }
-            if !a_hosts.contains(&norm_host(&t.host)) {
+            if !tun_hosts[ti].iter().any(|h| a_hosts.contains(h)) {
+                continue;
+            }
+            any_key = true;
+            if used[ti] {
                 continue;
             }
             let dt = match (a.start_ts, t.start_ts) {
-                (Some(x), Some(y)) => {
-                    let d = (x - y).abs();
-                    if d > window_secs {
-                        continue;
-                    }
-                    d
-                }
-                _ => 0,
+                (Some(x), Some(y)) => (x - y).abs(),
+                _ => i64::MAX / 2,
             };
             if best.map(|(bd, _)| dt < bd).unwrap_or(true) {
                 best = Some((dt, ti));
             }
         }
+        if !any_key {
+            stats.key_miss += 1;
+        }
         if let Some((_, ti)) = best {
             used[ti] = true;
             out[ai] = Some((tun[ti].up, tun[ti].down));
+            stats.matched += 1;
         }
     }
-    out
+    (out, stats)
+}
+
+/// TUN 层连接字节缓存：clash /connections 只给活连接，连接一关字节就消失，
+/// 而 Xray access 列表是最近事件（含已关闭）。缓存按 clash id 保留每条连接的
+/// 最后字节与开始时间（默认 10 分钟），已关闭连接也能配上最终字节。
+/// 有界：过期清理 + 条数上限（超限删最久未见）；核心停止时由守护 clear。
+pub struct TunBytesCache {
+    map: HashMap<String, (TunConnBytes, i64)>,
+    retain_secs: i64,
+    cap: usize,
+}
+
+impl Default for TunBytesCache {
+    fn default() -> Self {
+        TunBytesCache::new(600, 2000)
+    }
+}
+
+impl TunBytesCache {
+    pub fn new(retain_secs: i64, cap: usize) -> TunBytesCache {
+        TunBytesCache { map: HashMap::new(), retain_secs, cap }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    /// 并入一轮 clash 快照：同 id 刷新字节与 last_seen（字节取较大值防回退），
+    /// 随后清过期、压条数。
+    pub fn update(&mut self, conns: &[ClashConn], now: i64) {
+        for c in conns {
+            let mut t = TunConnBytes::from_clash(c);
+            if let Some((old, _)) = self.map.get(&c.id) {
+                t.up = t.up.max(old.up);
+                t.down = t.down.max(old.down);
+                if t.start_ts.is_none() {
+                    t.start_ts = old.start_ts;
+                }
+            }
+            self.map.insert(c.id.clone(), (t, now));
+        }
+        self.map.retain(|_, (_, seen)| now - *seen <= self.retain_secs);
+        if self.map.len() > self.cap {
+            let mut by_seen: Vec<(i64, String)> = self.map.iter().map(|(k, (_, s))| (*s, k.clone())).collect();
+            by_seen.sort();
+            let excess = self.map.len() - self.cap;
+            for (_, k) in by_seen.into_iter().take(excess) {
+                self.map.remove(&k);
+            }
+        }
+    }
+
+    /// 当前可参与匹配的全部连接（活连接+保留期内的已关闭连接），顺带清过期。
+    pub fn snapshot(&mut self, now: i64) -> Vec<TunConnBytes> {
+        self.map.retain(|_, (_, seen)| now - *seen <= self.retain_secs);
+        self.map.values().map(|(t, _)| t.clone()).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
 }
 
 /// 一条流量采样行（落库 traffic_samples 的一行）
@@ -543,6 +674,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn tunb(id: &str, hosts: &[&str], port: u16, start: i64, up: u64, down: u64) -> TunConnBytes {
+        TunConnBytes {
+            id: id.into(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            port: Some(port),
+            start_ts: Some(start),
+            up,
+            down,
+        }
+    }
+
     #[test]
     fn match_tun_bytes_pairs_in_time_order() {
         // 同目标两条：按开始时间顺序配对，不串字节
@@ -550,32 +692,121 @@ mod tests {
             AccessConnRef { hosts: vec!["example.com".into()], port: Some(443), start_ts: Some(1000) },
             AccessConnRef { hosts: vec!["example.com".into()], port: Some(443), start_ts: Some(1010) },
         ];
-        let tun = vec![
-            TunConnBytes { host: "example.com".into(), port: Some(443), start_ts: Some(1011), up: 20, down: 200 },
-            TunConnBytes { host: "example.com".into(), port: Some(443), start_ts: Some(1001), up: 10, down: 100 },
-        ];
-        let m = match_tun_bytes(&access, &tun, 180);
+        let tun = vec![tunb("t2", &["example.com"], 443, 1011, 20, 200), tunb("t1", &["example.com"], 443, 1001, 10, 100)];
+        let (m, stats) = match_tun_bytes(&access, &tun);
         assert_eq!(m[0], Some((10, 100)));
         assert_eq!(m[1], Some((20, 200)));
+        assert_eq!(stats.matched, 2);
+        assert_eq!(stats.key_miss, 0);
     }
 
     #[test]
-    fn match_tun_bytes_window_and_domain_ip() {
-        // 时间窗外不配；域名 vs IP 靠 hosts 双形态命中；端口不同不配
+    fn match_tun_bytes_dual_hosts_and_no_hard_window() {
+        // 域名 vs IP 靠双形态交集命中；时间差大不再否决（只作 tiebreak）；
+        // 端口不同不配且计 key_miss
         let access = vec![
             AccessConnRef { hosts: vec!["www.google.com".into(), "142.250.1.1".into()], port: Some(443), start_ts: Some(1000) },
             AccessConnRef { hosts: vec!["a.com".into()], port: Some(443), start_ts: Some(1000) },
             AccessConnRef { hosts: vec!["b.com".into()], port: Some(80), start_ts: Some(1000) },
+            AccessConnRef { hosts: vec!["c.com".into()], port: Some(443), start_ts: Some(1000) },
         ];
         let tun = vec![
-            TunConnBytes { host: "142.250.1.1".into(), port: Some(443), start_ts: Some(1005), up: 1, down: 2 },
-            TunConnBytes { host: "a.com".into(), port: Some(443), start_ts: Some(2000), up: 3, down: 4 },
-            TunConnBytes { host: "b.com".into(), port: Some(443), start_ts: Some(1000), up: 5, down: 6 },
+            tunb("t1", &["142.250.1.1"], 443, 1005, 1, 2),
+            tunb("t2", &["a.com"], 443, 2000, 3, 4),
+            tunb("t3", &["b.com"], 443, 1000, 5, 6),
         ];
-        let m = match_tun_bytes(&access, &tun, 180);
+        let (m, stats) = match_tun_bytes(&access, &tun);
         assert_eq!(m[0], Some((1, 2)));
-        assert_eq!(m[1], None);
-        assert_eq!(m[2], None);
+        assert_eq!(m[1], Some((3, 4))); // 差 1000 秒仍配（缓存场景），不再硬窗否决
+        assert_eq!(m[2], None); // 端口 80 vs 443
+        assert_eq!(m[3], None); // 无此目标
+        assert_eq!(stats.matched, 2);
+        assert_eq!(stats.clash_total, 3);
+        assert_eq!(stats.key_miss, 2);
+    }
+
+    #[test]
+    fn match_tun_bytes_real_clash_shapes() {
+        // 真实形态夹具（本地 sing-box 1.14 实测 /connections 结构）：
+        // host=嗅探域名、destinationIP=真实 IP、start 为 UTC Z 或 +08:00、IPv6 目标、UDP DNS
+        let v = json!({
+            "connections": [
+                {"id": "c1", "upload": 700, "download": 1878, "start": "2026-12-17T16:29:14.513642507Z",
+                 "chains": ["socks-out"],
+                 "metadata": {"network": "tcp", "type": "tun/tun-in", "sourceIP": "172.19.0.1", "sourcePort": "43274",
+                              "destinationIP": "140.82.114.6", "destinationPort": "443", "host": "api.github.com"}},
+                {"id": "c2", "upload": 60, "download": 120, "start": "2026-12-18T00:29:15+08:00",
+                 "chains": ["socks-out"],
+                 "metadata": {"network": "udp", "type": "tun/tun-in", "sourceIP": "172.19.0.1", "sourcePort": "53000",
+                              "destinationIP": "8.8.8.8", "destinationPort": "53", "host": ""}},
+                {"id": "c3", "upload": 10, "download": 20, "start": "2026-12-18T00:29:16+08:00",
+                 "chains": ["direct"],
+                 "metadata": {"network": "tcp", "type": "tun/tun-in", "sourceIP": "172.19.0.1", "sourcePort": "53001",
+                              "destinationIP": "2001:4860:4829:400::", "destinationPort": "443", "host": ""}}
+            ]
+        });
+        let conns = parse_clash_connection_list(&v);
+        assert_eq!(conns.len(), 3);
+        assert_eq!(conns[0].host, "api.github.com");
+        assert_eq!(conns[0].dest_ip, "140.82.114.6");
+        assert_eq!(conns[0].dest_port, Some(443));
+        // Z 与 +08:00 同一时刻解析一致
+        assert_eq!(parse_rfc3339_epoch(&conns[0].start), parse_rfc3339_epoch("2026-12-18T00:29:14+08:00"));
+        let tun: Vec<TunConnBytes> = conns.iter().map(TunConnBytes::from_clash).collect();
+        assert_eq!(tun[0].hosts, vec!["api.github.com".to_string(), "140.82.114.6".to_string()]);
+        let t0 = tun[0].start_ts.unwrap();
+        let access = vec![
+            // Xray 侧目标已是域名（嗅探覆盖）：靠 clash host 命中
+            AccessConnRef { hosts: vec!["api.github.com".into()], port: Some(443), start_ts: Some(t0 + 1) },
+            // Xray 侧目标是 IP、嗅探域名歧义被放弃：靠 destinationIP 命中
+            AccessConnRef { hosts: vec!["140.82.114.6".into()], port: Some(443), start_ts: Some(t0 + 2) },
+            // UDP DNS：IP 命中
+            AccessConnRef { hosts: vec!["8.8.8.8".into()], port: Some(53), start_ts: Some(t0 + 1) },
+            // IPv6：access 侧带方括号的展开形，归一后命中
+            AccessConnRef { hosts: vec!["2001:4860:4829:0400:0000:0000:0000:0000".into()], port: Some(443), start_ts: Some(t0 + 2) },
+        ];
+        let (m, stats) = match_tun_bytes(&access, &tun);
+        assert_eq!(m[0], Some((700, 1878)));
+        assert_eq!(m[1], None); // c1 已被 access[0] 占用，不串字节
+        assert_eq!(m[2], Some((60, 120)));
+        assert_eq!(m[3], Some((10, 20)));
+        assert_eq!(stats.matched, 3);
+    }
+
+    #[test]
+    fn tun_bytes_cache_closed_conn_and_bounds() {
+        let mk = |id: &str, up: u64, down: u64| ClashConn {
+            id: id.into(),
+            source: String::new(),
+            target: "api.github.com:443".into(),
+            host: "api.github.com".into(),
+            dest_ip: "140.82.114.6".into(),
+            dest_port: Some(443),
+            chains: vec![],
+            up,
+            down,
+            start: "2026-12-18T00:29:14+08:00".into(),
+        };
+        let mut cache = TunBytesCache::new(600, 3);
+        cache.update(&[mk("c1", 100, 200), mk("c2", 1, 2)], 1000);
+        // c1 关闭（下一轮快照里消失）、c2 字节继续涨：c1 最终字节保留
+        cache.update(&[mk("c2", 5, 9)], 1010);
+        let snap = cache.snapshot(1010);
+        assert_eq!(snap.len(), 2);
+        let access = vec![AccessConnRef { hosts: vec!["api.github.com".into()], port: Some(443), start_ts: Some(1797524954) }];
+        let (m, _) = match_tun_bytes(&access, &snap);
+        assert!(m[0].is_some()); // 已关闭连接靠缓存命中
+        // 过期清理：600 秒后全清
+        assert!(cache.snapshot(1010 + 601).is_empty());
+        // 条数上限：cap=3，塞 5 条只留最近 3 条
+        let mut cache = TunBytesCache::new(600, 3);
+        for i in 0..5 {
+            cache.update(&[mk(&format!("x{i}"), i, i)], 2000 + i as i64);
+        }
+        assert_eq!(cache.len(), 3);
+        // clear 后为空（核心停止语义）
+        cache.clear();
+        assert!(cache.is_empty());
     }
 
     #[test]
