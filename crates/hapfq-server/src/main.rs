@@ -499,6 +499,8 @@ struct App {
     install_step: Mutex<String>,
     /// start_core 进行中深度（巡检在此期间跳过，避免误杀启动中的 TUN/核心）
     starting: Mutex<u32>,
+    /// TUN 自动重试计数（尝试次数, 上次尝试时刻）：瞬时失败不清除偏好，看门狗有限重试
+    tun_retry: Mutex<(u32, Option<std::time::Instant>)>,
     /// 流量统计（本次运行累计 + 历史总量，见 traffic_loop）
     traffic: Mutex<TrafficState>,
     /// 流量历史采样（30 秒一轮按节点增量落库，见 sample_traffic_history）
@@ -2873,22 +2875,24 @@ async fn helper_start_tun(app: &Shared, cfg: serde_json::Value) -> Result<(), St
 async fn tun_rollback(app: &Shared, reason: &str) {
     let _ = helper_call(helper::stop).await;
     *app.tun_native.lock().await = false;
-    {
-        let mut st = app.state.lock().await;
-        st.tun_enabled = false;
-        // 网关随 TUN 回滚一并关并清偏好（helper stop 已恢复转发/DNS，这里同步记账）
-        st.gateway_enabled = false;
-        let _ = save_state(&st);
-    }
+    // 不清 tun_enabled/gateway_enabled 偏好：探测/自检多为瞬时失败（更新后路由未就绪、
+    // 节点握手慢），清偏好会让 TUN 永久关掉且更新恢复失效。偏好保留，看门狗有限重试；
+    // 只有用户手动关 TUN / 停核心（clear_tun_pref）才清偏好。网关运行时先停，TUN 起来后按偏好恢复。
     app.gateway.lock().await.active = false;
-    log(app, format!("warning: TUN 已回滚关闭（{reason}），核心保持 socks 模式可用")).await;
+    log(app, format!("warning: TUN 本次未开启（{reason}），核心保持 socks 模式可用；TUN 偏好保留，看门狗将自动重试")).await;
 }
 
 /// start_core 入口：标记进行中（巡检跳过），失败时统一回滚系统代理，
 /// 避免旧核已停、新核失败后系统代理还指向死端口（重启/切节点/订阅重载同理）
 async fn start_core(app: &Shared) -> Result<(), String> {
+    start_core_tun(app, true).await
+}
+
+/// allow_tun=false 时本轮不尝试 TUN（原生 TUN 回滚后以非 TUN 模式重启核心用，
+/// 避免回滚保留偏好后递归无限重试；偏好保留由看门狗有限重试兜底）
+async fn start_core_tun(app: &Shared, allow_tun: bool) -> Result<(), String> {
     *app.starting.lock().await += 1;
-    let result = start_core_inner(app).await;
+    let result = start_core_inner(app, allow_tun).await;
     *app.starting.lock().await -= 1;
     if result.is_err() {
         // 启动失败不留 juicity 链式客户端占端口（TUN 回滚递归的内层失败同理，
@@ -2899,7 +2903,7 @@ async fn start_core(app: &Shared) -> Result<(), String> {
     result
 }
 
-async fn start_core_inner(app: &Shared) -> Result<(), String> {
+async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     // 旧 TUN 先停：路由恢复后再重配，避免新旧两套路由叠加
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
         let _ = helper_call(helper::stop).await;
@@ -2914,10 +2918,10 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
                 return Err("自动组没有可用节点：先对该组做一次真测速".into());
             }
             let first = cands[0].1.clone();
-            (cands, first, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled)
+            (cands, first, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled && allow_tun)
         } else {
             let node = st.connected_node().ok_or_else(|| "no connected node: connect a node first".to_string())?;
-            (vec![(locator.clone(), node.clone())], node, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled)
+            (vec![(locator.clone(), node.clone())], node, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled && allow_tun)
         }
     };
     let rules = parse_rules(&rules_text)?;
@@ -2961,7 +2965,7 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
                 Ok(()) => {}
                 Err(e) => {
                     tun_rollback(app, &format!("TUN 启动失败: {e}")).await;
-                    return Box::pin(start_core(app)).await;
+                    return Box::pin(start_core_tun(app, false)).await;
                 }
             }
             *app.tun_native.lock().await = true;
@@ -2972,7 +2976,7 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
                 }
                 if std::time::Instant::now() > deadline {
                     tun_rollback(app, &format!("TUN 核心 socks 端口 {} 8 秒内未就绪", ports.socks5)).await;
-                    return Box::pin(start_core(app)).await;
+                    return Box::pin(start_core_tun(app, false)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -2980,12 +2984,24 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
             // 任一失败都回滚 TUN 并以非 TUN 模式重启核心——宁可退回 socks，也不留断网的 TUN。
             let probe_url = setting.node_probe_url.clone();
             let socks_ok = hapfq_core::speedtest::probe_url_retries(Some(ports.socks5), &probe_url, Duration::from_secs(5), 3, Duration::from_secs(1)).await;
-            let tun_ok = socks_ok
-                && hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await;
+            // TUN 自检重试 3 次（路由刚生效时首探可能未被捕获）
+            let mut tun_probe_ok = false;
+            if socks_ok {
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
+                        tun_probe_ok = true;
+                        break;
+                    }
+                }
+            }
+            let tun_ok = socks_ok && tun_probe_ok;
             if !tun_ok {
                 let reason = if socks_ok { "TUN 流量自检未通过" } else { "节点经 socks 探测不通" };
                 tun_rollback(app, reason).await;
-                return Box::pin(start_core(app)).await;
+                return Box::pin(start_core_tun(app, false)).await;
             }
             log(app, "TUN self-check passed (traffic captured)".into()).await;
             log(app, format!("core started (TUN native): {} via sing-box helper (socks {})", node_name, ports.socks5)).await;
@@ -3091,7 +3107,18 @@ async fn start_core_inner(app: &Shared) -> Result<(), String> {
             Ok(()) => {
                 // TUN 自检：守护进程直连探测（流量应被 TUN 捕获经节点出去）。
                 // 失败就回滚 TUN、保留 Xray 的 socks 模式，不留断网状态。
-                let tun_ok = hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await;
+                // 自检重试：TUN 路由刚生效时首探可能还没被捕获（更新后尤其明显），
+                // 单次失败就回滚会误杀；给 3 次机会、间隔 2 秒
+                let mut tun_ok = false;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(5)).await {
+                        tun_ok = true;
+                        break;
+                    }
+                }
                 if tun_ok {
                     log(app, format!("TUN chain started ({} node IPs excluded), self-check passed", cidrs.len())).await;
                     gateway_on_tun_up(app).await;
@@ -5640,12 +5667,51 @@ async fn core_watchdog_loop(app: Shared) {
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;
             app.gateway.lock().await.active = false;
-            log(&app, "TUN sing-box 已退出（异常）：TUN 开关已关闭".into()).await;
-            let mut st = app.state.lock().await;
-            if st.tun_enabled || st.gateway_enabled {
-                st.tun_enabled = false;
-                st.gateway_enabled = false;
-                let _ = save_state(&st);
+            // 不清偏好：sing-box 异常退出多为瞬时故障，保留偏好并有限重试整轮重启
+            log(&app, "TUN sing-box 已退出（异常）：保留 TUN 偏好，看门狗将自动重试".into()).await;
+            let (count, last) = *app.tun_retry.lock().await;
+            let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
+            if count < 5 && due {
+                *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
+                log(&app, format!("TUN 对账重试：原生 TUN 异常退出后自动重启（第 {} 次）", count + 1)).await;
+                match start_core(&app).await {
+                    Ok(()) => {
+                        if helper_call(helper::status).await.flatten().unwrap_or(false) {
+                            *app.tun_retry.lock().await = (0, None);
+                            log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
+                        }
+                    }
+                    Err(e) => log(&app, format!("TUN 对账重试失败: {e}")).await,
+                }
+            }
+        }
+        // TUN 对账重试：偏好开、核心在跑、TUN 却没起来（更新后恢复瞬时失败等）时
+        // 有限重试整轮 start_core（最多 5 次、间隔 ≥30 秒）；成功或偏好关时清计数。
+        // start_core 内部探测/自检失败只回滚本次 TUN 并保留偏好，靠这里兜底重试。
+        {
+            let tun_pref = app.state.lock().await.tun_enabled;
+            let core_alive2 = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false) || *app.tun_native.lock().await;
+            if tun_pref && core_alive2 && !helper_running {
+                let (count, last) = *app.tun_retry.lock().await;
+                let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
+                if count < 5 && due {
+                    *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
+                    log(&app, format!("TUN 对账重试：偏好开但 TUN 未运行，自动重试开启（第 {} 次）", count + 1)).await;
+                    match start_core(&app).await {
+                        Ok(()) => {
+                            if helper_call(helper::status).await.flatten().unwrap_or(false) {
+                                *app.tun_retry.lock().await = (0, None);
+                                log(&app, "TUN 对账重试成功：TUN 已恢复".into()).await;
+                            }
+                        }
+                        Err(e) => log(&app, format!("TUN 对账重试失败: {e}")).await,
+                    }
+                } else if count >= 5 && due {
+                    *app.tun_retry.lock().await = (count + 1, Some(std::time::Instant::now()));
+                    log(&app, "warning: TUN 自动重试已达上限（5 次），不再自动重试；请在设置页手动开启 TUN 查看报错".into()).await;
+                }
+            } else if helper_running || !tun_pref {
+                *app.tun_retry.lock().await = (0, None);
             }
         }
         // 网关对账：偏好开、TUN 在跑、网关却没激活（helper 重启/恢复失败）时重试，
@@ -6721,7 +6787,7 @@ async fn put_sysproxy(AxState(app): AxState<Shared>, Json(b): Json<SysproxyBody>
 
 fn router(app: Shared) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(UI) }))
+        .route("/", get(|| async { ([(axum::http::header::CACHE_CONTROL, "no-store")], Html(UI)) }))
         .route("/api/version", get(get_version))
         .route("/api/account", get(get_account).post(post_account))
         .route("/api/login", post(post_login))
@@ -7036,6 +7102,7 @@ async fn main() {
         juicity: Mutex::new(Vec::new()),
         logs: Mutex::new(VecDeque::new()),
         tun_native: Mutex::new(false),
+        tun_retry: Mutex::new((0, None)),
         install_step: Mutex::new(String::new()),
         starting: Mutex::new(0),
         traffic: Mutex::new(TrafficState::load()),

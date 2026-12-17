@@ -561,7 +561,7 @@ function copyRescue(){const t=$('rescueCmd').textContent;const done=()=>{$('resc
 function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);fitTableSoon();}
 async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;
  const ps=$('portSocks');if(ps&&document.activeElement!==ps&&document.activeElement!==$('portHttp')&&document.activeElement!==$('portRule')){ps.value=p.socks5;$('portHttp').value=p.http;$('portRule').value=p.httpWithPac;}
- const sm=$('sysproxyMode');if(sm&&sm.options.length>=2){sm.options[0].text='全局（SOCKS '+p.socks5+'）';sm.options[1].text='规则（规则口 '+p.httpWithPac+'，国内直连）';syncCselLabels();}}catch(e){}}
+ const sm=$('sysproxyMode');if(sm&&sm.options.length>=2){sm.options[0].text='全局（SOCKS '+p.socks5+'）';sm.options[1].text='规则（规则口 '+p.httpWithPac+'，国内直连）';syncCselLabels();}}catch(e){const sb=$('sbPorts');if(sb&&sb.textContent.includes('读取中'))sb.textContent='本地端口读取失败，自动重试中…';}}
 async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp').value,httpWithPac=+$('portRule').value;
  const t=toast('正在保存端口…');try{const cur=await api('ports');await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0})});
  $('portsMsg').textContent='已保存';t.update('端口已保存并生效','ok');}catch(e){$('portsMsg').textContent=e.message;t.update('端口保存失败：'+e.message,'err')}loadPorts();loadSysProxy();refresh();}
