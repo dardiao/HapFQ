@@ -73,6 +73,9 @@ pub fn parse_github_mirrors(raw: &str) -> Result<Vec<String>, String> {
         if !out.contains(&normalized) {
             out.push(normalized);
         }
+        if out.len() > 16 {
+            return Err("镜像最多 16 个".into());
+        }
     }
     Ok(out)
 }

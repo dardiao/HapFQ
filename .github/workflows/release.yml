@@ -17,13 +17,17 @@ jobs:
             target: aarch64-apple-darwin
             xray_asset: Xray-macos-arm64-v8a.zip
             singbox_asset: sing-box-1.14.9-darwin-arm64.tar.gz
+            singbox_sha256: eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5
             juicity_asset: juicity-macos-arm64.zip
+            juicity_sha256: 75f5a5ff8cdfd6872fa63479e6bc1ec517fb6ddbe807c39e7657abb4e20f0595
             pkg_arch: arm64
           - os: macos-15
             target: x86_64-apple-darwin
             xray_asset: Xray-macos-64.zip
             singbox_asset: sing-box-1.14.9-darwin-amd64.tar.gz
+            singbox_sha256: fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6
             juicity_asset: juicity-macos-x86_64.zip
+            juicity_sha256: 0b97edf3f790ecc26e123156c54fc874a764f79f101a642e13455a0416019f8a
             pkg_arch: x86_64
     runs-on: ${{ matrix.os }}
     steps:
@@ -57,8 +61,12 @@ jobs:
           python -c "import hashlib,re,sys; exp=re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('xray.zip.dgst').read()).group(1).lower(); got=hashlib.sha256(open('xray.zip','rb').read()).hexdigest(); print('xray sha256', got); sys.exit(0 if got==exp else 'xray sha256 mismatch')"
           echo "== download sing-box =="
           curl -fL -o singbox.pkg "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/${{ matrix.singbox_asset }}"
+          echo "== verify sing-box sha256 =="
+          python -c "import hashlib,sys; got=hashlib.sha256(open('singbox.pkg','rb').read()).hexdigest(); print('sing-box sha256', got); sys.exit(0 if got=='${{ matrix.singbox_sha256 }}' else 'sing-box sha256 mismatch')"
           echo "== download juicity =="
           curl -fL -o juicity.zip "https://github.com/juicity/juicity/releases/download/v0.5.0/${{ matrix.juicity_asset }}"
+          echo "== verify juicity sha256 =="
+          python -c "import hashlib,sys; got=hashlib.sha256(open('juicity.zip','rb').read()).hexdigest(); print('juicity sha256', got); sys.exit(0 if got=='${{ matrix.juicity_sha256 }}' else 'juicity sha256 mismatch')"
           mkdir -p xrayx sbx jux
           echo "== extract xray =="
           python -m zipfile -e xray.zip xrayx
@@ -129,10 +137,22 @@ jobs:
           if ($got -ne $exp) { throw "xray sha256 mismatch" }
           Write-Output "== download sing-box =="
           curl.exe -fL --ssl-revoke-best-effort -o singbox.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip"
+          Write-Output "== verify sing-box sha256 =="
+          $got = (Get-FileHash singbox.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Output "sing-box sha256 $got"
+          if ($got -ne "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1") { throw "sing-box sha256 mismatch" }
           Write-Output "== download wintun =="
           curl.exe -fL --ssl-revoke-best-effort -o wintun.zip "https://www.wintun.net/builds/wintun-0.14.1.zip"
+          Write-Output "== verify wintun sha256 =="
+          $got = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Output "wintun sha256 $got"
+          if ($got -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") { throw "wintun sha256 mismatch" }
           Write-Output "== download juicity =="
           curl.exe -fL --ssl-revoke-best-effort -o juicity.zip "https://github.com/juicity/juicity/releases/download/v0.5.0/juicity-windows-x86_64.zip"
+          Write-Output "== verify juicity sha256 =="
+          $got = (Get-FileHash juicity.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Output "juicity sha256 $got"
+          if ($got -ne "d4b7b5c6cd18ef62fe31e899dd32cdc1b64be5492e867203658c85b7095359d2") { throw "juicity sha256 mismatch" }
           Expand-Archive xray.zip -DestinationPath xrayx -Force
           Copy-Item xrayx\xray.exe, xrayx\geoip.dat, xrayx\geosite.dat stage\
           Expand-Archive juicity.zip -DestinationPath jux -Force

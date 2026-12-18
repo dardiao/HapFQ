@@ -355,7 +355,37 @@ fn redact_key_value(s: &str, key: &str) -> String {
 
 /// 私网/回环/链路本地 IPv4 判定（诊断脱敏用）
 fn is_private_ipv4(o: [u8; 4]) -> bool {
-    o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+    o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254) || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+/// 订阅 URL 的主机是否指向私网/本机（SSRF 面提示用，不拦截：自建订阅在局域网是合法场景）。
+/// 覆盖 localhost/*.local、私网/回环/链路本地/CGNAT IPv4、回环/链路本地/ULA IPv6。
+fn subscription_host_is_private(url: &str) -> bool {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => is_private_ipv4(v4.octets()),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_private_ipv4(v4.octets()))
+        }
+        Err(_) => false,
+    }
 }
 
 /// 掩码文本中的 IPv4（只换 IP 本体，端口保留）：private_only=true 只掩私网，false 全掩
@@ -508,6 +538,8 @@ struct JuicityProc {
     child: tokio::process::Child,
     port: u16,
     name: String,
+    /// 日志管道搬运任务（juicity 日志同样 2MB 轮转，不再直写文件无上限）
+    log_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl JuicityProc {
@@ -537,12 +569,27 @@ struct App {
     restoring: Mutex<Option<String>>,
     /// 核心启停串行锁：start/stop 全程互斥，防并发启停竞态（回滚递归走 locked 变体）
     core_op_lock: Mutex<()>,
+    /// 系统代理操作串行锁：apply/turn_off/看门狗重试互斥，防双标签页并发把
+    /// OS 设置写成交错混合态、或核心停后迟到写回指向死端口
+    sysproxy_op_lock: Mutex<()>,
+    /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
+    shutting_down: std::sync::atomic::AtomicBool,
+    /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
+    core_update_busy: std::sync::atomic::AtomicBool,
+    /// 订阅更新进行中集合（按地址）：手动/定时并发更新同一订阅只跑一轮
+    sub_inflight: Mutex<std::collections::HashSet<String>>,
+    /// TUN 辅助服务安装进行中：连点/双标签页并发安装只跑一轮（安装会弹密码框、写系统目录）
+    tun_install_busy: std::sync::atomic::AtomicBool,
     /// TUN 自动恢复重试状态：瞬时失败不清除偏好，看门狗退避重试（不放弃）；
     /// attempts=已失败次数，last_error=最近一次失败原因（状态接口与状态栏展示用）
     tun_retry: Mutex<TunRetryState>,
     /// 系统代理待恢复模式：恢复时核心启动失败会回滚并清 State.sys_proxy_on，
     /// 这里保留模式证据供看门狗下轮整轮恢复；恢复成功、TUN 接管或用户手动改系统代理时清除
     sysproxy_restore_mode: Mutex<Option<String>>,
+    /// 核心运行意图：核心成功启动后为 true、停核心后为 false。核心异常退出时
+    /// 看门狗凭它自动重启（纯核心模式无 TUN/系统代理偏好可凭）；手动停核心清掉，
+    /// 不会擅自复活。崩溃熔断计数与本次启动时刻同放 CoreCrashState。
+    core_crash: Mutex<CoreCrashState>,
     /// 流量统计（本次运行累计 + 历史总量，见 traffic_loop）
     traffic: Mutex<TrafficState>,
     /// 流量历史采样（30 秒一轮按节点增量落库，见 sample_traffic_history）
@@ -579,7 +626,7 @@ struct App {
     /// sing-box 自动下载串行锁：并发 ensure 只下载一次
     singbox_lock: Mutex<()>,
     /// 登录失败限速：来源 IP -> (连续失败次数, 锁定到期 unix 秒)
-    login_attempts: Mutex<HashMap<IpAddr, (u32, i64)>>,
+    login_attempts: Mutex<LoginAttempts>,
     // 系统代理开关状态记在 State.sys_proxy_on/sys_proxy_mode（持久化，停核时据此自动关闭）
 }
 
@@ -666,6 +713,10 @@ fn heal_selfupdate(s: &mut SelfUpdateState) -> bool {
     if s.target_version == VERSION {
         s.phase = UpdatePhase::Done;
         s.error = String::new();
+        // 已安装的安装包不再常驻 updates/：转 Done 时删掉（下次下载本就会清，这里提前释放）
+        if !s.installer_name.is_empty() {
+            let _ = std::fs::remove_file(data_dir().join("updates").join(&s.installer_name));
+        }
     } else {
         s.phase = UpdatePhase::Idle;
         s.target_version = String::new();
@@ -792,7 +843,10 @@ impl TrafficState {
 
     fn persist(&self) {
         let v = json!({"totalUp": self.total_up + self.session_up, "totalDown": self.total_down + self.session_down});
-        let _ = std::fs::write(data_dir().join("traffic.json"), v.to_string());
+        let tmp = data_dir().join("traffic.json.tmp-hapfq");
+        if std::fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, data_dir().join("traffic.json"));
+        }
     }
 
     /// 停核/换核：本次量并入历史总量并落盘，清空 session
@@ -994,6 +1048,7 @@ async fn sample_traffic_inner(app: &Shared, force_hist: bool) {
             let Some(xray) = xray_path else { return };
             let server = format!("127.0.0.1:{api_port}");
             let fut = tokio::process::Command::new(&xray)
+                .kill_on_drop(true)
                 .args(["api", "statsquery", &format!("--server={server}"), "-pattern", ""])
                 .output();
             let text = match tokio::time::timeout(Duration::from_secs(2), fut).await {
@@ -1312,9 +1367,7 @@ async fn get_traffic_history(AxState(_app): AxState<Shared>, Query(q): Query<His
     let range = hapfq_core::traffic::HistoryRange::parse(&q.range);
     let offset = q.utc_offset_min.clamp(-720, 840) * 60;
     let now = now_secs();
-    let start = hapfq_core::traffic::range_start(range, now, offset);
-    let samples = hapfq_core::state::traffic_load_samples(start);
-    let agg = hapfq_core::traffic::aggregate(&samples, range, now, offset);
+    let agg = hapfq_core::state::traffic_aggregate(range, now, offset);
     ok(json!({
         "range": q.range,
         "totalUp": agg.total_up,
@@ -1384,24 +1437,43 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
             return Err("备份里有字段不合法的节点（端口/地址/名称）".into());
         }
     }
+    for sub in &subscriptions {
+        if sub.servers.len() > 5000 {
+            return Err("备份里有订阅节点数超出上限".into());
+        }
+        for n in &sub.servers {
+            if n.port == 0 || n.address.trim().is_empty() || n.name.chars().count() > 256 {
+                return Err("备份里有字段不合法的订阅节点（端口/地址/名称）".into());
+            }
+        }
+    }
     let ports: Ports = serde_json::from_value(v["ports"].clone()).map_err(|e| format!("ports 格式错误: {e}"))?;
     ports.validate().map_err(|e| format!("备份里的端口不合法: {e}"))?;
     let outbounds: Vec<OutboundGroup> =
         serde_json::from_value(v["outbounds"].clone()).map_err(|e| format!("outbounds 格式错误: {e}"))?;
+    for g in &outbounds {
+        validate_outbound(g).map_err(|e| format!("备份里的出站组不合法: {e}"))?;
+    }
     let connected = v["connected"].as_str().map(|s| s.to_string());
     let manual_group_name = v["manualGroupName"].as_str().unwrap_or("手动节点").to_string();
     let manual_groups: Vec<String> = serde_json::from_value(v["manualGroups"].clone()).unwrap_or_default();
     Ok(BackupData { nodes, subscriptions, rules_text, custom_rules_text, setting, ports, outbounds, connected, manual_group_name, manual_groups })
 }
 
-/// 应用备份（纯函数）：替换配置字段，保留账号/token/系统代理与 TUN 偏好；返回 (节点数, 订阅数)
+/// 应用备份（纯函数）：替换配置字段，保留账号/token/系统代理与 TUN 偏好；返回 (节点数, 订阅数)。
+/// 本机专属字段不随备份走：core_path（本机核心路径，备份机的路径在本机多半不存在）、
+/// allow_lan_ui（是否把管理页面开到局域网是本机安全决策，备份不能悄悄打开）。
 fn apply_backup(st: &mut State, b: BackupData) -> (usize, usize) {
     let counts = (b.nodes.len(), b.subscriptions.len());
+    let local_core_path = st.setting.core_path.clone();
+    let local_allow_lan_ui = st.setting.allow_lan_ui;
     st.servers = b.nodes;
     st.subscriptions = b.subscriptions;
     st.rules_text = b.rules_text;
     st.custom_rules_text = b.custom_rules_text;
     st.setting = b.setting;
+    st.setting.core_path = local_core_path;
+    st.setting.allow_lan_ui = local_allow_lan_ui;
     st.ports = b.ports;
     st.outbounds = b.outbounds;
     st.manual_group_name = b.manual_group_name;
@@ -1475,6 +1547,20 @@ async fn post_backup_restore(AxState(app): AxState<Shared>, Json(v): Json<Value>
     };
     log(&app, format!("配置已从备份恢复：{nodes} 个手动节点、{subscriptions} 个订阅")).await;
     restart_if_running(&app).await;
+    // 备份可能改了端口：系统代理仍指向旧端口会黑洞，按新端口重写（与改端口同逻辑）
+    {
+        let (on, mode, ports) = {
+            let st = app.state.lock().await;
+            (st.sys_proxy_on, st.sys_proxy_mode.clone(), st.ports.clone())
+        };
+        if on && core_running(&app).await {
+            let _sp = app.sysproxy_op_lock.lock().await;
+            match set_system_proxy(true, if mode == "rule" { "rule" } else { "global" }, &ports).await {
+                Ok(()) => log(&app, "备份恢复：系统代理已按恢复后的端口重写".into()).await,
+                Err(e) => log(&app, format!("备份恢复：系统代理按新端口重写失败: {e}（请手动开关一次系统代理）")).await,
+            }
+        }
+    }
     ok(json!({"nodes": nodes, "subscriptions": subscriptions}))
 }
 
@@ -1516,6 +1602,9 @@ fn rotate_daemon_log(path: &std::path::Path, max_bytes: u64) -> bool {
 }
 
 fn append_daemon_log(line: &str) {
+    // 串行化轮转+追加：并发两任务同时轮转会删掉对方刚轮转出的整段日志
+    static LOG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOG_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let path = daemon_log_path();
     rotate_daemon_log(&path, DAEMON_LOG_MAX_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -1532,6 +1621,8 @@ async fn log(app: &Shared, line: String) {
         Err(_) => Vec::new(),
     };
     let line = redact_line_with(&line, &known);
+    // 单行截断 2KB：日志环只有条数上限，病理长行会让 500 行环膨胀到数十 MB
+    let line: String = if line.chars().count() > 2048 { format!("{}…", line.chars().take(2048).collect::<String>()) } else { line };
     let entry = format!("[{}] {}", chrono_like(), line);
     {
         let mut logs = app.logs.lock().await;
@@ -1594,21 +1685,71 @@ fn random_hex(bytes: usize) -> String {
     hex::encode(buf)
 }
 
+/// token 淘汰（真 LRU）：按签发顺序删最旧，绝不淘汰刚签发的 keep_key。
+/// order 与 map 同步维护：先清 order 里已不在 map 的残留，再从旧到新淘汰。
+fn evict_old_tokens(map: &mut HashMap<String, String>, order: &mut Vec<String>, keep_key: &str, cap: usize) {
+    order.retain(|k| map.contains_key(k));
+    while map.len() > cap {
+        let Some(pos) = order.iter().position(|k| k != keep_key) else { break };
+        let k = order.remove(pos);
+        map.remove(&k);
+    }
+    // 旧状态无 order 记录时 map 可能仍超限：任意淘汰兜底（仍跳过新 token）
+    while map.len() > cap {
+        let Some(k) = map.keys().find(|k| k.as_str() != keep_key).cloned() else { break };
+        map.remove(&k);
+    }
+}
+
+/// 注销全部会话：清空所有 token（含当前），所有设备需重新登录。
+/// 用于怀疑 token 泄露或换设备时一键作废。
+async fn post_logout_all(AxState(app): AxState<Shared>) -> Response {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，请等新守护起来后再注销全部会话");
+    }
+    let n = {
+        let mut st = app.state.lock().await;
+        let n = st.token_hashes.len();
+        st.token_hashes.clear();
+        st.token_order.clear();
+        if let Err(e) = save_state(&st) {
+            return fail(format!("注销全部会话失败: {e}"));
+        }
+        n
+    };
+    log(&app, format!("已注销全部会话（作废 {n} 个登录 token）")).await;
+    ok(json!({"revoked": n}))
+}
+
+/// 登录失败记录：(连续失败数, 锁定截止秒, 最近失败秒)
+type LoginAttempts = HashMap<IpAddr, (u32, i64, i64)>;
+
 /// 登录锁定剩余秒数（未锁定返回 None）
-fn login_locked_remaining(map: &HashMap<IpAddr, (u32, i64)>, ip: IpAddr, now: i64) -> Option<i64> {
-    map.get(&ip).and_then(|(_, until)| if *until > now { Some(*until - now) } else { None })
+fn login_locked_remaining(map: &LoginAttempts, ip: IpAddr, now: i64) -> Option<i64> {
+    map.get(&ip).and_then(|(_, until, _)| if *until > now { Some(*until - now) } else { None })
+}
+
+/// 剪枝登录失败表：锁定已过期且最近 1 小时无失败的条目删除（长跑防无界增长）；
+/// 仍超上限时按最近失败时间从旧到新淘汰（锁定中的不淘汰）。
+fn prune_login_attempts(map: &mut LoginAttempts, now: i64) {
+    map.retain(|_, (_, until, last)| *until > now || now - *last <= 3600);
+    while map.len() > 1024 {
+        let Some(oldest) = map.iter().filter(|(_, (_, until, _))| *until <= now).min_by_key(|(_, (_, _, last))| *last).map(|(ip, _)| *ip) else { break };
+        map.remove(&oldest);
+    }
 }
 
 /// 记录一次登录失败：连续 5 次锁定 60 秒；返回锁定剩余秒数（本次触发或已在锁定中）
-fn register_login_failure(map: &mut HashMap<IpAddr, (u32, i64)>, ip: IpAddr, now: i64) -> Option<i64> {
-    if map.len() > 1024 {
-        map.retain(|_, (_, until)| *until > now);
+fn register_login_failure(map: &mut LoginAttempts, ip: IpAddr, now: i64) -> Option<i64> {
+    if map.len() > 256 {
+        prune_login_attempts(map, now);
     }
-    let e = map.entry(ip).or_insert((0, 0));
+    let e = map.entry(ip).or_insert((0, 0, now));
     if e.1 > now {
         return Some(e.1 - now);
     }
     e.0 += 1;
+    e.2 = now;
     if e.0 >= 5 {
         // 退避递增：锁定次数越多锁越久（60→300→900 秒），计数不清零以便累计
         let lock_secs = if e.0 >= 15 { 900 } else if e.0 >= 10 { 300 } else { 60 };
@@ -1702,11 +1843,11 @@ async fn post_account(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectI
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "首次注册只能在本机页面完成（局域网来源已拒绝）"}))).into_response();
     }
     if c.password.len() < 6 {
-        return fail("password must be at least 6 characters");
+        return fail("密码至少需要 6 个字符");
     }
     let mut st = app.state.lock().await;
     if st.account.is_some() {
-        return fail("an account already exists; sign in instead");
+        return fail("已有账号，请直接登录");
     }
     st.account = Some(Account {
         username: c.username.clone(),
@@ -1760,14 +1901,19 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
         log(&app, "账号密码哈希已从 SHA-256 升级为 Argon2id".into()).await;
     }
     let token = random_hex(32);
-    st.token_hashes.insert(sha256_hex(&token), c.username.clone());
+    let new_hash = sha256_hex(&token);
+    st.token_hashes.insert(new_hash.clone(), c.username.clone());
+    st.token_order.retain(|k| k != &new_hash);
+    st.token_order.push(new_hash.clone());
     log(&app, format!("登录成功（来源 {ip}）")).await;
-    // 只保留最近 20 个 token，避免无限增长
-    while st.token_hashes.len() > 20 {
-        let k = st.token_hashes.keys().next().cloned().unwrap();
-        st.token_hashes.remove(&k);
+    // 只保留最近 20 个 token（按签发顺序淘汰最旧，避免无限增长）
+    {
+        let State { token_hashes, token_order, .. } = &mut *st;
+        evict_old_tokens(token_hashes, token_order, &new_hash, 20);
     }
-    let _ = save_state(&st);
+    if let Err(e) = save_state(&st) {
+        return fail(format!("登录状态保存失败（重启后需重新登录）: {e}"));
+    }
     ok(json!({"token": token}))
 }
 
@@ -1797,22 +1943,20 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
 
 // ---------- 状态 / 导入 / 连接 ----------
 /// 读 core.log 尾部（最后 128KB）：observatory 每 10s 一轮探测，尾部足够覆盖最新一轮。
-/// core.log 在每次核心启动时截断，尾部不会串到上一轮配置。
+/// core.log 在每次核心启动时截断、运行期 8MB 轮转到 core.log.1；当前份不足
+/// 128KB（刚轮转）时拼上 .1 的尾巴，解析不丢轮转边界前后的行。
 fn read_core_log_tail() -> String {
-    use std::io::{Read, Seek, SeekFrom};
     let path = data_dir().join("core.log");
-    let Ok(mut f) = std::fs::File::open(&path) else { return String::new() };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let start = len.saturating_sub(128 * 1024);
-    if f.seek(SeekFrom::Start(start)).is_err() {
-        return String::new();
+    let cur = hapfq_core::core_mgr::read_tail_text(&path, 128 * 1024);
+    if cur.len() >= 128 * 1024 {
+        return cur;
     }
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        return String::new();
+    let prev = hapfq_core::core_mgr::read_tail_text(&data_dir().join("core.log.1"), 128 * 1024);
+    if prev.is_empty() {
+        cur
+    } else {
+        format!("{prev}{cur}")
     }
-    // 尾部截断可能切在多字节字符中间，lossy 解码即可（observatory 行是纯 ASCII）
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 
@@ -1867,6 +2011,10 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
         obj.insert("rescueEntry".into(), re);
         obj.insert("restoring".into(), json!(restore_stage_text.is_some()));
         obj.insert("restoreStage".into(), json!(restore_stage_text.unwrap_or_default()));
+        // 状态落盘失败标记（磁盘满/DB 损坏时 save_state 写标记文件）：页面据此告警，
+        // 不再出现「保存成功但重启回退」的静默分叉
+        let save_err = std::fs::read_to_string(data_dir().join("save-error.txt")).unwrap_or_default();
+        obj.insert("saveError".into(), json!(save_err.trim()));
     }
     ok(v)
 }
@@ -1902,6 +2050,12 @@ fn import_response(st: &State, imported: usize, skipped: &[String], kind: &str, 
 }
 
 fn import_response_counts(st: &State, imported: usize, skipped: &[String], kind: &str, cleaned: usize, deduped: usize, filtered: usize) -> Response {
+    import_response_warn(st, imported, skipped, kind, cleaned, deduped, filtered, "")
+}
+
+// 导入响应组装：计数字段与 state 响应一一对应，参数即响应字段本身
+#[allow(clippy::too_many_arguments)]
+fn import_response_warn(st: &State, imported: usize, skipped: &[String], kind: &str, cleaned: usize, deduped: usize, filtered: usize, warning: &str) -> Response {
     let mut v = state_value(st, false);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("imported".into(), json!(imported));
@@ -1911,6 +2065,9 @@ fn import_response_counts(st: &State, imported: usize, skipped: &[String], kind:
         obj.insert("cleaned".into(), json!(cleaned));
         obj.insert("deduped".into(), json!(deduped));
         obj.insert("filtered".into(), json!(filtered));
+        if !warning.is_empty() {
+            obj.insert("warning".into(), json!(warning));
+        }
     }
     ok(v)
 }
@@ -1941,7 +2098,7 @@ async fn post_import(AxState(app): AxState<Shared>, Json(b): Json<ImportBody>) -
 async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
     let text = raw_text.trim().to_string();
     if text.is_empty() {
-        return fail("url is empty");
+        return fail("订阅链接为空");
     }
     let as_subscription = kind == "subscription" || (kind.is_empty() && is_subscription_url(&text));
     if as_subscription {
@@ -1979,9 +2136,10 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                 let cleaned = st.clean_bogus_subscription_nodes();
                 let _ = save_state(&st);
                 log(app, format!("import subscription {text}: {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", skipped.len())).await;
-                return import_response_counts(&st, n, &skipped, "subscription", cleaned, deduped, filtered);
+                let warning = if subscription_host_is_private(&text) { "订阅地址指向私网/本机，已按你的导入抓取；若非自建订阅请核对链接来源" } else { "" };
+                return import_response_warn(&st, n, &skipped, "subscription", cleaned, deduped, filtered, warning);
             }
-            Err(e) => return fail(format!("fetch subscription failed: {e}")),
+            Err(e) => return fail(format!("抓取订阅失败：{e}")),
         }
     }
     let mut st = app.state.lock().await;
@@ -2005,6 +2163,9 @@ struct LocatorBody {
 }
 
 async fn post_connect(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     let loc = w.locator;
     let mut st = app.state.lock().await;
     if loc.starts_with("auto:") {
@@ -2070,7 +2231,7 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
                 }
             }
         }
-        _ => return fail(format!("bad locator {loc}")),
+        _ => return fail(format!("节点标识无效：{loc}")),
     }
     st.remap_locators_by_identity(&loc_snap, &sub_addrs);
     st.apply_latency_snapshot(&lat_snap);
@@ -2109,17 +2270,17 @@ fn rename_in_state(st: &mut State, locator: &str, subscription_id: Option<usize>
     let parts: Vec<&str> = locator.split(':').collect();
     match parts.as_slice() {
         ["server", id] => {
-            let i: usize = id.parse().map_err(|_| format!("bad locator {locator}"))?;
+            let i: usize = id.parse().map_err(|_| format!("节点标识无效：{locator}"))?;
             let node = st.servers.get_mut(i.wrapping_sub(1)).filter(|_| i >= 1).ok_or_else(|| format!("server {i} not found"))?;
             node.name = name.to_string();
             Ok(())
         }
         ["sub", sid] => {
-            let i: usize = sid.parse().map_err(|_| format!("bad locator {locator}"))?;
+            let i: usize = sid.parse().map_err(|_| format!("节点标识无效：{locator}"))?;
             rename_sub(st, i)
         }
         ["sub", _, _] => Err("订阅节点不能改名：下次更新订阅时会被机场下发的名字覆盖".into()),
-        _ => Err(format!("bad locator {locator}")),
+        _ => Err(format!("节点标识无效：{locator}")),
     }
 }
 
@@ -2419,6 +2580,8 @@ async fn run_tool(args: &[&str], timeout: Duration) -> Result<String, String> {
 /// 只看 stderr 会把真核心校验的报错吞掉。
 async fn run_tool_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(args[0]);
+    // 超时丢弃 future 时杀子进程：osascript 密码框迟到执行会把系统代理打开成黑洞
+    cmd.kill_on_drop(true);
     cmd.args(&args[1..]);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -2605,6 +2768,11 @@ fn subscription_attempts(mode: &str, core_on: bool, socks_port: u16, sys_proxy: 
 /// 按 setting.proxyModeWhenSubscribe 选路线抓取订阅，逐条尝试、首个成功即返回。
 /// 返回 (正文, subscription-userinfo 头)，与旧 fetch_subscription 形状一致。
 async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, String), String> {
+    // 私网订阅提示（不拦截）：守护会按导入者的要求去抓内网地址，
+    // 日志明说让用户事后可核对（自建局域网订阅是合法场景）
+    if subscription_host_is_private(url) {
+        log(app, "订阅地址指向私网/本机，已按导入要求继续抓取；若非自建订阅请核对链接来源".into()).await;
+    }
     let (mode, socks_port, app_proxy_mode, manual_url) = {
         let st = app.state.lock().await;
         (st.setting.proxy_mode_when_subscribe.clone(), st.ports.socks5, st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url())
@@ -2648,10 +2816,16 @@ async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(Strin
             return Err("订阅响应过大（超过 16MB），已拒绝".into());
         }
     }
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    if text.len() > MAX_SUB_BYTES {
-        return Err("订阅响应过大（超过 16MB），已拒绝".into());
+    // 流式读取累计上限：chunked 响应无 content_length，resp.text() 会先全量缓冲才查大小
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_SUB_BYTES {
+            return Err("订阅响应过大（超过 16MB），已拒绝".into());
+        }
     }
+    let text = String::from_utf8_lossy(&buf).into_owned();
     Ok((text, userinfo))
 }
 
@@ -2659,6 +2833,54 @@ async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(Strin
 /// 失败时给出含手动放置路径的中文错误。
 /// 固定 sing-box 版本：省掉查 latest 的一次网络往返，升级时改这里即可
 const SINGBOX_TAG: &str = "v1.14.9";
+
+/// sing-box v1.14.9 官方资产 SHA-256 钉值（GitHub API digest，2026-12-18 实查，
+/// darwin-arm64 已下载交叉验证）。下载/本地包安装前必须校验，防镜像或本地包被换。
+/// 升级 SINGBOX_TAG 时必须同步更新本表（单测断言覆盖全部平台资产）。
+const SINGBOX_SHA256: &[(&str, &str)] = &[
+    ("sing-box-1.14.9-darwin-arm64.tar.gz", "eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5"),
+    ("sing-box-1.14.9-darwin-amd64.tar.gz", "fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6"),
+    ("sing-box-1.14.9-linux-amd64.tar.gz", "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"),
+    ("sing-box-1.14.9-linux-arm64.tar.gz", "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"),
+    ("sing-box-1.14.9-windows-amd64.zip", "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"),
+];
+
+/// juicity v0.5.0 官方资产 SHA-256 钉值（GitHub API digest，2026-12-18 实查）。
+const JUICITY_SHA256: &[(&str, &str)] = &[
+    ("juicity-macos-arm64.zip", "75f5a5ff8cdfd6872fa63479e6bc1ec517fb6ddbe807c39e7657abb4e20f0595"),
+    ("juicity-macos-x86_64.zip", "0b97edf3f790ecc26e123156c54fc874a764f79f101a642e13455a0416019f8a"),
+    ("juicity-linux-x86_64.zip", "c0c11e8691e6a16b42de7c7a02d83a616fef79e574a88cc3765045c0b91b1e66"),
+    ("juicity-linux-arm64.zip", "8f9689dc6a2bcf82a817879ec4d4c0a546b7e77b49866c3ff64af17751103dc6"),
+    ("juicity-windows-x86_64.zip", "d4b7b5c6cd18ef62fe31e899dd32cdc1b64be5492e867203658c85b7095359d2"),
+];
+
+/// wintun 0.14.1 官方包 SHA-256（2026-12-18 自 wintun.net HTTPS 下载实测钉值）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINTUN_SHA256: &str = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+
+/// 查钉值表：资产在表中返回期望哈希，不在表返回 None。
+fn pinned_sha256<'a>(table: &'a [(&str, &str)], asset: &str) -> Option<&'a str> {
+    table.iter().find(|(n, _)| *n == asset).map(|(_, h)| *h)
+}
+
+/// 校验文件 SHA-256 与期望一致（大小写不敏感）；读失败或不一致返回中文错误。
+fn verify_file_sha256(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取待校验文件失败: {e}"))?;
+    let actual = hapfq_core::selfupdate::sha256_hex(&bytes);
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(format!("SHA-256 校验失败（期望 {expected}，实际 {actual}），文件可能损坏或被替换"))
+    }
+}
+
+/// 按钉值表校验资产文件；资产不在表中（不应发生）时放行并由调用方日志说明。
+fn verify_pinned_asset(path: &std::path::Path, table: &[(&str, &str)], asset: &str) -> Result<(), String> {
+    match pinned_sha256(table, asset) {
+        Some(expected) => verify_file_sha256(path, expected),
+        None => Ok(()),
+    }
+}
 
 /// 含凭据的文件（核心配置等）unix 下收紧为 0600
 fn restrict_file_perms(path: &std::path::Path) {
@@ -2744,7 +2966,10 @@ fn replace_with_backup(src: &std::path::Path, dest: &std::path::Path) -> Result<
         return Err("旧文件备份失败".into());
     }
     let staged = staged_path(dest);
-    std::fs::copy(src, &staged).map_err(|e| format!("写入失败: {e}"))?;
+    std::fs::copy(src, &staged).map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        format!("写入失败: {e}")
+    })?;
     std::fs::rename(&staged, dest).map_err(|e| {
         let _ = std::fs::remove_file(&staged);
         format!("写入失败: {e}")
@@ -2918,7 +3143,12 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
     ];
     for cand in &local_candidates {
         if file_size(cand) > 1_000_000 {
-            log(app, format!("发现本地 sing-box 安装包 {}，直接安装", cand.display())).await;
+            // 本地包同样验钉值：被替换/截断的包不安装，跳过改走网络下载
+            if let Err(e) = verify_pinned_asset(cand, SINGBOX_SHA256, &asset) {
+                log(app, format!("本地 sing-box 包 {} 校验失败，跳过: {e}", cand.display())).await;
+                continue;
+            }
+            log(app, format!("发现本地 sing-box 安装包 {}，校验通过，直接安装", cand.display())).await;
             set_install_step(app, "使用本地 sing-box 安装包…").await;
             match install_singbox_from_tar(app, cand, ver, platform, &target, &manual).await {
                 Ok(()) => {
@@ -3044,6 +3274,19 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
         }
     }
     if downloaded {
+        // 安装前验钉值：镜像给了同大小错文件时在这里拦下，换候选重下（校验标准不降）
+        if let Err(e) = verify_pinned_asset(&tar_path, SINGBOX_SHA256, &asset) {
+            last_err = e;
+            let _ = std::fs::remove_dir_all(&seg_dir);
+            let _ = std::fs::create_dir_all(&seg_dir);
+            let _ = std::fs::remove_file(&tar_path);
+            if mirror_name.is_some() && ci + 1 < candidates.len() {
+                log(app, format!("sing-box 下载包校验失败（{last_err}），换下一个候选重试")).await;
+                continue;
+            }
+            set_install_step(app, "").await;
+            return Err(format!("sing-box 下载包校验失败: {last_err}。{manual}"));
+        }
         match install_singbox_from_tar(app, &tar_path, ver, platform, &target, &manual).await {
             Ok(()) => {
                 set_install_step(app, "").await;
@@ -3133,7 +3376,11 @@ async fn ensure_juicity(app: &Shared) -> Result<PathBuf, String> {
     ];
     for cand in &local_candidates {
         if file_size(cand) > 1_000_000 {
-            log(app, format!("发现本地 juicity 安装包 {}，直接安装", cand.display())).await;
+            if let Err(e) = verify_pinned_asset(cand, JUICITY_SHA256, &asset) {
+                log(app, format!("本地 juicity 包 {} 校验失败，跳过: {e}", cand.display())).await;
+                continue;
+            }
+            log(app, format!("发现本地 juicity 安装包 {}，校验通过，直接安装", cand.display())).await;
             match install_juicity_from_zip(cand, &target, &manual).await {
                 Ok(()) => return Ok(target),
                 Err(e) => log(app, format!("本地 juicity 包安装失败，改走网络下载: {e}")).await,
@@ -3145,7 +3392,12 @@ async fn ensure_juicity(app: &Shared) -> Result<PathBuf, String> {
     let dl = download_file(app, &url, &zip_path, 300).await;
     set_install_step(app, "").await;
     dl.map_err(|e| format!("juicity-client 下载失败: {e}。{manual}"))?;
+    if let Err(e) = verify_pinned_asset(&zip_path, JUICITY_SHA256, &asset) {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(format!("juicity-client 下载包校验失败: {e}。{manual}"));
+    }
     install_juicity_from_zip(&zip_path, &target, &manual).await?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(target)
 }
 
@@ -3180,18 +3432,24 @@ async fn start_juicity_clients(app: &Shared, pairs: &[(Node, u16)]) -> Result<()
         let cfg_path = data_dir().join(format!("juicity-{i}.json"));
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
         let log_path = data_dir().join(format!("juicity-{i}.log"));
-        let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
-        let child = tokio::process::Command::new(&bin)
+        let mut child = tokio::process::Command::new(&bin)
             .args(["run", "-c"])
             .arg(&cfg_path)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(log_file))
-            .stderr(std::process::Stdio::from(log_err))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("拉起 juicity-client（{}）失败: {e}", node.name))?;
-        procs.push(JuicityProc { child, port: *port, name: node.name.clone() });
+        let writer = std::sync::Arc::new(std::sync::Mutex::new(hapfq_core::core_mgr::RotatingLogWriter::new(log_path, 2 * 1024 * 1024)));
+        let mut log_tasks = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            log_tasks.push(tokio::spawn(hapfq_core::core_mgr::pump_pipe(out, writer.clone())));
+        }
+        if let Some(err) = child.stderr.take() {
+            log_tasks.push(tokio::spawn(hapfq_core::core_mgr::pump_pipe(err, writer)));
+        }
+        procs.push(JuicityProc { child, port: *port, name: node.name.clone(), log_tasks });
     }
     // 等全部链式口就绪；客户端提前退出立刻带日志报错
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
@@ -3200,7 +3458,7 @@ async fn start_juicity_clients(app: &Shared, pairs: &[(Node, u16)]) -> Result<()
         let mut all_ready = true;
         for (idx, p) in procs.iter_mut().enumerate() {
             if !p.running() {
-                let tail = std::fs::read_to_string(data_dir().join(format!("juicity-{idx}.log"))).unwrap_or_default();
+                let tail = hapfq_core::core_mgr::read_tail_text(&data_dir().join(format!("juicity-{idx}.log")), 64 * 1024);
                 let tail: Vec<&str> = tail.lines().rev().take(5).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
                 fail = Some(format!("juicity-client（{}）启动后退出。juicity 日志尾巴: {}", p.name, tail.join(" / ")));
@@ -3223,6 +3481,9 @@ async fn start_juicity_clients(app: &Shared, pairs: &[(Node, u16)]) -> Result<()
         for mut p in procs {
             let _ = p.child.kill().await;
             let _ = p.child.wait().await;
+            for t in p.log_tasks {
+                let _ = t.await;
+            }
         }
         return Err(e);
     }
@@ -3236,6 +3497,9 @@ async fn stop_juicity_clients(app: &Shared) {
     for mut p in procs {
         let _ = p.child.kill().await;
         let _ = p.child.wait().await;
+        for t in p.log_tasks {
+            let _ = t.await;
+        }
     }
 }
 
@@ -3312,6 +3576,7 @@ async fn fetch_cert_pin(node: &hapfq_core::Node) -> Option<String> {
         tokio::process::Command::new("openssl")
             .args(["s_client", "-connect", &target, "-servername", &sni, "-showcerts"])
             .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -3325,11 +3590,12 @@ async fn fetch_cert_pin(node: &hapfq_core::Node) -> Option<String> {
         .args(["x509", "-fingerprint", "-sha256", "-noout"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
     use tokio::io::AsyncWriteExt;
     child.stdin.take()?.write_all(pem.as_bytes()).await.ok()?;
-    let out2 = child.wait_with_output().await.ok()?;
+    let out2 = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await.ok()?.ok()?;
     let fp = String::from_utf8_lossy(&out2.stdout);
     let hex: String = fp.split('=').nth(1)?.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if hex.len() == 64 { Some(hex.to_lowercase()) } else { None }
@@ -3415,6 +3681,42 @@ async fn helper_start_tun(app: &Shared, cfg: serde_json::Value) -> Result<(), St
     }
 }
 
+/// 核心崩溃自动重启状态（内存态）：核心异常退出保留偏好由看门狗整轮恢复，
+/// 10 分钟内崩溃 ≥5 次熔断（清偏好停重启，手动启动核心重置），防崩溃风暴
+/// 反复起停 TUN 抖动全机路由。核心稳定运行满 5 分钟后崩溃计数清零。
+#[derive(Default)]
+struct CoreCrashState {
+    /// 核心运行意图：成功启动后 true，停核心后 false
+    intent: bool,
+    /// 本次核心启动时刻（稳定运行判定）
+    started_at: Option<std::time::Instant>,
+    /// 近 10 分钟崩溃时刻（熔断窗口）
+    deaths: VecDeque<std::time::Instant>,
+}
+
+const CRASH_WINDOW_SECS: u64 = 600;
+const CRASH_BREAKER_LIMIT: usize = 5;
+const CRASH_STABLE_SECS: u64 = 300;
+
+/// 记录一次崩溃：清掉窗口外旧记录后入队，返回窗口内崩溃数（纯函数）。
+fn crash_record_death(deaths: &mut VecDeque<std::time::Instant>, now: std::time::Instant) -> usize {
+    while deaths.front().is_some_and(|t| now.duration_since(*t).as_secs() > CRASH_WINDOW_SECS) {
+        deaths.pop_front();
+    }
+    deaths.push_back(now);
+    deaths.len()
+}
+
+/// 熔断判定（纯函数）：窗口内崩溃数达上限即熔断。
+fn crash_breaker_tripped(deaths_in_window: usize) -> bool {
+    deaths_in_window >= CRASH_BREAKER_LIMIT
+}
+
+/// 稳定运行判定（纯函数）：核心连续运行满 CRASH_STABLE_SECS 后崩溃计数清零。
+fn crash_history_expired(started_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    started_at.is_some_and(|t| now.duration_since(t).as_secs() >= CRASH_STABLE_SECS)
+}
+
 /// TUN 自动恢复重试状态（内存态，守护重启清零——重启后 restore 会重新触发恢复）。
 #[derive(Default)]
 struct TunRetryState {
@@ -3466,8 +3768,11 @@ fn tun_watchdog_should_retry(tun_pref: bool, core_alive: bool, helper_running: b
 /// 活着（tun_watchdog_should_retry 的 core_alive 门控），核心不在册时看门狗
 /// 3 分钟毫无动作、TUN 一直「待启动」。手动停核心清活动偏好并写抑制标记，
 /// 这里恒为 false——看门狗不得擅自重开；核心在册已死走死亡清理分支，不走这里。
-fn core_absent_watchdog_should_restore(core_present: bool, tun_native: bool, tun_pref: bool, sys_pref: bool, suppressed: bool, restoring: bool, installing: bool) -> bool {
-    !core_present && !tun_native && (tun_pref || sys_pref) && !suppressed && !restoring && !installing
+// 纯谓词：每个参数是一个独立门控条件，收结构体反而降低调用点可读性
+#[allow(clippy::too_many_arguments)]
+fn core_absent_watchdog_should_restore(core_present: bool, tun_native: bool, tun_pref: bool, sys_pref: bool, core_intent: bool, suppressed: bool, restoring: bool, installing: bool) -> bool {
+    // core_intent：核心异常退出后保留的运行意图（纯核心模式无 TUN/系统代理偏好可凭）
+    !core_present && !tun_native && (tun_pref || sys_pref || core_intent) && !suppressed && !restoring && !installing
 }
 
 /// 看门狗系统代理待恢复重试条件（纯函数）：核心活着、纯系统代理模式（TUN 偏好关）、
@@ -3574,16 +3879,24 @@ async fn tun_rollback(app: &Shared, reason: &str) {
 /// （主目标 + 备用 gstatic，任一通即算通）、生成链式配置、经 helper 启动、
 /// 15 秒窗口自检（失败区分 DNS 与流量不通）。成功返回 Ok 并恢复网关；
 /// 失败回滚本次 TUN（保留偏好、记失败原因）返回 Err(原因)，由看门狗退避重试。
-async fn start_tun_chain(
-    app: &Shared,
-    candidates: &[(String, hapfq_core::node::Node)],
-    setting: &hapfq_core::setting::Setting,
-    ports: &hapfq_core::setting::Ports,
-    rules: &hapfq_core::rules::Rules,
-    ext_outbounds: &[hapfq_core::rules::ExtOutbound],
+/// 参数收进结构体（随核心启动上下文走的字段一组），调用点组装一次。
+struct TunChainCtx<'a> {
+    candidates: &'a [(String, hapfq_core::node::Node)],
+    setting: &'a hapfq_core::setting::Setting,
+    ports: &'a hapfq_core::setting::Ports,
+    rules: &'a hapfq_core::rules::Rules,
+    ext_outbounds: &'a [hapfq_core::rules::ExtOutbound],
     auto_group: bool,
     obs_cap_secs: u64,
-) -> Result<(), String> {
+}
+
+async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), String> {
+    // rescue/手动停核心的抑制标记在启动中途写入时，本轮 TUN 不再拉起（防紧急恢复后被带回）
+    if auto_restore_suppressed() {
+        log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
+        return Err("自动恢复已被抑制，跳过 TUN 启动".into());
+    }
+    let TunChainCtx { candidates, setting, ports, rules, ext_outbounds, auto_group, obs_cap_secs } = *ctx;
     let probe_url = setting.node_probe_url.clone();
     if auto_group {
         wait_observatory_alive(app, setting, ports, obs_cap_secs).await;
@@ -3687,7 +4000,7 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
             }
         };
         let _op = app.core_op_lock.lock().await;
-        let chain_result = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto_group, obs_cap_secs).await;
+        let chain_result = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group, obs_cap_secs }).await;
         drop(_op);
         chain_result?;
     }
@@ -3713,16 +4026,54 @@ struct StartingGuard(Shared);
 impl Drop for StartingGuard {
     fn drop(&mut self) {
         let app = self.0.clone();
-        tokio::spawn(async move {
-            let mut g = app.starting.lock().await;
-            *g = g.saturating_sub(1);
-        });
+        // runtime 关闭期 Drop 里 tokio::spawn 会 panic：用 try_current 兜底
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut g = app.starting.lock().await;
+                *g = g.saturating_sub(1);
+            });
+        }
     }
 }
 
 async fn start_core_tun(app: &Shared, allow_tun: bool) -> Result<(), String> {
+    // 下载类预热移到锁外：sing-box/rulesets/juicity 下载与证书指纹抓取可达分钟级，
+    // 持锁下载会让 stop_core/停机排队分钟级（launchd 强杀留孤儿）。预热失败不报错，
+    // 锁内原路径会重试并给出正式错误。
+    prewarm_core_assets(app).await;
     let _op = app.core_op_lock.lock().await;
     start_core_tun_locked(app, allow_tun).await
+}
+
+/// 锁外预热核心启动要用的下载物：sing-box 二进制、规则集、juicity 客户端、证书指纹。
+async fn prewarm_core_assets(app: &Shared) {
+    let (cands, tun_pref) = {
+        let st = app.state.lock().await;
+        let locator = st.connected.clone().unwrap_or_default();
+        let cands = if locator.starts_with("auto:") {
+            st.auto_candidates(&locator)
+        } else {
+            st.connected_node().map(|n| vec![(locator.clone(), n)]).unwrap_or_default()
+        };
+        (cands, st.tun_enabled)
+    };
+    if cands.is_empty() {
+        return;
+    }
+    let singbox_family = cands[0].1.uses_singbox();
+    if singbox_family || tun_pref {
+        let _ = ensure_singbox(app).await;
+        ensure_rulesets(app).await;
+    }
+    if cands.iter().any(|(_, n)| n.protocol == Protocol::Juicity) {
+        let _ = ensure_juicity(app).await;
+    }
+    if !singbox_family {
+        for (loc, n) in &cands {
+            let mut n = n.clone();
+            ensure_pin(app, loc, &mut n).await;
+        }
+    }
 }
 
 async fn start_core_tun_locked(app: &Shared, allow_tun: bool) -> Result<(), String> {
@@ -3773,7 +4124,14 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     let node_tags = build_node_tags(&candidates, auto);
     let (gen_nodes, juicity_pairs) = hapfq_core::juicity::chain_transform(&cand_nodes, &ports);
     let node = gen_nodes[0].clone();
-    start_juicity_clients(app, &juicity_pairs).await?;
+    if let Err(e) = start_juicity_clients(app, &juicity_pairs).await {
+        // 旧 juicity 组已被停掉：旧核心若继续跑，链式出口是黑洞而 UI 显示运行中。
+        // 停旧核心走 fail-stop，start_core 外层回滚系统代理，看门狗按崩溃语义恢复
+        if let Some(mut old) = app.core.lock().await.take() {
+            old.stop().await;
+        }
+        return Err(e);
+    }
     if tun_enabled && !helper_call(helper::installed).await.unwrap_or(false) {
         return Err("TUN 辅助服务未安装：点页面「安装 TUN 辅助服务」后重试".into());
     }
@@ -3799,6 +4157,10 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             restrict_file_perms(&cfg_path);
             // helper 启动失败（如 TUN 设备创建被拒）不能把核心留在停机状态：
             // 回滚 TUN 并以非 TUN 模式重启核心，socks 照常可用
+            if auto_restore_suppressed() {
+                log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
+                return Box::pin(start_core_tun_locked(app, false)).await;
+            }
             match helper_start_tun(app, cfg).await {
                 Ok(()) => {}
                 Err(e) => {
@@ -3809,7 +4171,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             *app.tun_native.lock().await = true;
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             loop {
-                if tokio::net::TcpStream::connect(("127.0.0.1", ports.socks5)).await.is_ok() {
+                if helper_call(helper::status).await.flatten().unwrap_or(false) && tokio::net::TcpStream::connect(("127.0.0.1", ports.socks5)).await.is_ok() {
                     break;
                 }
                 if std::time::Instant::now() > deadline {
@@ -3874,7 +4236,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     // 等端口就绪；核心若提前退出，立刻带 core.log 尾巴报错（不再假装运行中）
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", ports.socks5)).await.is_ok() {
+        // 连上且本核心进程活着才算就绪：端口被外来进程占用时 connect 会误报成功
+        if mgr.running() && tokio::net::TcpStream::connect(("127.0.0.1", ports.socks5)).await.is_ok() {
             break;
         }
         if !mgr.running() {
@@ -3883,11 +4246,17 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         }
         if std::time::Instant::now() > deadline {
             let tail = mgr.log_tail(20);
-            return Err(format!("socks port {} not ready in 8s. core.log tail:\n{tail}", ports.socks5));
+            return Err(format!("SOCKS 端口 {} 在 8 秒内未就绪。core.log 尾巴：\n{tail}", ports.socks5));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     *app.core.lock().await = Some(mgr);
+    {
+        // 核心成功起来：记运行意图与启动时刻（崩溃自动重启与稳定判定用）
+        let mut cc = app.core_crash.lock().await;
+        cc.intent = true;
+        cc.started_at = Some(std::time::Instant::now());
+    }
     // 流量采集源：Xray 家族（含 TUN 链式，流量经 Xray socks 入站）走 StatsService；sing-box 家族走 clash_api
     if singbox_family {
         traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT, node_tags.clone()).await;
@@ -3897,7 +4266,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     if tun_enabled {
         restore_stage_if_active(app, "核心已起，正在开启 TUN…").await;
         // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试
-        let _ = start_tun_chain(app, &candidates, &setting, &ports, &rules, &ext_outbounds, auto, 60).await;
+        let _ = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group: auto, obs_cap_secs: 60 }).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -3985,6 +4354,13 @@ async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
         c.stop().await;
     }
     stop_juicity_clients(app).await;
+    // 停核心即清运行意图：看门狗崩溃重启只认异常退出，不认主动停核
+    // （内部重启流程随后 start 成功会重新置位）
+    {
+        let mut cc = app.core_crash.lock().await;
+        cc.intent = false;
+        cc.started_at = None;
+    }
     // 流量：本次运行量并入历史总量落盘
     app.traffic.lock().await.merge_and_clear();
     log(app, "core stopped".into()).await;
@@ -3998,6 +4374,8 @@ async fn post_core(AxState(app): AxState<Shared>) -> Response {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
         return fail("在线更新安装中，核心将在新守护起来后自动恢复");
     }
+    // 手动启动重置崩溃熔断计数（熔断后靠手动启动恢复自动重启资格）
+    app.core_crash.lock().await.deaths.clear();
     // 手动启动核心即解除自动恢复抑制：标记带手动停核心快照时，先按快照回写
     // TUN/网关/系统代理偏好再整轮恢复（核心开关关→开 = 重启，TUN 随之回来）；
     // rescue 标记不带快照，只清标记，TUN 仍需用户手动开启。
@@ -4247,17 +4625,19 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
 async fn get_speedtest_status(AxState(app): AxState<Shared>) -> Response {
     let (sp, reset) = {
         let mut sp = app.speedtest.lock().await;
-        // 看门狗：running 超过 30 分钟预算视为卡死，自动复位（Drop 守卫之外的兜底）
-        let reset = sp.running && sp.started_at > 0 && now_secs() - sp.started_at > 1800;
+        // 看门狗：running 超过预算视为卡死自动复位；预算按节点数估（4 并发×8 秒/节点+10 分钟余量），
+        // 固定 30 分钟会在 1000 节点全超时时误复位并放行第二轮并发
+        let budget = (sp.total as i64 * 8 / 4 + 600).max(1800);
+        let reset = sp.running && sp.started_at > 0 && now_secs() - sp.started_at > budget;
         if reset {
             sp.running = false;
             sp.finished_at = now_secs();
-            sp.last_error = "测速超过 30 分钟未结束，已自动复位".into();
+            sp.last_error = "测速超过预算时间未结束，已自动复位".into();
         }
         (sp.clone(), reset)
     };
     if reset {
-        log(&app, "真测速状态看门狗：running 超过 30 分钟，已自动复位".into()).await;
+        log(&app, "真测速状态看门狗：running 超过预算时间，已自动复位".into()).await;
     }
     ok(json!({
         "running": sp.running, "done": sp.done, "total": sp.total,
@@ -4328,7 +4708,7 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
         let locs: Vec<String> = if let Ok(si) = q.sub.parse::<usize>() {
             match st.subscriptions.get(si.wrapping_sub(1)) {
                 Some(s) => (1..=s.servers.len()).map(|i| format!("sub:{si}:{i}")).collect(),
-                None => return fail("subscription not found"),
+                None => return fail("订阅不存在"),
             }
         } else if q.all == "1" {
             let mut v: Vec<String> = (1..=st.servers.len()).map(|i| format!("server:{i}")).collect();
@@ -4339,26 +4719,65 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
         } else if !q.locator.is_empty() {
             vec![q.locator.clone()]
         } else {
-            return fail("locator or all=1 required");
+            return fail("需要指定节点或选择全部测速");
         };
         let targets: Vec<(String, hapfq_core::Node)> = locs.into_iter().filter_map(|l| st.resolve(&l).ok().map(|n| (l, n))).collect();
         (targets, st.setting.clone())
     };
     let mut results = Vec::new();
     if method == "tcp" {
-        // 先测后写：测速期间不占状态锁；回写前按身份复核，节点被换掉的结果丢弃
-        let mut raw: Vec<(String, String, String)> = Vec::new();
-        for (loc, node) in &targets {
-            // Juicity 是 QUIC/UDP 协议，TCP 握手测不出连通性：标记 udp，以真测速为准
-            let lat = if node.protocol == Protocol::Juicity {
-                "udp".to_string()
-            } else {
-                match hapfq_core::speedtest::tcping(node, Duration::from_secs(5)).await {
-                    Ok(d) => format!("{}ms", d.as_millis()),
-                    Err(_) => "timeout".to_string(),
+        // 与真测速共用 running 标志：双标签页/与真测速并发全测会叠加临时负载与回写竞态
+        {
+            let mut sp = app.speedtest.lock().await;
+            if sp.running {
+                return fail("测速进行中，请等本轮完成后再测");
+            }
+            sp.running = true;
+            sp.done = 0;
+            sp.total = targets.len();
+            sp.started_at = now_secs();
+            sp.source = "tcp".into();
+        }
+        struct TcpGuard(Shared);
+        impl Drop for TcpGuard {
+            fn drop(&mut self) {
+                let app = self.0.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut sp = app.speedtest.lock().await;
+                        sp.running = false;
+                        sp.done = sp.total;
+                        sp.finished_at = now_secs();
+                    });
                 }
-            };
-            raw.push((loc.clone(), node.identity_key(), lat));
+            }
+        }
+        let _tcp_guard = TcpGuard(app.clone());
+        // 先测后写：测速期间不占状态锁；回写前按身份复核，节点被换掉的结果丢弃。
+        // 并发 16 路（串行时 500 节点全超时要 42 分钟且请求全程挂起）
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(hapfq_core::speedtest::TCPING_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for (loc, node) in targets {
+            let sem = std::sync::Arc::clone(&sem);
+            set.spawn(async move {
+                let _permit = sem.acquire().await.ok();
+                // Juicity 是 QUIC/UDP 协议，TCP 握手测不出连通性：标记 udp，以真测速为准
+                let lat = if node.protocol == Protocol::Juicity {
+                    "udp".to_string()
+                } else {
+                    match hapfq_core::speedtest::tcping(&node, Duration::from_secs(5)).await {
+                        Ok(d) => format!("{}ms", d.as_millis()),
+                        Err(_) => "timeout".to_string(),
+                    }
+                };
+                (loc, node.identity_key(), lat)
+            });
+        }
+        let mut raw: Vec<(String, String, String)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                raw.push(item);
+            }
         }
         let mut st = app.state.lock().await;
         for (loc, identity, lat) in raw {
@@ -4386,6 +4805,9 @@ async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
 async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     // DNS hosts 保存前校验：写错的行号直接报给页面，不落盘坏数据
     if let Err(e) = s.dns_hosts_entries() {
         return fail(e);
@@ -4421,6 +4843,9 @@ fn port_free(port: u16) -> bool {
 }
 
 async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     if let Err(e) = p.validate() {
         return fail(e);
     }
@@ -4520,8 +4945,13 @@ fn read_meta(name: &str) -> Value {
 }
 
 fn write_meta(name: &str, v: &Value) {
-    let _ = std::fs::create_dir_all(data_dir());
-    let _ = std::fs::write(data_dir().join(name), serde_json::to_string(v).unwrap_or_default());
+    // tmp+rename 原子写：恢复意图在停机路径写，断电撕裂会让意图 JSON 损坏
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let tmp = dir.join(format!("{name}.tmp-hapfq"));
+    if std::fs::write(&tmp, serde_json::to_string(v).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
 }
 
 /// 多镜像测速缓存（10 分钟有效；key 为归一后的镜像串，列表变更自动失效）
@@ -4634,11 +5064,17 @@ fn null_dev() -> &'static str {
 
 /// 测速全部镜像并写缓存（并发逐个测，互不阻塞）；返回排序后的镜像列表。
 async fn probe_mirrors_now(app: &Shared, mirrors: &[String]) -> Vec<MirrorProbe> {
+    // 并发封顶 8：镜像粘贴多少个都不 spawn 等量 curl 进程
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut handles = Vec::new();
     for m in mirrors {
         let app2 = app.clone();
         let m2 = m.clone();
-        handles.push(tokio::spawn(async move { probe_one_mirror(&app2, &m2).await }));
+        let sem2 = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem2.acquire().await.ok();
+            probe_one_mirror(&app2, &m2).await
+        }));
     }
     let mut probes = Vec::new();
     for h in handles {
@@ -4762,7 +5198,8 @@ fn parse_last_content_length(headers: &str) -> Option<u64> {
     let mut found = None;
     for line in headers.lines() {
         let t = line.trim();
-        if t.len() > 15 && t[..15].eq_ignore_ascii_case("content-length:") {
+        // 镜像可能返回含多字节 UTF-8 的头行：固定字节切片会 panic，改安全取片
+        if t.len() > 15 && t.get(..15).is_some_and(|h| h.eq_ignore_ascii_case("content-length:")) {
             if let Ok(n) = t[15..].trim().parse::<u64>() {
                 found = Some(n);
             }
@@ -4933,7 +5370,7 @@ async fn download_file_resumable(
                 args.push(cand_url.clone());
                 let err_out = std::fs::File::create(&err_file).ok();
                 let mut cmd = tokio::process::Command::new(&args[0]);
-                cmd.args(&args[1..]).stdout(std::process::Stdio::null());
+                cmd.args(&args[1..]).stdout(std::process::Stdio::null()).kill_on_drop(true);
                 if let Some(f) = err_out {
                     cmd.stderr(std::process::Stdio::from(f));
                 }
@@ -4951,7 +5388,11 @@ async fn download_file_resumable(
                     match child.try_wait() {
                         Ok(Some(st)) => break Ok(st.code().unwrap_or(-1)),
                         Ok(None) => {}
-                        Err(e) => break Err(format!("等待 curl 失败: {e}")),
+                        Err(e) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break Err(format!("等待 curl 失败: {e}"));
+                        }
                     }
                     let size = file_size(&tmp);
                     if size != last_sent {
@@ -5289,9 +5730,18 @@ async fn gfwlist_auto_update_loop(app: Shared) {
             }
         };
         if due {
-            match update_gfwlist(&app, true).await {
-                Ok((n, _, _, _)) => log(&app, format!("auto-update GFWList: {n} domains")).await,
-                Err(e) => log(&app, format!("auto-update GFWList failed: {e}")).await,
+            // 失败退避 1 小时（与订阅自动更新同理，防故障源每分钟重试刷日志）
+            let last_fail = read_meta("gfwlist-meta.json").get("lastFailAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            if now_secs() - last_fail >= 3600 {
+                match update_gfwlist(&app, true).await {
+                    Ok((n, _, _, _)) => log(&app, format!("auto-update GFWList: {n} domains")).await,
+                    Err(e) => {
+                        let mut meta = read_meta("gfwlist-meta.json");
+                        meta["lastFailAt"] = json!(now_secs());
+                        write_meta("gfwlist-meta.json", &meta);
+                        log(&app, format!("auto-update GFWList failed: {e}（1 小时后重试）")).await;
+                    }
+                }
             }
         }
     }
@@ -5598,7 +6048,9 @@ async fn run_geo_update(app: Shared) {
         let mut st = app.geo_update.lock().await;
         st.phase = "installing".into();
     }
-    // 阶段四：备份 + staged 原子替换；中途失败回滚已替换的文件
+    // 阶段四：备份 + staged 原子替换；中途失败回滚已替换的文件。
+    // 替换段持 core_op_lock：并发 start_core 不会读到替换中间态（阶段五重启在锁外走 start_core）
+    let _geo_op = app.core_op_lock.lock().await;
     let mut replaced: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for (name, _, is_srs) in jobs {
         let src = dl_dir.join(name);
@@ -5612,6 +6064,7 @@ async fn run_geo_update(app: Shared) {
             }
         }
     }
+    drop(_geo_op);
     // 阶段五：重启核心让新数据生效；重启失败回滚全部文件并再重启一次
     if core_running(&app).await {
         if let Err(e) = start_core(&app).await {
@@ -6138,7 +6591,7 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
         args.push("-o".into());
         args.push(part.to_string_lossy().to_string());
         args.push(dl_url.to_string());
-        let child = tokio::process::Command::new("curl").args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn();
+        let child = tokio::process::Command::new("curl").args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -6162,6 +6615,8 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
                 Err(e) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                     last_err = format!("{label}: {e}");
                     break None;
                 }
@@ -6521,7 +6976,8 @@ const RESTART_INTENT_TTL_SECS: i64 = 1800;
 
 /// 恢复意图是否过期（纯函数）。
 fn intent_expired(at: i64, now: i64) -> bool {
-    now - at > RESTART_INTENT_TTL_SECS
+    // at 在未来（时钟回拨写出的意图）视为无效：校正后真实年龄可能已远超 TTL
+    at > now + 300 || now - at > RESTART_INTENT_TTL_SECS
 }
 
 /// 自动恢复抑制标记：rescue 紧急恢复、手动停核心时写入。标记存在即抑制
@@ -7158,8 +7614,13 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
 }
 
 /// 下载并安装最新 sing-box（复用 install_singbox_from_tar）。
+/// 校验：与钉值版本相同时验钉值；更新版本验 GitHub API 资产 digest；
+/// API 没给 digest 时记日志并维持解压+version 校验（不静默降级为不校验）。
 async fn update_singbox_binary(app: &Shared) -> Result<String, String> {
-    let tag = latest_github_tag(app, "SagerNet/sing-box").await.ok_or("查不到 sing-box 最新版（GitHub API 不可达）")?;
+    let release_text = fetch_text_via_attempts(app, "https://api.github.com/repos/SagerNet/sing-box/releases/latest").await
+        .map_err(|_| "查不到 sing-box 最新版（GitHub API 不可达）".to_string())?;
+    let release: Value = serde_json::from_str(&release_text).map_err(|_| "查不到 sing-box 最新版（GitHub API 响应无法解析）".to_string())?;
+    let tag = release.get("tag_name").and_then(|v| v.as_str()).ok_or("查不到 sing-box 最新版（GitHub API 无 tag_name）")?.to_string();
     let platform = singbox_platform().ok_or_else(|| format!("当前平台（{}/{}）没有预置的 sing-box 资产", std::env::consts::OS, std::env::consts::ARCH))?;
     let ver = tag.trim_start_matches('v');
     let asset = format!("sing-box-{ver}-{platform}.{}", if cfg!(target_os = "windows") { "zip" } else { "tar.gz" });
@@ -7168,6 +7629,30 @@ async fn update_singbox_binary(app: &Shared) -> Result<String, String> {
     let _ = std::fs::create_dir_all(&dl_dir);
     let tar_path = dl_dir.join(&asset);
     download_file(app, &url, &tar_path, 600).await?;
+    // 校验下载包：钉值优先，其次 API digest（verify_asset 含大小兜底）
+    if tag == SINGBOX_TAG {
+        if let Err(e) = verify_pinned_asset(&tar_path, SINGBOX_SHA256, &asset) {
+            let _ = std::fs::remove_file(&tar_path);
+            return Err(format!("sing-box 下载包校验失败: {e}"));
+        }
+    } else {
+        let assets = parse_release_assets(&release);
+        match assets.iter().find(|a| a.name == asset) {
+            Some(meta) => {
+                let bytes = std::fs::read(&tar_path).map_err(|e| format!("读取 sing-box 包失败: {e}"))?;
+                if let Err(e) = verify_asset(bytes.len() as u64, &hapfq_core::selfupdate::sha256_hex(&bytes), meta) {
+                    let _ = std::fs::remove_file(&tar_path);
+                    return Err(format!("sing-box 下载包校验失败: {e}"));
+                }
+                if meta.digest.is_none() {
+                    log(app, "sing-box 官方资产未提供 SHA-256 digest，已按文件大小校验并继续解压校验".into()).await;
+                }
+            }
+            None => {
+                log(app, "sing-box 官方资产元数据里没有本平台资产，维持解压+version 校验".into()).await;
+            }
+        }
+    }
     let target = data_dir().join(core_bin_name("sing-box"));
     install_singbox_from_tar(app, &tar_path, ver, platform, &target, "可手动下载后把 sing-box 放到数据目录").await?;
     let _ = std::fs::remove_dir_all(&dl_dir);
@@ -7201,6 +7686,15 @@ async fn post_core_update(AxState(app): AxState<Shared>, Json(b): Json<CoreUpdat
     if !matches!(b.core.as_str(), "xray" | "sing-box") {
         return fail("core 应为 xray 或 sing-box");
     }
+    // 更新全程立忙碌标志：看门狗核心不在册恢复见此让路，防下载窗口抢跑用旧二进制起核
+    struct CoreUpdateBusyGuard(Shared);
+    impl Drop for CoreUpdateBusyGuard {
+        fn drop(&mut self) {
+            self.0.core_update_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    app.core_update_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _busy = CoreUpdateBusyGuard(app.clone());
     let was_running = core_running(&app).await;
     if was_running {
         // 先停后换：运行中的二进制不能原地覆盖；保留 TUN 开关，换完按原状态重启
@@ -7277,7 +7771,7 @@ async fn post_outbound(AxState(app): AxState<Shared>, Json(g): Json<OutboundGrou
     }
     let mut st = app.state.lock().await;
     if st.outbounds.iter().any(|o| o.name == g.name) {
-        return fail(format!("outbound {} already exists", g.name));
+        return fail(format!("出口 {} 已存在", g.name));
     }
     st.outbounds.push(g);
     let _ = save_state(&st);
@@ -7315,6 +7809,26 @@ struct SubscriptionBody {
 /// 更新一条订阅：拉取 -> 解析 -> 替换节点；连接中的节点按 (name,address,port,protocol)
 /// 在新列表中找回并修正 locator，找不到则断开连接并停核；核心在跑且节点还在则以新参数重载。
 async fn update_subscription(app: &Shared, address: &str) -> Result<usize, String> {
+    // per-订阅互斥：手动与定时并发更新同一订阅只跑一轮，后到者直接报错不双写
+    {
+        let mut set = app.sub_inflight.lock().await;
+        if !set.insert(address.to_string()) {
+            return Err("该订阅正在更新中，请稍后再试".into());
+        }
+    }
+    struct SubInflightGuard(Shared, String);
+    impl Drop for SubInflightGuard {
+        fn drop(&mut self) {
+            let app = self.0.clone();
+            let addr = std::mem::take(&mut self.1);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    app.sub_inflight.lock().await.remove(&addr);
+                });
+            }
+        }
+    }
+    let _guard = SubInflightGuard(app.clone(), address.to_string());
     let (body, userinfo) = fetch_subscription_routed(app, address).await?;
     let (nodes, skipped) = parse_subscription_report(&body, address);
     if nodes.is_empty() {
@@ -7518,9 +8032,105 @@ fn tun_display_running(helper_running: bool, tun_native: bool, core_alive: bool)
 
 /// 核心存活巡检（5 秒）：核心运行中死亡时自动停 TUN、关系统代理、关 TUN 开关，
 /// 避免 TUN 继续捕获流量转发到死端口造成全机黑洞；残留 TUN（核心不在册）同样清理
+/// 核心异常退出统一处置：停 TUN/网关恢复路由、回滚系统代理防断网；
+/// 未熔断时保留 TUN/网关/系统代理偏好与运行意图，看门狗核心不在册分支
+/// 随即整轮自动重启；10 分钟内崩溃达上限熔断——清偏好停重启，防崩溃
+/// 风暴反复起停 TUN 抖动全机路由（手动启动核心重置计数）。
+async fn handle_core_death(app: &Shared, what: &str) {
+    stop_juicity_clients(app).await;
+    let _ = helper_call(helper::stop).await;
+    *app.tun_native.lock().await = false;
+    app.gateway.lock().await.active = false;
+    let (deaths, tripped) = {
+        let mut cc = app.core_crash.lock().await;
+        cc.started_at = None;
+        let n = crash_record_death(&mut cc.deaths, std::time::Instant::now());
+        (n, crash_breaker_tripped(n))
+    };
+    if tripped {
+        {
+            let mut st = app.state.lock().await;
+            if st.tun_enabled || st.gateway_enabled {
+                st.tun_enabled = false;
+                st.gateway_enabled = false;
+                let _ = save_state(&st);
+            }
+        }
+        *app.sysproxy_restore_mode.lock().await = None;
+        app.core_crash.lock().await.intent = false;
+        log(app, format!("{what}已退出（异常）：10 分钟内崩溃 {deaths} 次，已熔断自动重启并关闭 TUN/网关（请看核心日志找原因，手动启动核心可重置）")).await;
+    } else {
+        // 系统代理证据转入待恢复模式：OS 侧马上回滚防断网，偏好证据保留给整轮恢复
+        {
+            let st = app.state.lock().await;
+            if st.sys_proxy_on {
+                *app.sysproxy_restore_mode.lock().await = Some(st.sys_proxy_mode.clone());
+            }
+        }
+        log(app, format!("{what}已退出（异常）：保留 TUN/系统代理偏好，看门狗将自动重启（10 分钟内第 {deaths} 次崩溃）")).await;
+    }
+    tun_retry_reset(app).await;
+    rollback_sysproxy_if_down(app).await;
+}
+
+/// 常驻 loop 监督：loop panic 后记录日志并重启该 loop（原裸 spawn 时 loop 死亡
+/// 无人知晓，看门狗死亡 = 核心/TUN 残留无人清理的黑洞风险）。
+fn spawn_supervised<F, Fut>(name: &'static str, app: Shared, f: F)
+where
+    F: Fn(Shared) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        loop {
+            if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let handle = tokio::spawn(f(app.clone()));
+            match handle.await {
+                Ok(()) => {
+                    if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    log(&app, format!("后台任务「{name}」意外结束，1 秒后重启")).await;
+                }
+                Err(e) => {
+                    log(&app, format!("后台任务「{name}」异常退出（{e}），1 秒后重启")).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
 async fn core_watchdog_loop(app: Shared) {
+    // 休眠唤醒检测基准：墙钟 vs 单调时钟（休眠期单调时钟不走、墙钟照走）
+    let mut last_wall = now_secs();
+    let mut last_mono = std::time::Instant::now();
+    let mut last_sysproxy_check = std::time::Instant::now() - Duration::from_secs(120);
+    let mut wake_pending = false;
+    // 核心假死探测：进程活着但 socks 端口不响应（休眠唤醒/网络切换后常见），
+    // 每 60 秒 TCP 连一次 socks，连续 3 次失败按核心死亡处置自动重启
+    let mut last_socks_probe = std::time::Instant::now() - Duration::from_secs(120);
+    let mut socks_fail_streak: u32 = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        {
+            let wall = now_secs();
+            let mono = std::time::Instant::now();
+            if wake_detected(wall - last_wall, mono.duration_since(last_mono).as_secs()) {
+                log(&app, format!("检测到系统休眠唤醒（墙钟跳变 {} 秒）：执行对账（系统代理读回、TUN 流量复查、网关重绑）", wall - last_wall)).await;
+                wake_pending = true;
+                // 网关 DNS 中继绑在旧局域网 IP 上：强制下轮对账重绑（helper 侧同 IP 幂等）
+                let mut gw = app.gateway.lock().await;
+                gw.active = false;
+                gw.last_attempt = 0;
+            }
+            last_wall = wall;
+            last_mono = mono;
+        }
         if *app.starting.lock().await > 0 {
             continue;
         }
@@ -7532,56 +8142,71 @@ async fn core_watchdog_loop(app: Shared) {
                 None => (false, false),
             }
         };
-        // Juicity 链式客户端死亡：链式出口已断，按核心死亡同等语义清理
-        let juicity_dead = {
-            let mut js = app.juicity.lock().await;
-            !js.is_empty() && js.iter_mut().any(|p| !p.running())
-        };
-        if juicity_dead && (core_present || *app.tun_native.lock().await) {
-            log(&app, "juicity 链式客户端已退出（异常）：自动停核心、停 TUN、关系统代理".into()).await;
-            if let Some(mut c) = app.core.lock().await.take() {
-                c.stop().await;
+        // 核心稳定运行满 5 分钟：崩溃计数清零（偶发崩溃不累积熔断）
+        if core_alive {
+            let mut cc = app.core_crash.lock().await;
+            if crash_history_expired(cc.started_at, std::time::Instant::now()) {
+                cc.deaths.clear();
             }
-            stop_juicity_clients(&app).await;
-            let _ = helper_call(helper::stop).await;
-            *app.tun_native.lock().await = false;
-            app.gateway.lock().await.active = false;
-            {
-                let mut st = app.state.lock().await;
-                if st.tun_enabled || st.gateway_enabled {
-                    st.tun_enabled = false;
-                    st.gateway_enabled = false;
-                    let _ = save_state(&st);
-                }
-            }
-            tun_retry_reset(&app).await;
-            rollback_sysproxy_if_down(&app).await;
-            continue;
         }
-        if should_cleanup_dead_core(core_present, core_alive, false) {
-            let _ = app.core.lock().await.take();
-            stop_juicity_clients(&app).await;
-            log(&app, "核心进程已退出（异常）：自动停 TUN、关系统代理".into()).await;
-            let _ = helper_call(helper::stop).await;
-            *app.tun_native.lock().await = false;
-            app.gateway.lock().await.active = false;
-            {
-                let mut st = app.state.lock().await;
-                if st.tun_enabled || st.gateway_enabled {
-                    st.tun_enabled = false;
-                    st.gateway_enabled = false;
-                    let _ = save_state(&st);
+        // 死亡清理持 core_op_lock（try_lock，拿不到说明启停进行中，本轮跳过）：
+        // 防清理分支在用户重启窗口内 take() 摘掉刚起的新核心
+        let death_guard = app.core_op_lock.try_lock().ok();
+        if death_guard.is_some() {
+            // Juicity 链式客户端死亡：链式出口已断，按核心死亡同等语义处置（自动重启整轮）
+            let juicity_dead = {
+                let mut js = app.juicity.lock().await;
+                !js.is_empty() && js.iter_mut().any(|p| !p.running())
+            };
+            if juicity_dead && (core_present || *app.tun_native.lock().await) {
+                if let Some(mut c) = app.core.lock().await.take() {
+                    c.stop().await;
                 }
+                handle_core_death(&app, "juicity 链式客户端").await;
+                continue;
             }
-            tun_retry_reset(&app).await;
-            rollback_sysproxy_if_down(&app).await;
-            continue;
+            if should_cleanup_dead_core(core_present, core_alive, false) {
+                let _ = app.core.lock().await.take();
+                handle_core_death(&app, "核心进程").await;
+                continue;
+            }
+            // 核心假死：进程活着但 socks 端口连续 3 次（60 秒一轮）连不上，按死亡处置
+            let native_now = *app.tun_native.lock().await;
+            if (core_alive || native_now) && last_socks_probe.elapsed() >= Duration::from_secs(60) {
+                last_socks_probe = std::time::Instant::now();
+                let socks_port = app.state.lock().await.ports.socks5;
+                let probe = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", socks_port))).await;
+                if matches!(probe, Ok(Ok(_))) {
+                    socks_fail_streak = 0;
+                } else {
+                    socks_fail_streak += 1;
+                    log(&app, format!("核心假死探测：socks 端口 {socks_port} 第 {socks_fail_streak} 次连不上")).await;
+                    if socks_fail_streak >= 3 {
+                        socks_fail_streak = 0;
+                        if let Some(mut c) = app.core.lock().await.take() {
+                            c.stop().await;
+                        }
+                        handle_core_death(&app, "核心进程（假死）").await;
+                        continue;
+                    }
+                }
+            } else if !core_alive && !native_now {
+                socks_fail_streak = 0;
+            }
         }
+        drop(death_guard);
         // 原生 TUN 的 sing-box 死亡 / 残留 TUN（helper 在跑但核心不在册）
         let mut helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
         if helper_running {
             let native = *app.tun_native.lock().await;
             let core_present = app.core.lock().await.is_some();
+            // 原生 TUN 稳定运行满 5 分钟同样清崩溃计数
+            if native {
+                let mut cc = app.core_crash.lock().await;
+                if crash_history_expired(cc.started_at, std::time::Instant::now()) {
+                    cc.deaths.clear();
+                }
+            }
             if !native && !core_present && *app.starting.lock().await == 0 {
                 log(&app, "检测到残留 TUN（核心未运行）：自动停止".into()).await;
                 let _ = helper_call(helper::stop).await;
@@ -7590,7 +8215,26 @@ async fn core_watchdog_loop(app: Shared) {
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;
             app.gateway.lock().await.active = false;
-            if auto_restore_suppressed() {
+            // 原生 TUN sing-box 死亡同样计入崩溃熔断：反复起停抖动路由时熔断停重试
+            let (deaths, tripped) = {
+                let mut cc = app.core_crash.lock().await;
+                cc.started_at = None;
+                let n = crash_record_death(&mut cc.deaths, std::time::Instant::now());
+                (n, crash_breaker_tripped(n))
+            };
+            if tripped && !auto_restore_suppressed() {
+                {
+                    let mut st = app.state.lock().await;
+                    if st.tun_enabled || st.gateway_enabled {
+                        st.tun_enabled = false;
+                        st.gateway_enabled = false;
+                        let _ = save_state(&st);
+                    }
+                }
+                app.core_crash.lock().await.intent = false;
+                log(&app, format!("TUN sing-box 已退出（异常）：10 分钟内崩溃 {deaths} 次，已熔断自动重试并关闭 TUN/网关（请看核心日志找原因，手动启动核心可重置）")).await;
+                rollback_sysproxy_if_down(&app).await;
+            } else if auto_restore_suppressed() {
                 // rescue 刚停掉 TUN：抑制标记在有效期内，看门狗不许把 TUN 带回来
                 // （原生 TUN 模式下 rescue 停 helper 后本分支否则会整轮重启核心复活 TUN）
                 log(&app, "TUN sing-box 已退出：存在自动恢复抑制标记（rescue），不自动重试（手动启动核心后恢复正常）".into()).await;
@@ -7636,8 +8280,9 @@ async fn core_watchdog_loop(app: Shared) {
             let sys_pref_now = sys_state_now || pending_mode.is_some();
             let sys_mode_now = pending_mode.unwrap_or(sys_mode_now);
             let restoring_now = app.restoring.lock().await.is_some();
-            let installing_now = app.selfupdate.lock().await.phase == UpdatePhase::Installing;
-            if core_absent_watchdog_should_restore(core_present_now, native_now, tun_pref_now, sys_pref_now, auto_restore_suppressed(), restoring_now, installing_now) {
+            let installing_now = app.selfupdate.lock().await.phase == UpdatePhase::Installing || app.core_update_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let core_intent_now = app.core_crash.lock().await.intent;
+            if core_absent_watchdog_should_restore(core_present_now, native_now, tun_pref_now, sys_pref_now, core_intent_now, auto_restore_suppressed(), restoring_now, installing_now) {
                 let (attempts, last) = {
                     let rt = app.tun_retry.lock().await;
                     (rt.attempts, rt.last)
@@ -7646,7 +8291,8 @@ async fn core_watchdog_loop(app: Shared) {
                     let what = match (tun_pref_now, sys_pref_now) {
                         (true, true) => "TUN 与系统代理",
                         (true, false) => "TUN",
-                        _ => "系统代理",
+                        (false, true) => "系统代理",
+                        _ => "核心运行意图",
                     };
                     let begin = format!("看门狗恢复：核心未运行但{what}偏好开着，整轮恢复（第 {} 次）", attempts + 1);
                     match run_restore(&app, sys_pref_now, &sys_mode_now, begin).await {
@@ -7750,6 +8396,44 @@ async fn core_watchdog_loop(app: Shared) {
                 tun_retry_reset(&app).await;
             }
         }
+        // 唤醒后 TUN 流量复查：TUN 进程活着不等于路由还通（合盖期间网络已换）。
+        // 探测不通就停 TUN 交给既有重试分支重建（链式走 TUN-only、原生走整轮）。
+        if wake_pending {
+            wake_pending = false;
+            let tun_pref = app.state.lock().await.tun_enabled;
+            if helper_running && tun_pref {
+                let probe_url = app.state.lock().await.setting.node_probe_url.clone();
+                if hapfq_core::speedtest::probe_tun_traffic(&probe_url, Duration::from_secs(6)).await {
+                    log(&app, "唤醒对账：TUN 流量探测通过".into()).await;
+                } else {
+                    log(&app, "唤醒对账：TUN 流量探测不通，停 TUN 交看门狗重建".into()).await;
+                    let _ = helper_call(helper::stop).await;
+                    *app.tun_native.lock().await = false;
+                    app.gateway.lock().await.active = false;
+                    tun_retry_reset(&app).await;
+                }
+            }
+        }
+        // 系统代理读回对账（60 秒一轮，唤醒后立即）：偏好开但 OS 设置被系统/
+        // 网络切换清掉时自动重开；别家代理占着不抢（读回 External 不动作）。
+        if last_sysproxy_check.elapsed() >= Duration::from_secs(60) {
+            last_sysproxy_check = std::time::Instant::now();
+            let (pref_on, mode, ports) = {
+                let st = app.state.lock().await;
+                (st.sys_proxy_on, st.sys_proxy_mode.clone(), st.ports.clone())
+            };
+            let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false) || *app.tun_native.lock().await;
+            if pref_on && core_alive && !helper_running && !auto_restore_suppressed() {
+                let readback = sysproxy_readback_state(&app).await;
+                if sysproxy_reconcile_should_reapply(pref_on, core_alive, helper_running, false, readback) {
+                    let mode = if mode == "rule" { "rule" } else { "global" };
+                    match set_system_proxy(true, mode, &ports).await {
+                        Ok(()) => log(&app, "系统代理对账：OS 设置已被清除，自动重新开启".into()).await,
+                        Err(e) => log(&app, format!("系统代理对账：重新开启失败: {e}")).await,
+                    }
+                }
+            }
+        }
         // 网关对账：偏好开、TUN 在跑、网关却没激活（helper 重启/恢复失败）时重试，
         // 60 秒节流防失败刷屏；helper 说网关已不在时同步记账
         {
@@ -7765,6 +8449,19 @@ async fn core_watchdog_loop(app: Shared) {
                 gateway_on_tun_up(&app).await;
             } else if active && !tun_running {
                 app.gateway.lock().await.active = false;
+            } else if active && tun_running && now_secs() - last_attempt >= 60 {
+                // 换网/DHCP 后 LAN IP 变化（无休眠事件）：DNS 中继还绑旧 IP，检测到变化重绑
+                if let Some(ip) = detect_lan_ipv4().await {
+                    let stored = app.gateway.lock().await.lan_ip.clone();
+                    if !stored.is_empty() && stored != ip.to_string() {
+                        log(&app, format!("网关对账：局域网 IP 已变化（{stored} -> {ip}），重绑网关 DNS")).await;
+                        app.gateway.lock().await.active = false;
+                        app.gateway.lock().await.last_attempt = 0;
+                        gateway_on_tun_up(&app).await;
+                    } else {
+                        app.gateway.lock().await.last_attempt = now_secs();
+                    }
+                }
             }
         }
     }
@@ -7872,10 +8569,20 @@ async fn subscription_auto_update_loop(app: Shared) {
             (enabled, interval_secs, due)
         };
         let _ = (enabled, interval_secs);
+        // 失败退避：故障订阅不再每分钟重试一轮多路线抓取（失败时刻记 meta，1 小时内跳过）
+        let mut attempts = read_meta("sub-auto-attempt.json");
         for addr in due {
+            let last_fail = attempts.get(&addr).and_then(|v| v.as_i64()).unwrap_or(0);
+            if now_secs() - last_fail < 3600 {
+                continue;
+            }
             match update_subscription(&app, &addr).await {
                 Ok(n) => log(&app, format!("auto-update subscription {addr}: {n} nodes")).await,
-                Err(e) => log(&app, format!("auto-update subscription {addr} failed: {e}")).await,
+                Err(e) => {
+                    attempts[&addr] = json!(now_secs());
+                    write_meta("sub-auto-attempt.json", &attempts);
+                    log(&app, format!("auto-update subscription {addr} failed: {e}（1 小时后重试）")).await;
+                }
             }
         }
     }
@@ -8251,6 +8958,9 @@ struct TunReq {
 }
 
 async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     if req.on && !helper_call(helper::installed).await.unwrap_or(false) {
         return fail("TUN 辅助服务未安装：先点「安装 TUN 辅助服务」");
     }
@@ -8398,7 +9108,7 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
     format!(
-        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks update task create failed: $LASTEXITCODE\" }}\r\n         try {{\r\n           $owner = $null\r\n           $exp = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1\r\n           if ($exp) {{ $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; if ($o.User) {{ $owner = if ($o.Domain) {{ \"$($o.Domain)\\$($o.User)\" }} else {{ $o.User }} }} }}\r\n           if ($owner) {{\r\n             $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\\wscript.exe'))\r\n             $vEsc = [System.Security.SecurityElement]::Escape((Join-Path '{workdir}' 'run-hidden.vbs'))\r\n             $uEsc = [System.Security.SecurityElement]::Escape($owner)\r\n             $lxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$wEsc</Command><Arguments>\"$vEsc\"</Arguments></Exec></Actions>`r`n</Task>\"\r\n             Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode\r\n             schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null\r\n           }}\r\n         }} catch {{ Write-Warning \"HapFQLaunch setup failed: $_\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
+        "$ErrorActionPreference='Stop'\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         foreach ($bin in @('hapfq-sing-box.exe','wintun.dll')) {{\r\n           icacls (Join-Path $dir $bin) /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' /grant 'Users:RX' | Out-Null\r\n           if ($LASTEXITCODE -ne 0) {{ throw \"icacls $bin failed: $LASTEXITCODE\" }}\r\n         }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks update task create failed: $LASTEXITCODE\" }}\r\n         try {{\r\n           $owner = $null\r\n           $exp = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1\r\n           if ($exp) {{ $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; if ($o.User) {{ $owner = if ($o.Domain) {{ \"$($o.Domain)\\$($o.User)\" }} else {{ $o.User }} }} }}\r\n           if ($owner) {{\r\n             $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\\wscript.exe'))\r\n             $vEsc = [System.Security.SecurityElement]::Escape((Join-Path '{workdir}' 'run-hidden.vbs'))\r\n             $uEsc = [System.Security.SecurityElement]::Escape($owner)\r\n             $lxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$wEsc</Command><Arguments>\"$vEsc\"</Arguments></Exec></Actions>`r`n</Task>\"\r\n             Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode\r\n             schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null\r\n           }}\r\n         }} catch {{ Write-Warning \"HapFQLaunch setup failed: $_\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
         exe = exe.display(),
         workdir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         singbox = singbox.display(),
@@ -8463,18 +9173,40 @@ async fn ensure_wintun(app: &Shared) -> Result<PathBuf, String> {
     let url = "https://www.wintun.net/builds/wintun-0.14.1.zip";
     let zip_path = data_dir().join("wintun-0.14.1.zip");
     download_file(app, url, &zip_path, 300).await?;
+    if let Err(e) = verify_file_sha256(&zip_path, WINTUN_SHA256) {
+        let _ = std::fs::remove_file(&zip_path);
+        return Err(format!("wintun 下载包校验失败: {e}，可手动下载 {url} 解压后把 wintun.dll 放到 {}", target.display()));
+    }
     let tmp_dir = data_dir().join(".wintun-dl");
     let _ = std::fs::create_dir_all(&tmp_dir);
     run_tool(&["tar", "-xf", &zip_path.to_string_lossy(), "-C", &tmp_dir.to_string_lossy()], Duration::from_secs(60)).await?;
     let src = tmp_dir.join("wintun").join("bin").join("amd64").join("wintun.dll");
     if !src.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!("wintun 解压后没找到 amd64 wintun.dll，可手动下载 {url} 解压后把 wintun.dll 放到 {}", target.display()));
     }
     std::fs::copy(&src, &target).map_err(|e| format!("wintun 安装失败: {e}"))?;
+    // 安装成功清下载残留（zip 与解压目录不常驻数据目录）
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::remove_file(&zip_path);
     Ok(target)
 }
 
 async fn post_tun_install(AxState(app): AxState<Shared>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
+    // 防重入：安装含下载+弹密码框+写系统目录，并发第二轮直接拒绝
+    if app.tun_install_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return fail("TUN 辅助服务正在安装中，请等本轮完成");
+    }
+    struct TunInstallGuard(Shared);
+    impl Drop for TunInstallGuard {
+        fn drop(&mut self) {
+            self.0.tun_install_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _guard = TunInstallGuard(app.clone());
     let result = install_helper(&app).await;
     set_install_step(&app, "").await;
     match result {
@@ -8723,7 +9455,7 @@ async fn run_cmd(args: &[String]) -> Result<String, String> {
 async fn run_cmd_timeout(args: &[String], timeout: Duration) -> Result<String, String> {
     // 无超时会挂死：osascript 管理员密码框没人点时 output() 永远等下去，
     // 曾经让「停止核心」请求永不返回、页面毫无反馈
-    let out = tokio::time::timeout(timeout, tokio::process::Command::new(&args[0]).args(&args[1..]).output())
+    let out = tokio::time::timeout(timeout, tokio::process::Command::new(&args[0]).kill_on_drop(true).args(&args[1..]).output())
         .await
         .map_err(|_| format!("命令超时（{} 秒未完成）: {}", timeout.as_secs(), args[0]))?
         .map_err(|e| e.to_string())?;
@@ -8827,6 +9559,75 @@ async fn get_sysproxy(AxState(app): AxState<Shared>) -> Response {
     ok(system_proxy_status(&app).await)
 }
 
+/// 系统代理 OS 读回三态：Ours=HapFQ 的设置在位；Off=系统代理关着；
+/// External=别家代理占着（不抢）；Unknown=读不到（不动作）。
+/// Linux 无系统代理读回实现，Ours/External 只在 macOS/Windows 构造。
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysproxyReadback {
+    Ours,
+    Off,
+    External,
+    Unknown,
+}
+
+async fn sysproxy_readback_state(app: &Shared) -> SysproxyReadback {
+    #[cfg(target_os = "windows")]
+    {
+        let ports = app.state.lock().await.ports.clone();
+        let enable_out = run_cmd(&["reg".into(), "query".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyEnable".into()]).await.unwrap_or_default();
+        let server_out = run_cmd(&["reg".into(), "query".into(), WIN_INET_KEY.into(), "/v".into(), "ProxyServer".into()]).await.unwrap_or_default();
+        if enable_out.is_empty() && server_out.is_empty() {
+            return SysproxyReadback::Unknown;
+        }
+        let (enabled, server) = parse_win_proxy(&enable_out, &server_out);
+        if win_proxy_mode(enabled, &server, &ports).is_some() {
+            return SysproxyReadback::Ours;
+        }
+        if enabled && !server.is_empty() {
+            return SysproxyReadback::External;
+        }
+        SysproxyReadback::Off
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let services = list_network_services().await.unwrap_or_default();
+        let Some(svc) = services.first() else { return SysproxyReadback::Unknown };
+        let ports = app.state.lock().await.ports.clone();
+        let field = |out: &str, k: &str| out.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string())).unwrap_or_default();
+        let ours = |out: &str, expected_port: u16| field(out, "Enabled:") == "Yes" && field(out, "Server:") == "127.0.0.1" && field(out, "Port:") == expected_port.to_string();
+        let socks = run_cmd(&["networksetup".into(), "-getsocksfirewallproxy".into(), svc.clone()]).await.unwrap_or_default();
+        let web = run_cmd(&["networksetup".into(), "-getwebproxy".into(), svc.clone()]).await.unwrap_or_default();
+        if socks.is_empty() && web.is_empty() {
+            return SysproxyReadback::Unknown;
+        }
+        if ours(&socks, ports.socks5) || ours(&web, ports.http_with_pac) {
+            return SysproxyReadback::Ours;
+        }
+        if field(&socks, "Enabled:") == "Yes" || field(&web, "Enabled:") == "Yes" {
+            return SysproxyReadback::External;
+        }
+        SysproxyReadback::Off
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = app;
+        SysproxyReadback::Unknown
+    }
+}
+
+/// 系统代理对账判定（纯函数）：偏好开、核心活、TUN 没接管、无抑制、OS 读回
+/// 为 Off（被系统/网络切换清掉）时重新开启；别家代理占着不抢，读不到不动。
+fn sysproxy_reconcile_should_reapply(pref_on: bool, core_alive: bool, tun_running: bool, suppressed: bool, readback: SysproxyReadback) -> bool {
+    pref_on && core_alive && !tun_running && !suppressed && readback == SysproxyReadback::Off
+}
+
+/// 休眠唤醒判定（纯函数）：墙钟跳变显著超过单调时钟流逝即判定刚唤醒
+/// （单调时钟在休眠期不走，墙钟照走；阈值 30 秒容忍 NTP 校时小步进）。
+fn wake_detected(wall_delta_secs: i64, mono_delta_secs: u64) -> bool {
+    wall_delta_secs > mono_delta_secs as i64 + 30
+}
+
 #[derive(Deserialize)]
 struct SysproxyBody {
     #[serde(default)]
@@ -8839,7 +9640,22 @@ struct SysproxyBody {
     mode: String,
 }
 
+/// 在线更新安装窗口门：安装中新守护将按意图回写偏好，窗口内的偏好类操作会被覆盖吞掉，
+/// 统一拒绝并明说（核心启停已有同门，这里补 TUN/连接/系统代理/端口/设置）。
+async fn installing_gate(app: &Shared) -> Option<Response> {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        Some(fail("在线更新安装中，请等新守护起来后再操作"))
+    } else {
+        None
+    }
+}
+
 async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
+    if let Some(r) = installing_gate(app).await {
+        return r;
+    }
+    // 系统代理操作全程串行：双标签页并发开关会把 OS 设置写成交错混合态
+    let _sp = app.sysproxy_op_lock.lock().await;
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         return fail(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
     }
@@ -8854,6 +9670,14 @@ async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
     let ports = app.state.lock().await.ports.clone();
     match set_system_proxy(on, mode, &ports).await {
         Ok(()) => {
+            // set 期间核心被停：立即回滚关代理，不留指向死端口的黑洞
+            if on && !core_running(app).await {
+                let _ = set_system_proxy(false, mode, &ports).await;
+                let mut st = app.state.lock().await;
+                st.sys_proxy_on = false;
+                let _ = save_state(&st);
+                return fail("开启期间核心已停止，系统代理已回滚关闭");
+            }
             {
                 let mut st = app.state.lock().await;
                 st.sys_proxy_on = on;
@@ -8892,6 +9716,7 @@ fn router(app: Shared) -> Router {
         .route("/api/version", get(get_version))
         .route("/api/account", get(get_account).post(post_account))
         .route("/api/login", post(post_login))
+        .route("/api/logout-all", post(post_logout_all))
         .route("/api/state", get(get_state))
         .route("/api/nodes", axum::routing::delete(delete_nodes))
         .route("/api/rename", axum::routing::put(put_rename))
@@ -9200,13 +10025,28 @@ async fn main() {
         if let Ok(rd) = std::fs::read_dir(&d) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with(".dl-tmp") {
+                if name.ends_with(".dl-tmp") || name.ends_with(".tmp-hapfq") || name == ".xray-new" || name == ".gfwlist-dl.txt" {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(d.join("rules")) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().ends_with(".dl-tmp") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
         let _ = std::fs::remove_dir_all(d.join(".geo-dl"));
         let _ = std::fs::remove_dir_all(d.join(".core-dl"));
+        // sing-box 续传分段过期清扫：7 天未更新视为放弃下载，删掉释放磁盘
+        let seg_dir = d.join(".singbox-dl").join("segs");
+        if let Ok(md) = std::fs::metadata(&seg_dir) {
+            let stale = md.modified().map(|t| t.elapsed().map(|e| e.as_secs() > 7 * 86400).unwrap_or(false)).unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_dir_all(d.join(".singbox-dl"));
+            }
+        }
     }
     // 0.2 迁移：旧版默认「不自动更新 + 间隔 0」视为未配置，启用自动更新（24h）
     if initial_state.setting.subscription_auto_update_interval_hour == 0 {
@@ -9231,6 +10071,12 @@ async fn main() {
         starting: Mutex::new(0),
         restoring: Mutex::new(None),
         core_op_lock: Mutex::new(()),
+        sysproxy_op_lock: Mutex::new(()),
+        shutting_down: std::sync::atomic::AtomicBool::new(false),
+        core_update_busy: std::sync::atomic::AtomicBool::new(false),
+        sub_inflight: Mutex::new(std::collections::HashSet::new()),
+        tun_install_busy: std::sync::atomic::AtomicBool::new(false),
+        core_crash: Mutex::new(CoreCrashState::default()),
         traffic: Mutex::new(TrafficState::load()),
         hist: Mutex::new(HistState::default()),
         gateway: Mutex::new(GatewayRuntimeState::default()),
@@ -9281,12 +10127,12 @@ async fn main() {
     // 桌面紧急恢复入口自检：在线更新时 root installer 写桌面会被 TCC 拒绝，守护（用户会话）补写
     let re = rescue_entry_status(&app).await;
     log(&app, format!("桌面紧急恢复入口自检: {}", re["status"].as_str().unwrap_or("?"))).await;
-    tokio::spawn(subscription_auto_update_loop(app.clone()));
-    tokio::spawn(gfwlist_auto_update_loop(app.clone()));
-    tokio::spawn(core_watchdog_loop(app.clone()));
-    tokio::spawn(traffic_loop(app.clone()));
-    tokio::spawn(auto_speedtest_loop(app.clone()));
-    tokio::spawn(app_update_loop(app.clone()));
+    spawn_supervised("订阅自动更新", app.clone(), subscription_auto_update_loop);
+    spawn_supervised("GFWList 自动更新", app.clone(), gfwlist_auto_update_loop);
+    spawn_supervised("核心看门狗", app.clone(), core_watchdog_loop);
+    spawn_supervised("流量统计", app.clone(), traffic_loop);
+    spawn_supervised("定时测速", app.clone(), auto_speedtest_loop);
+    spawn_supervised("版本检查", app.clone(), app_update_loop);
     // 守护重启恢复：bind 成功且对账完成后按重启前快照自动恢复（后台执行，不堵页面打开）
     tokio::spawn({
         let app2 = app.clone();
@@ -9297,6 +10143,8 @@ async fn main() {
             r.expect("serve failed");
         }
         _ = shutdown_signal() => {
+            // 先立停机标志让看门狗退出：停机窗口内看门狗复活核心/TUN 会留孤儿黑洞
+            app.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
             // 优雅停机：停核心/TUN/系统代理后再退出，升级 bootout 不再留孤儿。
             // 必须保留 TUN/网关偏好（stop_core(false)）：在线更新时 postinstall bootout 本守护，
             // SIGTERM 走到这里若清偏好，新守护的恢复意图再全也起不了 TUN（start_core 读偏好、
@@ -9615,21 +10463,131 @@ mod tests {
     }
 
     #[test]
+    fn wake_detection_and_sysproxy_reconcile() {
+        // 正常 5 秒节拍：不误报唤醒
+        assert!(!super::wake_detected(5, 5));
+        assert!(!super::wake_detected(6, 5));
+        // 合盖 10 分钟：墙钟走 600、单调只走 5
+        assert!(super::wake_detected(600, 5));
+        // NTP 小步进校时（墙钟多走 20 秒）：不误报
+        assert!(!super::wake_detected(25, 5));
+        // 墙钟回拨：不误报
+        assert!(!super::wake_detected(-3600, 5));
+        use super::SysproxyReadback::*;
+        // 偏好开+核心活+TUN 未接管+OS 已清 → 重开
+        assert!(super::sysproxy_reconcile_should_reapply(true, true, false, false, Off));
+        // 别家代理占着不抢；读不到不动；在位不动
+        assert!(!super::sysproxy_reconcile_should_reapply(true, true, false, false, External));
+        assert!(!super::sysproxy_reconcile_should_reapply(true, true, false, false, Unknown));
+        assert!(!super::sysproxy_reconcile_should_reapply(true, true, false, false, Ours));
+        // 偏好关/核心死/TUN 接管/抑制标记：都不重开
+        assert!(!super::sysproxy_reconcile_should_reapply(false, true, false, false, Off));
+        assert!(!super::sysproxy_reconcile_should_reapply(true, false, false, false, Off));
+        assert!(!super::sysproxy_reconcile_should_reapply(true, true, true, false, Off));
+        assert!(!super::sysproxy_reconcile_should_reapply(true, true, false, true, Off));
+    }
+
+    #[test]
+    fn subscription_private_host_detection() {
+        for u in [
+            "http://127.0.0.1:8080/sub",
+            "http://localhost/sub",
+            "https://nas.local/sub",
+            "http://192.168.1.5/sub",
+            "http://10.0.0.2/sub",
+            "http://172.16.0.1/sub",
+            "http://169.254.1.1/sub",
+            "http://100.64.0.1/sub",
+            "http://[::1]/sub",
+            "http://[fe80::1]/sub",
+            "http://[fd00::1]/sub",
+            "http://user:pass@192.168.0.9:8080/sub?x=1",
+        ] {
+            assert!(super::subscription_host_is_private(u), "{u} 应判私网");
+        }
+        for u in [
+            "https://example.com/sub",
+            "https://8.8.8.8/sub",
+            "https://172.32.0.1/sub",
+            "https://100.128.0.1/sub",
+            "https://[2606:4700:4700::1111]/sub",
+            "https://sub.example.co/sub",
+        ] {
+            assert!(!super::subscription_host_is_private(u), "{u} 不应判私网");
+        }
+    }
+
+    #[test]
+    fn pinned_sha256_tables_cover_all_platforms() {
+        // sing-box 钉值表必须覆盖 SINGBOX_TAG 的全部平台资产（升级 TAG 时同步更新）
+        let ver = super::SINGBOX_TAG.trim_start_matches('v');
+        for platform in ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"] {
+            let asset = format!("sing-box-{ver}-{platform}.tar.gz");
+            let h = super::pinned_sha256(super::SINGBOX_SHA256, &asset).unwrap_or_else(|| panic!("sing-box 钉值表缺 {asset}"));
+            assert_eq!(h.len(), 64, "{asset} 哈希长度应为 64");
+            assert!(h.chars().all(|c| c.is_ascii_hexdigit()), "{asset} 哈希应为十六进制");
+        }
+        let win = format!("sing-box-{ver}-windows-amd64.zip");
+        assert!(super::pinned_sha256(super::SINGBOX_SHA256, &win).is_some(), "sing-box 钉值表缺 {win}");
+        // juicity 钉值表覆盖全部平台
+        for platform in ["macos-arm64", "macos-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"] {
+            let asset = format!("juicity-{platform}.zip");
+            let h = super::pinned_sha256(super::JUICITY_SHA256, &asset).unwrap_or_else(|| panic!("juicity 钉值表缺 {asset}"));
+            assert_eq!(h.len(), 64);
+        }
+        assert_eq!(super::WINTUN_SHA256.len(), 64);
+        // 表内资产名与版本一致：TAG 升级后旧表会让本测试失败，强制同步
+        assert!(super::SINGBOX_SHA256.iter().all(|(n, _)| n.contains(ver)), "sing-box 钉值表资产名应含当前版本 {ver}");
+        // verify_file_sha256 行为：一致放行、不一致拒绝
+        let dir = std::env::temp_dir().join(format!("hapfq-sha-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("probe.bin");
+        std::fs::write(&f, b"abc").unwrap();
+        assert!(super::verify_file_sha256(&f, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_ok());
+        assert!(super::verify_file_sha256(&f, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_breaker_window_and_stable_reset() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut deaths = std::collections::VecDeque::new();
+        // 窗口内 5 次崩溃 → 熔断
+        for i in 0..5 {
+            let n = super::crash_record_death(&mut deaths, t0 + Duration::from_secs(i * 30));
+            assert_eq!(n, (i + 1) as usize);
+        }
+        assert!(super::crash_breaker_tripped(5));
+        assert!(!super::crash_breaker_tripped(4));
+        // 窗口外的旧崩溃被清掉：最后一次崩溃 10 分钟后再崩只剩 1 次
+        let n = super::crash_record_death(&mut deaths, t0 + Duration::from_secs(721));
+        assert_eq!(n, 1);
+        assert!(!super::crash_breaker_tripped(n));
+        // 稳定运行满 5 分钟 → 历史过期可清零
+        assert!(super::crash_history_expired(Some(t0), t0 + Duration::from_secs(300)));
+        assert!(!super::crash_history_expired(Some(t0), t0 + Duration::from_secs(299)));
+        assert!(!super::crash_history_expired(None, t0));
+    }
+
+    #[test]
     fn core_absent_watchdog_decisions() {
         // 核心不在册 + TUN 偏好开：整轮恢复（补 TUN 对账重试 core_alive 门控的坑）
-        assert!(super::core_absent_watchdog_should_restore(false, false, true, false, false, false, false));
+        assert!(super::core_absent_watchdog_should_restore(false, false, true, false, false, false, false, false));
         // 纯系统代理偏好开：同样整轮恢复
-        assert!(super::core_absent_watchdog_should_restore(false, false, false, true, false, false, false));
-        // 两偏好都关（手动停核心已清活动偏好）：不擅自重开
-        assert!(!super::core_absent_watchdog_should_restore(false, false, false, false, false, false, false));
+        assert!(super::core_absent_watchdog_should_restore(false, false, false, true, false, false, false, false));
+        // 纯核心模式崩溃（只有运行意图）：同样整轮恢复
+        assert!(super::core_absent_watchdog_should_restore(false, false, false, false, true, false, false, false));
+        // 偏好与意图都关（手动停核心已清）：不擅自重开
+        assert!(!super::core_absent_watchdog_should_restore(false, false, false, false, false, false, false, false));
         // 抑制标记（rescue/手动停核心）：不恢复
-        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, true, false, false));
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, true, false, false));
         // 恢复窗口 / 在线更新安装中：不抢跑
-        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, true, false));
-        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, false, true));
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, false, true, false));
+        assert!(!super::core_absent_watchdog_should_restore(false, false, true, false, false, false, false, true));
         // 核心在册（活着或已死走死亡清理）/ 原生 TUN 在跑：不走不在册分支
-        assert!(!super::core_absent_watchdog_should_restore(true, false, true, false, false, false, false));
-        assert!(!super::core_absent_watchdog_should_restore(false, true, true, false, false, false, false));
+        assert!(!super::core_absent_watchdog_should_restore(true, false, true, false, false, false, false, false));
+        assert!(!super::core_absent_watchdog_should_restore(false, true, true, false, false, false, false, false));
         // 系统代理待恢复重试：核心活 + 纯系统代理模式 + 有待恢复模式
         assert!(super::sysproxy_watchdog_should_retry(true, false, true, false, false));
         assert!(!super::sysproxy_watchdog_should_retry(true, true, true, false, false));
@@ -9756,6 +10714,13 @@ mod tests {
         assert!(!script.contains("/SD "), "不允许区域相关日期格式 /SD");
         assert!(!script.contains("'{exe}'") && !script.contains("/TR"), "不允许 /TR 单引号路径");
         assert!(script.contains("tun-run"), "任务须运行 tun-run 子命令");
+        // 二进制 ACL 收紧：SYSTEM 任务执行的 sing-box/wintun 不许普通用户改写
+        // （目录整体 Users:M 时可替换 exe 本体 = SYSTEM 代码执行）
+        assert!(script.contains("/inheritance:r") && script.contains("'Users:RX'"), "二进制须收紧 ACL: {script}");
+        assert!(script.contains("hapfq-sing-box.exe") && script.contains("wintun.dll"), "ACL 须覆盖 sing-box 与 wintun");
+        let copy_at = script.find("Copy-Item").expect("须复制二进制");
+        let acl_at = script.find("/inheritance:r").expect("须收紧 ACL");
+        assert!(acl_at > copy_at, "ACL 收紧须在复制之后");
         // 在线更新任务：同 SD 模式建 HapFQUpdate，标记在任务建好后才写
         assert!(script.contains("schtasks /Create /TN HapFQUpdate /XML"), "须创建在线更新任务");
         assert!(script.contains("update-run"), "更新任务须运行 update-run 子命令");
@@ -10207,11 +11172,16 @@ mod tests {
         // 合法备份可校验并应用：改名后恢复，名字回来；账号与 token 保留
         let data = super::validate_backup(&backup).unwrap();
         st.servers[0].name = "改过名".into();
+        // 本机专属字段：备份里 core_path 为空、allow_lan_ui=false，本机改过后恢复不应被覆盖
+        st.setting.core_path = "/opt/local/xray".into();
+        st.setting.allow_lan_ui = true;
         let (n, s) = super::apply_backup(&mut st, data);
         assert_eq!((n, s), (1, 0));
         assert_eq!(st.servers[0].name, "HK-01");
         assert_eq!(st.connected.as_deref(), Some("server:1"));
         assert!(st.account.is_some() && st.token_hashes.contains_key("tokhash"));
+        assert_eq!(st.setting.core_path, "/opt/local/xray", "core_path 是本机字段，不随备份恢复");
+        assert!(st.setting.allow_lan_ui, "allow_lan_ui 是本机安全决策，不随备份恢复");
         // 坏数据整体拒绝
         assert!(super::validate_backup(&serde_json::json!({"version": 2})).is_err());
         let mut bad = backup.clone();
@@ -10442,13 +11412,29 @@ mod tests {
         use std::collections::HashMap;
         use std::net::IpAddr;
         let ip: IpAddr = "192.168.1.9".parse().unwrap();
-        let mut map: HashMap<IpAddr, (u32, i64)> = HashMap::new();
+        let mut map: super::LoginAttempts = HashMap::new();
         for _ in 0..4 {
             assert!(super::register_login_failure(&mut map, ip, 1000).is_none());
         }
         assert_eq!(super::register_login_failure(&mut map, ip, 1000), Some(60));
         assert_eq!(super::login_locked_remaining(&map, ip, 1030), Some(30));
         assert_eq!(super::login_locked_remaining(&map, ip, 1061), None);
+        // 剪枝：锁定过期且 1 小时无失败的条目被删；锁定中的保留
+        let ip2: IpAddr = "192.168.1.10".parse().unwrap();
+        map.insert(ip2, (9, 2000, 1000));
+        super::prune_login_attempts(&mut map, 1500);
+        assert!(map.contains_key(&ip2), "锁定中的条目应保留");
+        assert!(map.contains_key(&ip), "最近 1 小时内失败过的条目应保留");
+        super::prune_login_attempts(&mut map, 5000);
+        assert!(!map.contains_key(&ip), "过期且久未失败的条目应被剪枝");
+        assert!(!map.contains_key(&ip2), "锁定过期且久未失败的条目应被剪枝");
+        // token 淘汰绝不淘汰刚签发的
+        let mut tokens: HashMap<String, String> = (0..25).map(|i| (format!("tok{i}"), "u".to_string())).collect();
+        let mut order: Vec<String> = (0..25).map(|i| format!("tok{i}")).collect();
+        super::evict_old_tokens(&mut tokens, &mut order, "tok7", 20);
+        assert_eq!(tokens.len(), 20);
+        assert!(tokens.contains_key("tok7"), "刚签发的 token 不能被淘汰");
+        assert!(!tokens.contains_key("tok0"), "应淘汰最旧的 tok0");
         // Origin/Host 一致性
         let mut h = axum::http::HeaderMap::new();
         h.insert(axum::http::header::HOST, "127.0.0.1:2017".parse().unwrap());

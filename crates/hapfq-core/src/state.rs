@@ -103,6 +103,9 @@ pub struct State {
     /// 只存哈希，state.json 泄露也拿不到可用 token
     #[serde(default)]
     pub token_hashes: HashMap<String, String>,
+    /// token 签发顺序（旧->新）：淘汰按此删最旧，HashMap 本身无序
+    #[serde(default)]
+    pub token_order: Vec<String>,
     /// TUN 透明代理开关（持久化；开启时核心经特权 helper 以 root 运行 sing-box TUN）
     #[serde(default)]
     pub tun_enabled: bool,
@@ -647,6 +650,20 @@ fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
+    match open_db_once(dir) {
+        Ok(conn) => Ok(conn),
+        Err(e) if e.downcast_ref::<rusqlite::Error>().is_some_and(is_db_corruption) => {
+            // 库文件损坏（非 SQLite/截断）：改名留证后重建新库，
+            // 状态由 db_read_state 的备份回退链恢复，不让守护带病运行
+            eprintln!("hapfq: hapfq.db is corrupt ({e}), renaming aside and recreating");
+            rename_corrupt_db(dir);
+            open_db_once(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn open_db_once(dir: &std::path::Path) -> Result<rusqlite::Connection> {
     let conn = rusqlite::Connection::open(dir.join("hapfq.db"))?;
     #[cfg(unix)]
     {
@@ -655,6 +672,8 @@ fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
     }
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
+         PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA wal_autocheckpoint=1000;
          PRAGMA synchronous=NORMAL;
          PRAGMA busy_timeout=5000;
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -665,24 +684,115 @@ fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
     Ok(conn)
 }
 
-fn db_read_state(dir: &std::path::Path) -> Option<State> {
-    let conn = open_db(dir).ok()?;
-    let json: String = conn
-        .query_row("SELECT json FROM state WHERE id = 1", [], |r| r.get(0))
-        .ok()?;
-    match serde_json::from_str(&json) {
-        Ok(st) => Some(st),
-        Err(e) => {
-            // 库里 JSON 损坏：把坏库改名留证，退回 .bak/state.json，不静默丢数据
-            eprintln!("hapfq: state json in hapfq.db is corrupt ({e}), backing up db and falling back");
-            drop(conn);
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = std::fs::rename(dir.join("hapfq.db"), dir.join(format!("hapfq.db.corrupt-{ts}")));
-            None
+/// 是否库文件级损坏（非 SQLite 文件/镜像损坏），区别于锁冲突等瞬时错误。
+fn is_db_corruption(e: &rusqlite::Error) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => matches!(
+            f.code,
+            rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+        ),
+        _ => false,
+    }
+}
+
+/// 把损坏的库文件（含 WAL/SHM）改名留证，腾出位置给新库。
+fn rename_corrupt_db(dir: &std::path::Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for suffix in ["", "-wal", "-shm"] {
+        let from = dir.join(format!("hapfq.db{suffix}"));
+        if from.exists() {
+            let _ = std::fs::rename(&from, dir.join(format!("hapfq.db.corrupt-{ts}{suffix}")));
         }
+    }
+    // 损坏留证只留最近一份主文件：旧的 corrupt-* 删掉，避免反复损坏时堆积
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut olds: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                n.starts_with("hapfq.db.corrupt-") && !n.contains(&format!("corrupt-{ts}"))
+            })
+            .collect();
+        olds.sort();
+        for p in olds {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 周期备份：hapfq.db.bak 超过 1 小时未更新时用 VACUUM INTO 原子刷新。
+/// 主库损坏时 db_read_state 退回此备份（最多丢 1 小时内的配置变更）。
+fn backup_db_if_stale(dir: &std::path::Path, conn: &rusqlite::Connection, max_age_secs: u64) {
+    let bak = dir.join("hapfq.db.bak");
+    let stale = match std::fs::metadata(&bak).and_then(|m| m.modified()) {
+        Ok(t) => t.elapsed().map(|d| d.as_secs() >= max_age_secs).unwrap_or(true),
+        Err(_) => true,
+    };
+    if !stale {
+        return;
+    }
+    let tmp = dir.join("hapfq.db.bak.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+    if conn.execute_batch(&format!("VACUUM INTO '{tmp_str}'")).is_ok() {
+        let _ = std::fs::rename(&tmp, &bak);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+enum DbStateRead {
+    Ok(Box<State>),
+    /// 库文件不存在或无状态行
+    Empty,
+    /// 库文件级损坏或 JSON 损坏
+    Corrupt,
+}
+
+/// 只读打开单个库文件读状态（不建文件、不改名，处置由调用方做）。
+fn read_state_from_db_file(path: &std::path::Path) -> DbStateRead {
+    if !path.exists() {
+        return DbStateRead::Empty;
+    }
+    let conn = match rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(c) => c,
+        Err(_) => return DbStateRead::Corrupt,
+    };
+    let json: String = match conn.query_row("SELECT json FROM state WHERE id = 1", [], |r| r.get(0)) {
+        Ok(j) => j,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return DbStateRead::Empty,
+        Err(e) if is_db_corruption(&e) => return DbStateRead::Corrupt,
+        Err(_) => return DbStateRead::Empty,
+    };
+    match serde_json::from_str(&json) {
+        Ok(st) => DbStateRead::Ok(Box::new(st)),
+        Err(_) => DbStateRead::Corrupt,
+    }
+}
+
+fn db_read_state(dir: &std::path::Path) -> Option<State> {
+    match read_state_from_db_file(&dir.join("hapfq.db")) {
+        DbStateRead::Ok(st) => return Some(*st),
+        DbStateRead::Corrupt => {
+            // 主库损坏：改名留证，退回周期备份，不静默丢数据
+            eprintln!("hapfq: hapfq.db is corrupt, renaming aside and falling back to hapfq.db.bak");
+            rename_corrupt_db(dir);
+        }
+        DbStateRead::Empty => {}
+    }
+    match read_state_from_db_file(&dir.join("hapfq.db.bak")) {
+        DbStateRead::Ok(st) => {
+            eprintln!("hapfq: state recovered from hapfq.db.bak");
+            Some(*st)
+        }
+        _ => None,
     }
 }
 
@@ -705,6 +815,8 @@ fn db_write_state(dir: &std::path::Path, state: &State) -> Result<()> {
         [],
     )?;
     tx.commit()?;
+    // 周期备份（1 小时节流）：主库损坏时退回 hapfq.db.bak
+    backup_db_if_stale(dir, &conn, 3600);
     Ok(())
 }
 
@@ -720,7 +832,16 @@ fn load_state_from(dir: &std::path::Path) -> State {
             .or_else(|_| std::fs::read_to_string(dir.join("state.json.bak")))
         {
             Ok(s) => {
-                let st: State = serde_json::from_str(&s).unwrap_or_else(|_| State::new());
+                let st: State = match serde_json::from_str(&s) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        // 旧 state.json 解析失败：改名留证再归零，不静默丢账号
+                        eprintln!("hapfq: state.json parse failed ({e}), renaming aside");
+                        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                        let _ = std::fs::rename(dir.join("state.json"), dir.join(format!("state.json.corrupt-{ts}")));
+                        State::new()
+                    }
+                };
                 if db_write_state(dir, &st).is_ok() && dir.join("state.json").exists() {
                     let _ = std::fs::rename(dir.join("state.json"), dir.join("state.json.bak"));
                 }
@@ -774,6 +895,20 @@ pub fn save_state(state: &State) -> Result<()> {
     save_state_to(&data_dir(), state)
 }
 
+/// save_state_to 的失败标记：落盘失败时写 save-error.txt（状态接口读出告警），
+/// 成功时删除。46 处 `let _ = save_state` 静默吞错由此统一可观测。
+fn note_save_result(dir: &std::path::Path, r: &Result<()>) {
+    let marker = dir.join("save-error.txt");
+    match r {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker);
+        }
+        Err(e) => {
+            let _ = std::fs::write(&marker, format!("状态保存失败（磁盘满或数据目录不可写？）：{e}"));
+        }
+    }
+}
+
 // ---------- 流量采样（traffic_samples 表，连接与流量页用） ----------
 
 /// 流量采样保留天数：守护每 30 秒写增量行，超期行随写入清理
@@ -797,6 +932,8 @@ fn traffic_insert_to(dir: &std::path::Path, rows: &[crate::traffic::TrafficSampl
         rusqlite::params![newest - TRAFFIC_RETENTION_DAYS * 86400],
     )?;
     tx.commit()?;
+    // 增量回收空闲页：DELETE 只进 freelist，文件停在高水位；每轮小步回收不卡顿
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(200)");
     Ok(())
 }
 
@@ -829,8 +966,57 @@ pub fn traffic_load_samples(since_ts: i64) -> Vec<crate::traffic::TrafficSample>
     traffic_load_from(&data_dir(), since_ts)
 }
 
+/// SQL 侧聚合流量历史：30 天采样可达数十万行，全量载入内存再聚合会瞬时分配数百 MB。
+/// 桶与节点汇总都在 SQLite 内 GROUP BY，只回传聚合结果（形状与 traffic::aggregate 一致）。
+pub fn traffic_aggregate(range: crate::traffic::HistoryRange, now: i64, utc_offset_secs: i64) -> crate::traffic::Aggregated {
+    traffic_aggregate_from(&data_dir(), range, now, utc_offset_secs)
+}
+
+fn traffic_aggregate_from(dir: &std::path::Path, range: crate::traffic::HistoryRange, now: i64, utc_offset_secs: i64) -> crate::traffic::Aggregated {
+    let start = crate::traffic::range_start(range, now, utc_offset_secs);
+    let bucket_secs: i64 = if range == crate::traffic::HistoryRange::Today { 3600 } else { 86400 };
+    let n_buckets = if range == crate::traffic::HistoryRange::Today { 24 } else { range.days() as usize };
+    let mut series: Vec<(i64, u64, u64)> = (0..n_buckets).map(|i| (start + i as i64 * bucket_secs, 0, 0)).collect();
+    let mut by_node_map: std::collections::HashMap<String, (String, u64, u64)> = std::collections::HashMap::new();
+    let (mut total_up, mut total_down) = (0u64, 0u64);
+    if let Ok(conn) = open_db(dir) {
+        if let Ok(mut stmt) = conn.prepare("SELECT (ts - ?1) / ?2 AS b, COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_samples WHERE ts >= ?1 AND ts <= ?3 GROUP BY b") {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![start, bucket_secs, now], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?.max(0) as u64))
+            }) {
+                for row in rows.flatten() {
+                    let idx = row.0 as usize;
+                    if idx < n_buckets {
+                        series[idx].1 += row.1;
+                        series[idx].2 += row.2;
+                        total_up += row.1;
+                        total_down += row.2;
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare("SELECT node, name, COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_samples WHERE ts >= ?1 AND ts <= ?2 GROUP BY node, name") {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![start, now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as u64, r.get::<_, i64>(3)?.max(0) as u64))
+            }) {
+                for row in rows.flatten() {
+                    let e = by_node_map.entry(row.0).or_insert((row.1.clone(), 0, 0));
+                    e.0 = row.1;
+                    e.1 += row.2;
+                    e.2 += row.3;
+                }
+            }
+        }
+    }
+    let mut by_node: Vec<(String, String, u64, u64)> = by_node_map.into_iter().map(|(k, (n, u, d))| (k, n, u, d)).collect();
+    by_node.sort_by(|a, b| (b.2 + b.3).cmp(&(a.2 + a.3)).then_with(|| a.1.cmp(&b.1)));
+    crate::traffic::Aggregated { total_up, total_down, by_node, series }
+}
+
 fn save_state_to(dir: &std::path::Path, state: &State) -> Result<()> {
-    db_write_state(dir, state)?;
+    let r = db_write_state(dir, state);
+    note_save_result(dir, &r);
+    r?;
     // ports.txt：当前三端口逐行落盘，供 Windows 卸载/覆盖安装脚本精确识别 HapFQ 的系统代理
     // （只关指向这些端口的，别家本地代理不动）。尽力写，失败不影响状态保存。
     let _ = std::fs::write(
@@ -875,6 +1061,30 @@ mod tests {
         let loaded3 = load_state_from(&dir);
         assert_eq!(loaded3.account.as_ref().unwrap().username, "u");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_db_file_recovers_from_periodic_backup() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hapfq-corrupt-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = State::new();
+        st.account = Some(crate::state::Account { username: "keeper".into(), hash_phc: "$argon2id$x".into(), salt: String::new(), hash_hex: String::new() });
+        save_state_to(&dir, &st).unwrap();
+        // 首次保存应生成周期备份
+        assert!(dir.join("hapfq.db.bak").exists(), "保存后应有 hapfq.db.bak");
+        // 主库被写成垃圾（非 SQLite）：应改名留证并从 .bak 恢复账号
+        std::fs::write(dir.join("hapfq.db"), b"this is not sqlite at all, just garbage bytes......").unwrap();
+        let loaded = load_state_from(&dir);
+        assert_eq!(loaded.account.as_ref().unwrap().username, "keeper");
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")), "坏库应改名留证");
+        // 恢复后保存应落进新库且可再读
+        save_state_to(&dir, &loaded).unwrap();
+        let loaded2 = load_state_from(&dir);
+        assert_eq!(loaded2.account.unwrap().username, "keeper");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

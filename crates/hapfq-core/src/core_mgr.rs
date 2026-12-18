@@ -1,25 +1,131 @@
 //! 核心进程管理：生成配置 → 停旧核 → 拉起新核 → 等代理端口就绪。
-//! 核心 stdout/stderr 落盘 core.log（出口握手失败可从日志诊断）；
+//! 核心 stdout/stderr 经管道由守护写入 core.log（出口握手失败可从日志诊断），
+//! 写满上限自动轮转到 core.log.1——核心直写文件时外部截断会在其 fd 偏移处留空洞，
+//! 长跑数周 access 日志可达数百 MB，管道写入是唯一干净的轮转方式。
 //! running() 用 try_wait 真查存活（此前子进程死了也报运行中）。
 
 use anyhow::{anyhow, Context, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+
+/// core.log 单份上限：写满轮转到 core.log.1（只留两份，合计 ≤16MB）。
+/// 尾部读取（observatory 128KB、连接事件）远小于此，轮转不影响解析。
+pub const CORE_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 带轮转的日志写入器：多路管道（stdout/stderr）共用一把锁串行写同一文件。
+/// 写失败（磁盘满等）后转入丢弃模式继续排空管道，绝不让核心因管道堵塞卡死。
+pub struct RotatingLogWriter {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Option<std::fs::File>,
+    size: u64,
+    discarding: bool,
+}
+
+impl RotatingLogWriter {
+    pub fn new(path: PathBuf, max_bytes: u64) -> Self {
+        let file = std::fs::File::create(&path).ok();
+        Self { path, max_bytes, file, size: 0, discarding: false }
+    }
+
+    fn rotated_path(&self) -> PathBuf {
+        let mut s = self.path.clone().into_os_string();
+        s.push(".1");
+        PathBuf::from(s)
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        let _ = std::fs::rename(&self.path, self.rotated_path());
+        self.file = std::fs::File::create(&self.path).ok();
+        self.size = 0;
+        if self.file.is_none() {
+            self.discarding = true;
+        }
+    }
+
+    fn write_chunk(&mut self, buf: &[u8]) {
+        if self.discarding {
+            return;
+        }
+        if self.size + buf.len() as u64 > self.max_bytes && self.size > 0 {
+            self.rotate();
+            if self.discarding {
+                return;
+            }
+        }
+        match self.file.as_mut() {
+            Some(f) => match f.write_all(buf).and_then(|_| f.flush()) {
+                Ok(()) => self.size += buf.len() as u64,
+                Err(_) => {
+                    // 磁盘满/文件被删：丢弃后续输出但继续排空管道，核心不被日志拖死
+                    self.discarding = true;
+                    self.file = None;
+                }
+            },
+            None => self.discarding = true,
+        }
+    }
+}
+
+/// 读文件尾部至多 max_bytes 字节为文本（从中间截断时丢弃首个残行）。
+pub fn read_tail_text(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return String::new() };
+    let start = len.saturating_sub(max_bytes);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        match text.find('\n') {
+            Some(i) => text[i + 1..].to_string(),
+            None => String::new(),
+        }
+    } else {
+        text
+    }
+}
+
+/// 把一路管道输出持续搬进轮转写入器（管道关闭即退出）。
+pub async fn pump_pipe<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, writer: Arc<Mutex<RotatingLogWriter>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Ok(mut w) = writer.lock() {
+                    w.write_chunk(&buf[..n]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
 
 pub struct CoreManager {
     pub core_path: PathBuf,
     pub config_path: PathBuf,
     pub log_path: PathBuf,
     child: Option<Child>,
+    log_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl CoreManager {
     pub fn new(core_path: impl AsRef<Path>, config_path: impl AsRef<Path>) -> Self {
         let config_path = config_path.as_ref().to_path_buf();
         let log_path = config_path.with_file_name("core.log");
-        Self { core_path: core_path.as_ref().to_path_buf(), config_path, log_path, child: None }
+        Self { core_path: core_path.as_ref().to_path_buf(), config_path, log_path, child: None, log_tasks: Vec::new() }
     }
 
     pub async fn start(&mut self) -> Result<()> {
@@ -27,19 +133,25 @@ impl CoreManager {
         if !self.core_path.exists() {
             return Err(anyhow!("核心不存在: {}（先下载 Xray 或 sing-box 放到这里）", self.core_path.display()));
         }
-        // 每次启动截断旧日志并写分隔行，tail 看到的就是本轮
-        let log_file = std::fs::File::create(&self.log_path).context("创建 core.log 失败")?;
-        let log_err = log_file.try_clone().context("克隆 core.log 句柄失败")?;
-        let child = Command::new(&self.core_path)
+        // 每次启动截断旧日志（写入器 create），tail 看到的就是本轮；
+        // stdout/stderr 走管道由写入器落盘并轮转，核心不直持文件 fd
+        let writer = Arc::new(Mutex::new(RotatingLogWriter::new(self.log_path.clone(), CORE_LOG_MAX_BYTES)));
+        let mut child = Command::new(&self.core_path)
             .arg("run")
             .arg("-c")
             .arg(&self.config_path)
             .kill_on_drop(true)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_err))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .context("拉起核心失败")?;
+        if let Some(out) = child.stdout.take() {
+            self.log_tasks.push(tokio::spawn(pump_pipe(out, writer.clone())));
+        }
+        if let Some(err) = child.stderr.take() {
+            self.log_tasks.push(tokio::spawn(pump_pipe(err, writer)));
+        }
         self.child = Some(child);
         Ok(())
     }
@@ -48,6 +160,10 @@ impl CoreManager {
         if let Some(mut c) = self.child.take() {
             let _ = c.kill().await;
             let _ = c.wait().await;
+        }
+        // 核心退出后管道关闭，写入任务自行结束；限时等它们把尾巴写完
+        for t in self.log_tasks.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
         }
     }
 
@@ -67,14 +183,20 @@ impl CoreManager {
     }
 
     pub fn log_tail(&self, lines: usize) -> String {
-        match std::fs::read_to_string(&self.log_path) {
-            Ok(s) => {
-                let all: Vec<&str> = s.lines().collect();
-                let start = all.len().saturating_sub(lines);
-                all[start..].join("\n")
+        // 只读尾部 256KB（轮转后单份 ≤8MB，全量读也无妨，但尾读更稳）；
+        // 当前份行数不足时拼上 core.log.1 的尾巴（刚轮转完的窗口）
+        let mut text = read_tail_text(&self.log_path, 256 * 1024);
+        if text.lines().count() < lines {
+            let mut prev_path = self.log_path.clone().into_os_string();
+            prev_path.push(".1");
+            let prev = read_tail_text(&PathBuf::from(prev_path), 256 * 1024);
+            if !prev.is_empty() {
+                text = format!("{prev}{text}");
             }
-            Err(_) => String::new(),
         }
+        let all: Vec<&str> = text.lines().collect();
+        let start = all.len().saturating_sub(lines);
+        all[start..].join("\n")
     }
 }
 
@@ -176,6 +298,54 @@ mod tests {
         let text = format!("{text}2026/12/14 13:45:34.655530 [Info] app/observatory: the outbound proxy-2 is dead: GET request failed:timeout\n");
         let map = parse_observatory_log(&text);
         assert_eq!(observatory_pick(&map), Some(1));
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("hapfq-coremgr-test-{}-{}-{tag}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rotating_writer_rotates_at_cap_and_keeps_two_files() {
+        let dir = temp_dir("rotate");
+        let path = dir.join("core.log");
+        let mut w = RotatingLogWriter::new(path.clone(), 100);
+        w.write_chunk(&[b'a'; 60]);
+        w.write_chunk(&[b'b'; 60]); // 60+60>100 → 先轮转再写
+        let cur = std::fs::read(&path).unwrap();
+        let prev = std::fs::read(dir.join("core.log.1")).unwrap();
+        assert_eq!(prev, vec![b'a'; 60]);
+        assert_eq!(cur, vec![b'b'; 60]);
+        // 再写满一轮：.1 被新一轮覆盖，始终只有两份
+        w.write_chunk(&[b'c'; 60]);
+        assert_eq!(std::fs::read(dir.join("core.log.1")).unwrap(), vec![b'b'; 60]);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![b'c'; 60]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_writer_discards_after_create_failure() {
+        // 路径在不存在的目录下：create 失败 → 丢弃模式，write 不 panic
+        let path = std::env::temp_dir().join("hapfq-no-such-dir-xyz").join("core.log");
+        let mut w = RotatingLogWriter::new(path, 100);
+        w.write_chunk(b"hello\n");
+        assert!(w.discarding);
+    }
+
+    #[test]
+    fn read_tail_text_drops_partial_first_line() {
+        let dir = temp_dir("tail");
+        let path = dir.join("core.log");
+        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+        assert_eq!(read_tail_text(&path, 1024), "line1\nline2\nline3\n");
+        // 只取尾 12 字节：从 line2 中间截断，残行丢弃
+        assert_eq!(read_tail_text(&path, 12), "line3\n");
+        assert_eq!(read_tail_text(&dir.join("missing.log"), 1024), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

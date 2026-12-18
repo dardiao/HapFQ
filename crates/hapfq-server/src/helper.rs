@@ -19,9 +19,9 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,20 +82,148 @@ fn singbox_path() -> PathBuf {
     PathBuf::from("sing-box")
 }
 
+/// TUN 配置白名单校验：helper 以 root/SYSTEM 运行 sing-box，配置来自守护进程，
+/// 但同 uid 的任意进程也能连 socket（macOS 0660 root:admin / Windows 计划任务），
+/// 故按「配置不可信」处理：只放行 HapFQ 生成器实际产出的形态（生成器全集见
+/// singbox_gen.rs，单测用生成器真实产出做正例夹具防白名单漏项）。
+/// 重点封堵：log.output（root 写任意文件）、experimental.cache_file（同）、
+/// remote rule_set（root 拉任意 URL）、clash_api 非回环监听、未知 outbound 类型。
 fn validate_config(cfg: &Value) -> Result<(), String> {
+    let obj = cfg.as_object().ok_or("配置不是 JSON 对象")?;
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "log" | "dns" | "inbounds" | "outbounds" | "endpoints" | "route" | "experimental") {
+            return Err(format!("不允许的顶层字段: {k}"));
+        }
+    }
+    // log：只许 level/timestamp；output 会让 root sing-box 写任意文件，禁
+    if let Some(log) = cfg.get("log") {
+        let log = log.as_object().ok_or("log 不是对象")?;
+        for k in log.keys() {
+            if !matches!(k.as_str(), "level" | "timestamp") {
+                return Err(format!("不允许的 log 字段: {k}"));
+            }
+        }
+        if let Some(level) = log.get("level").and_then(|v| v.as_str()) {
+            if !matches!(level, "trace" | "debug" | "info" | "warn" | "error" | "fatal" | "panic") {
+                return Err(format!("不允许的 log.level: {level}"));
+            }
+        }
+    }
+    // experimental：只许 clash_api 且控制器必须回环；cache_file 等一律拒
+    if let Some(exp) = cfg.get("experimental") {
+        let exp = exp.as_object().ok_or("experimental 不是对象")?;
+        for k in exp.keys() {
+            if k != "clash_api" {
+                return Err(format!("不允许的 experimental 字段: {k}"));
+            }
+        }
+        if let Some(api) = exp.get("clash_api") {
+            let api = api.as_object().ok_or("clash_api 不是对象")?;
+            for k in api.keys() {
+                if !matches!(k.as_str(), "external_controller" | "external_ui" | "secret" | "default_mode") {
+                    return Err(format!("不允许的 clash_api 字段: {k}"));
+                }
+            }
+            if api.contains_key("external_ui") {
+                return Err("不允许 clash_api.external_ui".into());
+            }
+            if let Some(ctrl) = api.get("external_controller").and_then(|v| v.as_str()) {
+                if !is_loopback_controller(ctrl) {
+                    return Err(format!("clash_api.external_controller 必须回环监听: {ctrl}"));
+                }
+            }
+        }
+    }
+    // dns.servers 类型白名单（生成器全集：udp/tcp/https/local/hosts）
+    if let Some(servers) = cfg.pointer("/dns/servers").and_then(|v| v.as_array()) {
+        for s in servers {
+            match s.get("type").and_then(|v| v.as_str()) {
+                Some("udp") | Some("tcp") | Some("https") | Some("local") | Some("hosts") => {}
+                other => return Err(format!("不允许的 DNS server 类型: {:?}", other)),
+            }
+        }
+    }
+    // inbounds：tun 必备；socks/http/mixed 仅回环或通配监听（port_sharing 语义）
     let inbounds = cfg.get("inbounds").and_then(|v| v.as_array()).ok_or("配置缺少 inbounds")?;
     let mut has_tun = false;
     for ib in inbounds {
         match ib.get("type").and_then(|v| v.as_str()) {
-            Some("tun") => has_tun = true,
-            Some("socks") | Some("http") | Some("mixed") => {}
+            Some("tun") => {
+                has_tun = true;
+                if ib.get("platform").is_some() {
+                    return Err("不允许 tun.platform（系统代理接管面）".into());
+                }
+                if let Some(stack) = ib.get("stack").and_then(|v| v.as_str()) {
+                    if !matches!(stack, "system" | "gvisor" | "mixed") {
+                        return Err(format!("不允许的 tun.stack: {stack}"));
+                    }
+                }
+            }
+            Some("socks") | Some("http") | Some("mixed") => {
+                match ib.get("listen").and_then(|v| v.as_str()) {
+                    Some("127.0.0.1") | Some("0.0.0.0") | Some("::1") | Some("::") => {}
+                    other => return Err(format!("代理入站 listen 必须是回环或通配: {:?}", other)),
+                }
+            }
             other => return Err(format!("不允许的入站类型: {:?}", other)),
         }
     }
     if !has_tun {
         return Err("配置缺少 tun 入站".into());
     }
+    // outbounds 类型白名单（生成器全集）
+    if let Some(outbounds) = cfg.get("outbounds").and_then(|v| v.as_array()) {
+        for ob in outbounds {
+            match ob.get("type").and_then(|v| v.as_str()) {
+                Some("anytls") | Some("block") | Some("direct") | Some("http") | Some("hysteria2")
+                | Some("selector") | Some("shadowsocks") | Some("socks") | Some("trojan")
+                | Some("tuic") | Some("urltest") | Some("vless") | Some("vmess") => {}
+                other => return Err(format!("不允许的出站类型: {:?}", other)),
+            }
+        }
+    }
+    // endpoints：只有 WireGuard
+    if let Some(endpoints) = cfg.get("endpoints").and_then(|v| v.as_array()) {
+        for ep in endpoints {
+            match ep.get("type").and_then(|v| v.as_str()) {
+                Some("wireguard") => {}
+                other => return Err(format!("不允许的 endpoint 类型: {:?}", other)),
+            }
+        }
+    }
+    // route：规则动作白名单；rule_set 只许本地 .srs（remote 会让 root 拉任意 URL）
+    if let Some(rules) = cfg.pointer("/route/rules").and_then(|v| v.as_array()) {
+        for r in rules {
+            if let Some(action) = r.get("action").and_then(|v| v.as_str()) {
+                if !matches!(action, "route" | "hijack-dns" | "sniff" | "reject" | "resolve") {
+                    return Err(format!("不允许的路由动作: {action}"));
+                }
+            }
+        }
+    }
+    if let Some(sets) = cfg.pointer("/route/rule_set").and_then(|v| v.as_array()) {
+        for s in sets {
+            if s.get("type").and_then(|v| v.as_str()) != Some("local") {
+                return Err("rule_set 只允许本地类型".into());
+            }
+            let path = s.get("path").and_then(|v| v.as_str()).ok_or("rule_set 缺少 path")?;
+            if !path.ends_with(".srs") || path.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(format!("rule_set 路径不合法: {path}"));
+            }
+        }
+    }
     Ok(())
+}
+
+/// clash_api 控制器地址是否回环（127.0.0.1:port / [::1]:port / localhost:port）。
+fn is_loopback_controller(ctrl: &str) -> bool {
+    if let Ok(sa) = ctrl.parse::<std::net::SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    match ctrl.rsplit_once(':') {
+        Some((host, port)) => host == "localhost" && port.parse::<u16>().is_ok(),
+        None => false,
+    }
 }
 
 /// 终止进程（先温和、超时强杀）：Unix SIGTERM->SIGKILL；Windows taskkill /T -> /F
@@ -179,17 +307,33 @@ fn dns_exchange(query: &[u8], upstream: SocketAddr, timeout: Duration) -> Option
     }
 }
 
-/// DNS 中继主循环：每查询一线程（局域网量级足够），stop 置位后 500ms 内退出
+/// DNS 中继并发槽：Drop 时释放，线程 panic 也不漏计数
+struct DnsSlot(Arc<AtomicUsize>);
+impl Drop for DnsSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// DNS 中继主循环：每查询一线程但并发封顶 64（局域网设备刷查询时线程数有界），
+/// stop 置位后 500ms 内退出；超额查询直接丢弃（客户端会重试）
 fn run_dns_relay(sock: UdpSocket, upstream: SocketAddr, stop: Arc<AtomicBool>) {
     let sock = Arc::new(sock);
+    let inflight = Arc::new(AtomicUsize::new(0));
     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = [0u8; 4096];
     while !stop.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
             Ok((n, client)) => {
+                if inflight.fetch_add(1, Ordering::Relaxed) >= 64 {
+                    inflight.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+                let slot = DnsSlot(Arc::clone(&inflight));
                 let query = buf[..n].to_vec();
                 let sock2 = Arc::clone(&sock);
                 std::thread::spawn(move || {
+                    let _slot = slot;
                     if let Some(resp) = dns_exchange(&query, upstream, Duration::from_secs(5)) {
                         let _ = sock2.send_to(&resp, client);
                     }
@@ -275,13 +419,143 @@ fn set_forwarding(on: bool) -> Result<bool, String> {
     }
 }
 
+/// tun.log 单份上限：写满轮转到 tun.log.1（与 core.log 同策略）。
+const TUN_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 带轮转的同步日志写入器：sing-box 输出走管道由线程落盘，写满轮转；
+/// 写失败转丢弃模式继续排空管道，不让 sing-box 因日志堵塞卡死。
+struct TunLogWriter {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    size: u64,
+    discarding: bool,
+}
+
+impl TunLogWriter {
+    fn new(path: PathBuf) -> Self {
+        let file = std::fs::File::create(&path).ok();
+        Self { path, file, size: 0, discarding: false }
+    }
+    fn write_chunk(&mut self, buf: &[u8]) {
+        if self.discarding {
+            return;
+        }
+        if self.size + buf.len() as u64 > TUN_LOG_MAX_BYTES && self.size > 0 {
+            self.file = None;
+            let mut prev = self.path.clone().into_os_string();
+            prev.push(".1");
+            let _ = std::fs::rename(&self.path, PathBuf::from(prev));
+            self.file = std::fs::File::create(&self.path).ok();
+            self.size = 0;
+            if self.file.is_none() {
+                self.discarding = true;
+                return;
+            }
+        }
+        match self.file.as_mut() {
+            Some(f) => match f.write_all(buf).and_then(|_| f.flush()) {
+                Ok(()) => self.size += buf.len() as u64,
+                Err(_) => {
+                    self.discarding = true;
+                    self.file = None;
+                }
+            },
+            None => self.discarding = true,
+        }
+    }
+}
+
+/// 把子进程 stdout/stderr 两路管道搬进轮转写入器，返回线程句柄（管道关闭即退出）。
+fn spawn_tun_log_pumps(child: &mut Child, log_path: &Path) -> Vec<std::thread::JoinHandle<()>> {
+    let writer = Arc::new(Mutex::new(TunLogWriter::new(log_path.to_path_buf())));
+    let mut handles = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let w = Arc::clone(&writer);
+        handles.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut g) = w.lock() {
+                            g.write_chunk(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let w = writer;
+        handles.push(std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut g) = w.lock() {
+                            g.write_chunk(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    handles
+}
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 struct HelperState {
     child: Option<Child>,
     gateway: Option<GatewayRuntime>,
+    log_threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
+/// sing-box check 带超时：check 卡死时持状态锁的 start 会把整个 helper 锁死
+/// （stop/status 全堵），15 秒未结束杀掉报错。stderr 用线程排空防管道堵塞。
+fn run_singbox_check(bin: &Path, cfg_path: &Path) -> Result<(), String> {
+    let mut child = Command::new(bin)
+        .args(["check", "-c"])
+        .arg(cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sing-box 不可用: {}", exec_hint(&e)))?;
+    let err_thread = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = e.read_to_string(&mut text);
+            text
+        })
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(t) = err_thread {
+                        let _ = t.join();
+                    }
+                    return Err("配置校验超时（sing-box check 15 秒未结束，已终止）".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("配置校验失败: {e}")),
+        }
+    };
+    let err_text = err_thread.map(|t| t.join().unwrap_or_default()).unwrap_or_default();
+    if status.success() {
+        Ok(())
+    } else {
+        let tail: String = err_text.chars().rev().take(400).collect::<String>().chars().rev().collect();
+        Err(format!("配置校验失败: {}", tail.trim()))
+    }
+}
+
 impl HelperState {
     fn running(&mut self) -> bool {
         match &mut self.child {
@@ -352,6 +626,10 @@ impl HelperState {
             terminate_pid(c.id());
             let _ = c.wait();
         }
+        // 子进程退出后管道关闭，日志线程自行结束；join 回收避免线程堆积
+        for t in self.log_threads.drain(..) {
+            let _ = t.join();
+        }
     }
 
     fn start(&mut self, cfg: &Value) -> Result<(), String> {
@@ -367,32 +645,27 @@ impl HelperState {
             let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
         }
         let bin = singbox_path();
-        let check = Command::new(&bin)
-            .args(["check", "-c"])
-            .arg(&cfg_path)
-            .output()
-            .map_err(|e| format!("sing-box 不可用: {}", exec_hint(&e)))?;
-        if !check.status.success() {
-            let err = String::from_utf8_lossy(&check.stderr);
-            let tail: String = err.chars().rev().take(400).collect::<String>().chars().rev().collect();
-            return Err(format!("配置校验失败: {}", tail.trim()));
-        }
+        run_singbox_check(&bin, &cfg_path)?;
         self.stop();
         let log_path = dir.join("tun.log");
-        let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let log2 = log.try_clone().map_err(|e| e.to_string())?;
+        // 输出走管道由轮转写入器落盘（8MB 轮转 tun.log.1），长跑不无限增长
         let mut child = Command::new(&bin)
             .args(["run", "-c"])
             .arg(&cfg_path)
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log2))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 sing-box 失败: {}", exec_hint(&e)))?;
+        self.log_threads = spawn_tun_log_pumps(&mut child, &log_path);
         // 就绪等待：最多 3 秒。进程提前退出立刻报错；日志出现 TUN started 提前成功；
         // 3 秒后仍存活也算成功（路由设置慢的机器不误报，守护进程侧还有流量自检兜底）
         let mut ready = false;
         for _ in 0..30 {
             if let Ok(Some(status)) = child.try_wait() {
+                // 等日志线程把尾巴写完再读，避免报错尾巴缺最后几行
+                for t in self.log_threads.drain(..) {
+                    let _ = t.join();
+                }
                 let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
                 let tail: String = tail.chars().rev().take(400).collect::<String>().chars().rev().collect();
                 return Err(format!("sing-box 启动后退出 ({}): {}", status, tail.trim()));
@@ -413,14 +686,22 @@ impl HelperState {
         // 看门狗发现 helper 不在了就终止 sing-box 让它恢复路由后退出
         // 看门狗起不来就宁可报错停掉子进程：无看门狗裸奔时 helper 一死 sing-box 成孤儿占路由
         let exe = std::env::current_exe().map_err(|e| format!("看门狗启动失败（取自身路径）: {e}"))?;
-        if let Err(e) = Command::new(exe)
+        match Command::new(exe)
             .args(["tun-watchdog", &child_pid.to_string(), &std::process::id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
         {
-            self.stop();
-            return Err(format!("看门狗启动失败，已停 TUN: {e}"));
+            // wait 线程回收：看门狗退出后不留僵尸进程
+            Ok(mut wd) => {
+                std::thread::spawn(move || {
+                    let _ = wd.wait();
+                });
+            }
+            Err(e) => {
+                self.stop();
+                return Err(format!("看门狗启动失败，已停 TUN: {e}"));
+            }
         }
         Ok(())
     }
@@ -448,20 +729,25 @@ fn run_pkg_installer(pkg: &str) -> Result<(), String> {
         let pkg_s = canon.display().to_string().replace('\'', "'\\''");
         let log_s = log_path.display().to_string().replace('\'', "'\\''");
         let script = format!("trap '' TERM; exec /usr/sbin/installer -pkg '{pkg_s}' -target / >>'{log_s}' 2>&1");
-        Command::new("/bin/sh")
+        let mut installer = Command::new("/bin/sh")
             .args(["-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("启动 installer 失败: {e}"))?;
+        // wait 线程回收：helper 存活期间 installer 结束不留僵尸
+        // （helper 被 postinstall bootout 时 installer 已忽略 TERM 脱离，照常跑完）
+        std::thread::spawn(move || {
+            let _ = installer.wait();
+        });
         Ok(())
     }
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
-    let mut st = state.lock().unwrap();
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
     match req.get("cmd").and_then(|v| v.as_str()) {
         Some("start") => match req.get("config") {
             Some(cfg) => match st.start(cfg) {
@@ -514,14 +800,84 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
     }
 }
 
+/// 控制台用户 uid（/dev/console 的属主；macOS 上守护进程以该用户运行）。
+#[cfg(unix)]
+fn console_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/dev/console").ok().map(|m| m.uid())
+}
+
+/// 取 Unix socket 对端 uid（macOS getpeereid / Linux SO_PEERCRED，extern 直调不引依赖）。
+#[cfg(unix)]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+        }
+        let (mut euid, mut egid) = (0u32, 0u32);
+        if unsafe { getpeereid(fd, &mut euid, &mut egid) } == 0 {
+            return Some(euid);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Ucred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        extern "C" {
+            fn getsockopt(fd: i32, level: i32, optname: i32, optval: *mut std::ffi::c_void, optlen: *mut u32) -> i32;
+        }
+        let mut cred = Ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<Ucred>() as u32;
+        // SOL_SOCKET=1, SO_PEERCRED=17（Linux）
+        if unsafe { getsockopt(fd, 1, 17, &mut cred as *mut Ucred as *mut std::ffi::c_void, &mut len) } == 0 {
+            return Some(cred.uid);
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// 对端是否允许：root 或控制台用户放行；取不到对端 uid 或控制台 uid 时放行
+/// （配置白名单仍兜底，避免异常环境把 TUN 锁死）。
+#[cfg(unix)]
+fn peer_uid_allowed(stream: &UnixStream) -> bool {
+    match (peer_uid(stream), console_uid()) {
+        (Some(peer), Some(console)) => peer == 0 || peer == console,
+        _ => true,
+    }
+}
+
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn serve_stream<S: Read + Write>(stream: S, state: Arc<Mutex<HelperState>>) {
+    // 请求行上限 16MB：无上限 read_line 时对端不发换行可持续灌数据把 helper 内存吃满；
+    // 合法 TUN 配置远小于此（规则集走本地文件引用，不内联大列表）
+    const MAX_REQ_BYTES: u64 = 16 * 1024 * 1024;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-        let resp = match serde_json::from_str::<Value>(line.trim()) {
-            Ok(req) => handle(&state, &req),
-            Err(e) => json!({"ok": false, "error": format!("请求解析失败: {}", e)}),
+    let read = {
+        let mut limited = (&mut reader).take(MAX_REQ_BYTES + 1);
+        limited.read_line(&mut line)
+    };
+    if read.is_ok() && !line.trim().is_empty() {
+        let resp = if line.len() as u64 > MAX_REQ_BYTES {
+            json!({"ok": false, "error": "请求过大，已拒绝"})
+        } else {
+            match serde_json::from_str::<Value>(line.trim()) {
+                Ok(req) => handle(&state, &req),
+                Err(e) => json!({"ok": false, "error": format!("请求解析失败: {}", e)}),
+            }
         };
         let mut w = reader.into_inner();
         let _ = w.write_all(resp.to_string().as_bytes());
@@ -532,7 +888,7 @@ fn serve_stream<S: Read + Write>(stream: S, state: Arc<Mutex<HelperState>>) {
 /// helper 主循环（由 `hapfq tun-helper` 子命令进入，以管理员权限运行）。
 #[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 pub fn run_helper() -> anyhow::Result<()> {
-    let state = Arc::new(Mutex::new(HelperState { child: None, gateway: None }));
+    let state = Arc::new(Mutex::new(HelperState { child: None, gateway: None, log_threads: Vec::new() }));
     #[cfg(unix)]
     {
         let sock = sock_path();
@@ -545,6 +901,13 @@ pub fn run_helper() -> anyhow::Result<()> {
         }
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
+            // peer uid 校验：只接受 root 与控制台用户（守护进程的运行身份）。
+            // 挡跨用户面；同 uid 恶意软件靠 validate_config 白名单兜底。
+            if !peer_uid_allowed(&stream) {
+                let mut s = stream;
+                let _ = s.write_all("{\"ok\":false,\"error\":\"helper 拒绝了非控制台用户的连接\"}\n".as_bytes());
+                continue;
+            }
             let state = Arc::clone(&state);
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -881,23 +1244,16 @@ pub fn run_tun_run() -> anyhow::Result<()> {
         return fail(e);
     }
     let bin = singbox_path();
-    let check = Command::new(&bin).args(["check", "-c"]).arg(&cfg_path).output();
-    match check {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            let tail: String = err.chars().rev().take(400).collect::<String>().chars().rev().collect();
-            return fail(format!("配置校验失败: {}", tail.trim()));
-        }
-        Err(e) => return fail(format!("sing-box 不可用: {e}")),
+    if let Err(e) = run_singbox_check(&bin, &cfg_path) {
+        return fail(e);
     }
     let log_path = dir.join("tun.log");
-    let log = std::fs::File::create(&log_path)?;
-    let log2 = log.try_clone()?;
-    let mut child = match Command::new(&bin).args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::from(log)).stderr(Stdio::from(log2)).spawn() {
+    let mut child = match Command::new(&bin).args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => return fail(format!("启动 sing-box 失败: {e}")),
     };
+    // 输出走管道由轮转写入器落盘（8MB 轮转 tun.log.1）；进程退出时管道关闭线程自退
+    let _log_threads = spawn_tun_log_pumps(&mut child, &log_path);
     let _ = std::fs::write(dir.join("helper-version.txt"), env!("CARGO_PKG_VERSION"));
     let _ = std::fs::write(
         win_state_path(),
@@ -944,6 +1300,9 @@ struct WinGateway {
     /// 本次开启时由我们从 disabled 改成 enabled 的接口 idx（恢复时只关这些）
     enabled_idx: Vec<u32>,
     error: String,
+    /// apply 失败退避：tun-run 主循环 300ms 一轮，失败后立刻重试会高频跑 netsh 写状态文件
+    last_fail_at: Option<std::time::Instant>,
+    fail_streak: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -971,9 +1330,25 @@ impl WinGateway {
     fn poll(&mut self) {
         let (on, lan_ip) = Self::desired();
         if on && (!self.active || self.lan_ip != lan_ip) {
+            // 失败退避：5 秒起步、连败翻倍、上限 60 秒（成功或期望关闭后清零）
+            if let Some(t) = self.last_fail_at {
+                let delay = Duration::from_secs((5u64 << self.fail_streak.min(3)).min(60));
+                if t.elapsed() < delay {
+                    return;
+                }
+            }
             self.apply(&lan_ip);
+            if self.active {
+                self.last_fail_at = None;
+                self.fail_streak = 0;
+            } else {
+                self.last_fail_at = Some(std::time::Instant::now());
+                self.fail_streak = self.fail_streak.saturating_add(1);
+            }
         } else if !on && self.active {
             self.restore();
+            self.last_fail_at = None;
+            self.fail_streak = 0;
         }
     }
 
@@ -1349,6 +1724,77 @@ pub fn update(pkg: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 白名单正例：生成器真实产出的 TUN 配置（链式/原生/端口共享/自定义 DNS）
+    /// 必须全部通过校验——白名单漏项会让真机 TUN 起不来，此测试是防线。
+    #[test]
+    fn validate_config_accepts_generator_output() {
+        use hapfq_core::rules::Rules;
+        use hapfq_core::setting::{Ports, Setting};
+        use hapfq_core::singbox_gen::{add_tun_inbound, generate_singbox, generate_singbox_tun_chain};
+        let dir = std::path::Path::new("/nonexistent-rules");
+        let rules = Rules::default();
+        // 链式 TUN（Xray 家族）
+        let chain = generate_singbox_tun_chain(&Setting::default(), 20170, &["203.0.113.7/32".into()], &["node.example.com".into()], &[("node.example.com".into(), vec!["203.0.113.7".into()])], dir, &rules, &[]);
+        assert!(validate_config(&chain).is_ok(), "链式 TUN 配置被误拒: {:?}", validate_config(&chain));
+        // 原生 TUN（sing-box 家族单节点 + TUN 入站）
+        let node = hapfq_core::parse_link("anytls://pass123@1.2.3.4:443?sni=example.com#T").unwrap();
+        let native = add_tun_inbound(generate_singbox(&node, &Setting::default(), &Ports::default(), dir, &rules, &[]).unwrap(), &Setting::default(), dir, &rules);
+        assert!(validate_config(&native).is_ok(), "原生 TUN 配置被误拒: {:?}", validate_config(&native));
+        // 端口共享（入站 listen 0.0.0.0）+ 自定义 DNS + DNS hosts
+        let s = Setting { port_sharing: true, dns_mode: "custom".into(), dns_servers: "223.5.5.5\nhttps://dns.google/dns-query".into(), dns_hosts: "router.local=192.168.1.1".into(), ..Default::default() };
+        let native2 = add_tun_inbound(generate_singbox(&node, &s, &Ports::default(), dir, &rules, &[]).unwrap(), &s, dir, &rules);
+        assert!(validate_config(&native2).is_ok(), "端口共享/自定义 DNS 配置被误拒: {:?}", validate_config(&native2));
+    }
+
+    /// 白名单负例：提权面字段必须被拒。
+    #[test]
+    fn validate_config_rejects_dangerous_fields() {
+        let base = json!({
+            "log": {"level": "info"},
+            "inbounds": [{"type": "tun", "tag": "tun-in", "address": ["172.19.0.1/30"], "auto_route": true, "stack": "system"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"rules": [], "final": "direct"}
+        });
+        assert!(validate_config(&base).is_ok());
+        let mut bad = base.clone();
+        bad["log"]["output"] = json!("/etc/cron.d/evil");
+        assert!(validate_config(&bad).is_err(), "log.output 必须被拒");
+        let mut bad = base.clone();
+        bad["experimental"] = json!({"cache_file": {"enabled": true, "path": "/tmp/x.db"}});
+        assert!(validate_config(&bad).is_err(), "cache_file 必须被拒");
+        let mut bad = base.clone();
+        bad["experimental"] = json!({"clash_api": {"external_controller": "0.0.0.0:20174"}});
+        assert!(validate_config(&bad).is_err(), "clash_api 非回环必须被拒");
+        let mut bad = base.clone();
+        bad["route"]["rule_set"] = json!([{"type": "remote", "tag": "x", "url": "https://evil.example/x.srs"}]);
+        assert!(validate_config(&bad).is_err(), "remote rule_set 必须被拒");
+        let mut bad = base.clone();
+        bad["route"]["rule_set"] = json!([{"type": "local", "tag": "x", "format": "binary", "path": "/tmp/../../etc/passwd.srs"}]);
+        assert!(validate_config(&bad).is_err(), "rule_set 路径穿越必须被拒");
+        let mut bad = base.clone();
+        bad["outbounds"] = json!([{"type": "ssh", "tag": "x", "server": "1.2.3.4"}]);
+        assert!(validate_config(&bad).is_err(), "未知 outbound 必须被拒");
+        let mut bad = base.clone();
+        bad["inbounds"][0]["platform"] = json!({"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 20171}});
+        assert!(validate_config(&bad).is_err(), "tun.platform 必须被拒");
+        let mut bad = base.clone();
+        bad["inbounds"].as_array_mut().unwrap().push(json!({"type": "socks", "tag": "s", "listen": "192.168.1.5", "listen_port": 1080}));
+        assert!(validate_config(&bad).is_err(), "代理入站绑具体外网 IP 必须被拒");
+        let mut bad = base.clone();
+        bad["ntp"] = json!({"enabled": true});
+        assert!(validate_config(&bad).is_err(), "未知顶层字段必须被拒");
+    }
+
+    #[test]
+    fn loopback_controller_parse() {
+        assert!(is_loopback_controller("127.0.0.1:20174"));
+        assert!(is_loopback_controller("[::1]:20174"));
+        assert!(is_loopback_controller("localhost:20174"));
+        assert!(!is_loopback_controller("0.0.0.0:20174"));
+        assert!(!is_loopback_controller("192.168.1.5:20174"));
+        assert!(!is_loopback_controller("garbage"));
+    }
 
     #[test]
     fn sysctl_forwarding_parse() {

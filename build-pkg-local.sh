@@ -11,10 +11,14 @@ OUT_DIR="$(dirname "$SRC")"
 VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "//; s/"//')
 ARCH=$(uname -m)
 case "$ARCH" in
-  arm64)  XRAY_ASSET=Xray-macos-arm64-v8a.zip; SB_ASSET=sing-box-1.14.9-darwin-arm64.tar.gz; JU_ASSET=juicity-macos-arm64.zip; PKG_ARCH=arm64 ;;
-  x86_64) XRAY_ASSET=Xray-macos-64.zip;       SB_ASSET=sing-box-1.14.9-darwin-amd64.tar.gz; JU_ASSET=juicity-macos-x86_64.zip; PKG_ARCH=x86_64 ;;
+  arm64)  XRAY_ASSET=Xray-macos-arm64-v8a.zip; SB_ASSET=sing-box-1.14.9-darwin-arm64.tar.gz; SB_SHA=eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5; JU_ASSET=juicity-macos-arm64.zip; JU_SHA=75f5a5ff8cdfd6872fa63479e6bc1ec517fb6ddbe807c39e7657abb4e20f0595; PKG_ARCH=arm64 ;;
+  x86_64) XRAY_ASSET=Xray-macos-64.zip;       SB_ASSET=sing-box-1.14.9-darwin-amd64.tar.gz; SB_SHA=fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6; JU_ASSET=juicity-macos-x86_64.zip; JU_SHA=0b97edf3f790ecc26e123156c54fc874a764f79f101a642e13455a0416019f8a; PKG_ARCH=x86_64 ;;
   *) echo "不支持的架构: $ARCH"; exit 1 ;;
 esac
+# 钉值校验（与 main.rs SINGBOX_SHA256/JUICITY_SHA256 同步，升级核心版本时三处一起改）
+verify_sha() { # verify_sha <文件> <期望哈希> <名称>
+  python3 -c "import hashlib,sys; got=hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest(); print(sys.argv[3], 'sha256', got); sys.exit(0 if got==sys.argv[2] else sys.argv[3]+' sha256 mismatch')" "$1" "$2" "$3"
+}
 echo "== HapFQ $VERSION 本地打包 ($PKG_ARCH) =="
 
 WORK=$(mktemp -d /tmp/hapfq-pkg.XXXXXX)
@@ -57,6 +61,7 @@ fi
 if [ ! -f "$STAGE/sing-box" ]; then
   echo "下载 sing-box v1.14.9 ..."
   fetch "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/$SB_ASSET" "$WORK/singbox.tar.gz" "sing-box" "~/.hapfq/sing-box"
+  verify_sha "$WORK/singbox.tar.gz" "$SB_SHA" "sing-box"
   mkdir -p "$WORK/sbx"
   if ! tar -xzf "$WORK/singbox.tar.gz" -C "$WORK/sbx"; then
     echo "sing-box 压缩包解压失败（下载可能不完整）：手动下载 https://github.com/SagerNet/sing-box/releases/download/v1.14.9/$SB_ASSET 解压后把 sing-box 放到 ~/.hapfq/sing-box 再重跑本脚本。" >&2
@@ -74,12 +79,13 @@ if [ ! -f "$STAGE/juicity-client" ]; then
     exit 1
   fi
   mkdir -p "$WORK/jux"
-  if ! python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux" || [ ! -f "$WORK/jux/juicity-client" ]; then
-    echo "juicity 压缩包不完整（续传文件可能损坏），删除后全量重下一次 ..."
+  if ! verify_sha "$WORK/juicity.zip" "$JU_SHA" "juicity"; then
+    echo "juicity 压缩包校验不通过（续传文件可能损坏），删除后全量重下一次 ..."
     rm -f "$WORK/juicity.zip"; rm -rf "$WORK/jux"; mkdir -p "$WORK/jux"
     fetch "$JU_URL" "$WORK/juicity.zip" "juicity" "~/.hapfq/juicity-client"
-    python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux"
+    verify_sha "$WORK/juicity.zip" "$JU_SHA" "juicity"
   fi
+  python3 -m zipfile -e "$WORK/juicity.zip" "$WORK/jux"
   cp "$WORK/jux/juicity-client" "$STAGE/"
 fi
 chmod +x "$STAGE/hapfq" "$STAGE/xray" "$STAGE/sing-box" "$STAGE/juicity-client"

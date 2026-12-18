@@ -189,10 +189,27 @@ pub async fn tcping(node: &Node, timeout: Duration) -> Result<Duration> {
     Ok(start.elapsed())
 }
 
+/// TCP 测速并发上限：TCP 握手无临时核心开销，可比真测速（4）宽松；
+/// 500 节点全超时最坏约 500/16×5s ≈ 156 秒（串行是 42 分钟）。
+pub const TCPING_CONCURRENCY: usize = 16;
+
+/// 并发 TCP 测速：Semaphore 限流 + JoinSet 收集，结果按输入顺序返回。
 pub async fn tcping_all(nodes: &[Node], timeout: Duration) -> Vec<(String, Option<Duration>)> {
-    let mut out = Vec::new();
-    for n in nodes {
-        out.push((n.name.clone(), tcping(n, timeout).await.ok()));
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(TCPING_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let sem = std::sync::Arc::clone(&sem);
+        let node = n.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await.ok();
+            (i, tcping(&node, timeout).await.ok())
+        });
+    }
+    let mut out: Vec<(String, Option<Duration>)> = nodes.iter().map(|n| (n.name.clone(), None)).collect();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((i, lat)) = joined {
+            out[i].1 = lat;
+        }
     }
     out
 }
@@ -363,6 +380,28 @@ mod tests {
     async fn tcping_dead_node_times_out() {
         let node = Node { name: "dead".into(), protocol: Protocol::Vless, address: "127.0.0.1".into(), port: 1, ..Default::default() };
         assert!(tcping(&node, Duration::from_millis(500)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tcping_all_concurrent_preserves_order() {
+        // 本地监听一个端口做活节点，其余死节点：结果顺序与输入一致，活节点有延迟
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+        let mk = |name: &str, port: u16| Node { name: name.into(), protocol: Protocol::Vless, address: "127.0.0.1".into(), port, ..Default::default() };
+        let nodes = vec![mk("dead1", 1), mk("live", live_port), mk("dead2", 2)];
+        let out = tcping_all(&nodes, Duration::from_millis(800)).await;
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, "dead1");
+        assert!(out[0].1.is_none());
+        assert_eq!(out[1].0, "live");
+        assert!(out[1].1.is_some(), "活节点应有延迟: {:?}", out[1]);
+        assert_eq!(out[2].0, "dead2");
+        assert!(out[2].1.is_none());
     }
 
     #[test]

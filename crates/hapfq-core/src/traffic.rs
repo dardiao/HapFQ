@@ -610,7 +610,7 @@ impl HistoryRange {
             _ => HistoryRange::Today,
         }
     }
-    fn days(self) -> i64 {
+    pub fn days(self) -> i64 {
         match self {
             HistoryRange::Today => 1,
             HistoryRange::Days7 => 7,
