@@ -86,7 +86,6 @@ var
 begin
   if CurStep = ssPostInstall then
     Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  end;
 end;
 
 // ProxyServer 是否指向给定端口（端口后须是非数字或串尾，避免 20170 误配 201701）

@@ -4,7 +4,7 @@ APP=/usr/local/hapfq
 LOG=/tmp/hapfq-install.log
 exec >>"$LOG" 2>&1
 echo "== hapfq postinstall $(date) =="
-echo "install hardening: wait-removal+bootstrap-retry+health-90s (2.6.9)"
+echo "install hardening: wait-removal+bootstrap-retry+health-90s (2.6.10)"
 
 # 等 launchd job 真正拆除：launchctl print 查不到才算拆除完成。
 # bootout 是异步的，旧守护优雅停机（停核心/TUN/系统代理）最长约 20 秒量级；

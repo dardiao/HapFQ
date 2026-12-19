@@ -14149,6 +14149,53 @@ mod tests {
     }
 
     #[test]
+    fn iss_code_begin_end_balanced() {
+        // hapfq.iss [Code] 段 begin/end 必须配平：2.6.9 发布构建曾因 CurStepChanged
+        // 多一个 end; 在 ISCC 编译步失败（period expected），本地与 VM 均无 ISCC 可验，
+        // 以词级配平计数兜底（剥字符串与 // 注释后数 begin/end 整词）。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        let code = iss.split("[Code]").nth(1).expect("须有 [Code] 段");
+        let mut cleaned = String::new();
+        let mut chars = code.chars().peekable();
+        let mut in_str = false;
+        while let Some(c) = chars.next() {
+            if in_str {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        in_str = false;
+                    }
+                }
+            } else if c == '\'' {
+                in_str = true;
+            } else if c == '/' && chars.peek() == Some(&'/') {
+                for c2 in chars.by_ref() {
+                    if c2 == '\n' {
+                        cleaned.push('\n');
+                        break;
+                    }
+                }
+            } else {
+                cleaned.push(c);
+            }
+        }
+        let mut begins = 0usize;
+        let mut ends = 0usize;
+        for word in cleaned.split(|c: char| !c.is_ascii_alphabetic()) {
+            if word.eq_ignore_ascii_case("begin") {
+                begins += 1;
+            } else if word.eq_ignore_ascii_case("end") {
+                ends += 1;
+            }
+        }
+        assert!(begins > 0, "[Code] 段应有 begin");
+        assert_eq!(begins, ends, "hapfq.iss [Code] begin/end 须配平: begin={begins} end={ends}");
+    }
+
+    #[test]
     fn install_script_has_real_newlines() {
         let script = super::build_install_script(std::path::Path::new("/tmp/hapfq"), std::path::Path::new("/tmp/sing-box"));
         assert!(script.contains("\nmkdir -p /Library/PrivilegedHelperTools\n"), "脚本必须含真实换行");
