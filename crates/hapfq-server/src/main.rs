@@ -14311,6 +14311,16 @@ mod tests {
     }
 
     #[test]
+    fn lan_card_save_before_restart() {
+        // 局域网访问卡按钮顺序与操作顺序一致（真机反馈 2026-12-19 红框）：
+        // 先「保存并生效」后「立即重启守护」，保存按钮在卡片内排在重启按钮之前
+        let card = super::UI.split("局域网访问管理页面").nth(1).expect("须有局域网访问卡");
+        let save_at = card.find("saveAdvSettings").expect("卡内须有保存按钮");
+        let restart_at = card.find("restartDaemon").expect("卡内须有重启按钮");
+        assert!(save_at < restart_at, "保存并生效须排在立即重启守护之前");
+    }
+
+    #[test]
     fn iss_desktop_shortcut_opens_page() {
         // Windows 桌面/开始菜单 HapFQ 图标须走 open-hidden.vbs（hapfq open：
         // 守护在跑恢复托盘+开页面），登录自启仍走 run-hidden.vbs（只拉守护）

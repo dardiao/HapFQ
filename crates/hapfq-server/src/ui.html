@@ -395,9 +395,9 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <div class="subpage hidden" data-subpage="system">
 <div class="card"><h3>局域网访问管理页面</h3>
 <p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
-<button class="ghost" onclick="withBusy(this,restartDaemon)">立即重启守护（短暂中断代理）</button> <span class="muted" id="lanUiState"></span></p>
+<button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="lanUiState"></span></p>
 <p class="row"><span class="muted">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</span></p>
-<p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button></p></div>
+<p class="row"><button class="ghost" onclick="withBusy(this,restartDaemon)">立即重启守护（短暂中断代理）</button></p></div>
 <div class="card"><h3>菜单栏/托盘快捷控制</h3>
 <p class="row"><span class="flabel">托盘图标</span><select id="advTrayEnabled" style="width:auto"><option value="true">开（菜单栏/系统托盘常驻）</option><option value="false">关</option></select>
 <span class="muted">Mac 菜单栏 / Windows 系统托盘的 FQ 图标：灰=核心关、蓝=核心开、绿=TUN 开、黄=TUN 恢复中；点开可开关核心/TUN/系统代理、切换节点、重启守护。保存后立即生效，不重启核心</span></p>
