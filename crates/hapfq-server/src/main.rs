@@ -14321,6 +14321,16 @@ mod tests {
     }
 
     #[test]
+    fn modal_stacking_and_close_x() {
+        // 真机反馈 2026-12-19：①确认弹窗须盖在选择器模态之上（注销确认曾躲在管理会话页下）
+        // ——dlgShade 层级须高于 pickShade；②选择器模态用右上角 × 关闭（不再有底部取消钮）；
+        // ③头像菜单不再有「注销全部会话」入口（只保留在管理会话弹窗内）
+        assert!(super::UI.contains("#dlgShade{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:140"), "确认弹窗层级须为 140（高于 pickShade 130）");
+        assert!(super::UI.contains("dlgclose"), "选择器模态须有右上角 × 关闭钮");
+        assert!(!super::UI.contains("onclick=\"logoutAll()\""), "头像菜单不得再有注销全部会话入口");
+    }
+
+    #[test]
     fn iss_desktop_shortcut_opens_page() {
         // Windows 桌面/开始菜单 HapFQ 图标须走 open-hidden.vbs（hapfq open：
         // 守护在跑恢复托盘+开页面），登录自启仍走 run-hidden.vbs（只拉守护）
