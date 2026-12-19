@@ -502,21 +502,160 @@ fn json_reserved(v: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// 拉取订阅，返回 (正文, subscription-userinfo 头)。userinfo 形如
-/// "upload=..; download=..; total=..; expire=.."，供界面显示流量与到期。
-pub async fn fetch_subscription(url: &str) -> Result<(String, String)> {
+/// 订阅流量/到期信息（subscription-userinfo 响应头解析结果）。
+/// 形如 "upload=1024; download=2048; total=107374182400; expire=1893456000"，
+/// 流量单位字节、expire 为 Unix 秒。字段缺失保持 None（面板不一定全给）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SubUserInfo {
+    #[serde(default)]
+    pub upload: Option<u64>,
+    #[serde(default)]
+    pub download: Option<u64>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub expire: Option<i64>,
+}
+
+impl SubUserInfo {
+    /// 已用流量（upload+download）；两者都缺失时 None
+    pub fn used(&self) -> Option<u64> {
+        match (self.upload, self.download) {
+            (None, None) => None,
+            (u, d) => Some(u.unwrap_or(0).saturating_add(d.unwrap_or(0))),
+        }
+    }
+    /// 剩余流量；total 缺失或已用缺失时 None
+    pub fn remaining(&self) -> Option<u64> {
+        Some(self.total?.saturating_sub(self.used()?))
+    }
+    /// 是否已过期（expire 早于 now）；无 expire 时 false
+    pub fn expired(&self, now: i64) -> bool {
+        self.expire.is_some_and(|e| e > 0 && e < now)
+    }
+    /// 剩余占比 <10%（含已用尽）；total 为 0 或缺失时 false（0 常表示不限量）
+    pub fn low_remaining(&self) -> bool {
+        match (self.total, self.remaining()) {
+            (Some(t), Some(r)) if t > 0 => r * 10 < t,
+            _ => false,
+        }
+    }
+    /// 字段级合并（2.5.0 审计 M1）：新响应带了的字段（Some）覆盖，
+    /// 没带的字段保留旧值——面板某次只回部分字段时流量条不消失。
+    /// 显式 0 是 Some，照常覆盖（显示层对 0 有守卫）。
+    pub fn merge_from(&mut self, newer: &SubUserInfo) {
+        if newer.upload.is_some() {
+            self.upload = newer.upload;
+        }
+        if newer.download.is_some() {
+            self.download = newer.download;
+        }
+        if newer.total.is_some() {
+            self.total = newer.total;
+        }
+        if newer.expire.is_some() {
+            self.expire = newer.expire;
+        }
+    }
+}
+
+/// 解析 subscription-userinfo 头。无任何可识别字段时返回 None
+/// （调用方据此保留旧值，不把无头响应误判成流量清零）。
+pub fn parse_subscription_userinfo(s: &str) -> Option<SubUserInfo> {
+    let mut info = SubUserInfo::default();
+    let mut seen = false;
+    for kv in s.split(';') {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        let v = v.trim();
+        // 个别面板给浮点写法（123.0），整数解析失败时退 f64 取整
+        let num = v.parse::<u64>().ok().or_else(|| v.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
+        // 字段级容错（2.5.0 审计 M1）：只有值可解析时才写字段并置 seen——
+        // 键存在但值不可解析（如 total=unlimited）或重复键后值坏掉时，
+        // 不能把先前的好值清成 None。显式数字 0 是可解析值，照常写入
+        // （显示层对 total=0/expire=0 已有守卫，不会误显示）。
+        let Some(num) = num else { continue };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "upload" => {
+                info.upload = Some(num);
+                seen = true;
+            }
+            "download" => {
+                info.download = Some(num);
+                seen = true;
+            }
+            "total" => {
+                info.total = Some(num);
+                seen = true;
+            }
+            "expire" => {
+                info.expire = Some(num as i64);
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(info)
+}
+
+/// profile-title 头解码：面板常把含中文的标题 base64 编码后放进响应头
+/// （HTTP 头只能放 ASCII）。仅当解码结果是合法 UTF-8 且（含非 ASCII 或
+/// 原文带 base64 填充 '='）时才采用解码结果，避免把恰好形似 base64 的
+/// 纯 ASCII 标题（如 "Test"）误解码成乱码。
+pub fn decode_profile_title(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let decoded = STANDARD
+        .decode(raw)
+        .ok()
+        .or_else(|| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw).ok())
+        .and_then(|b| String::from_utf8(b).ok());
+    if let Some(d) = decoded {
+        let d = d.trim().to_string();
+        if !d.is_empty() && d != raw && (d.chars().any(|c| !c.is_ascii()) || raw.ends_with('=')) {
+            return d;
+        }
+    }
+    raw.to_string()
+}
+
+/// 订阅响应头汇总：原始 userinfo 串（兼容旧显示）、解析后的流量信息、
+/// profile-title（已解码）与 profile-web-page-url（仅认 http/https）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SubHeaders {
+    pub userinfo_raw: String,
+    pub userinfo: Option<SubUserInfo>,
+    pub profile_title: String,
+    pub profile_url: String,
+}
+
+/// 由三个原始头值组装 SubHeaders（纯函数，守护端从响应头按字节 lossy 取值后调用）。
+pub fn sub_headers_from(userinfo_raw: &str, profile_title_raw: &str, profile_url_raw: &str) -> SubHeaders {
+    let url = profile_url_raw.trim();
+    SubHeaders {
+        userinfo_raw: userinfo_raw.trim().to_string(),
+        userinfo: parse_subscription_userinfo(userinfo_raw),
+        profile_title: decode_profile_title(profile_title_raw),
+        profile_url: if url.starts_with("http://") || url.starts_with("https://") { url.to_string() } else { String::new() },
+    }
+}
+
+/// 从 reqwest 响应头提取订阅头（按字节 lossy 解码，保住未编码的 UTF-8 标题）。
+pub fn sub_headers_from_map(headers: &reqwest::header::HeaderMap) -> SubHeaders {
+    let get = |k: &str| headers.get(k).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()).unwrap_or_default();
+    sub_headers_from(&get("subscription-userinfo"), &get("profile-title"), &get("profile-web-page-url"))
+}
+
+/// 拉取订阅，返回 (正文, 订阅响应头)。
+pub async fn fetch_subscription(url: &str) -> Result<(String, SubHeaders)> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("hapfq/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let resp = client.get(url).send().await?.error_for_status()?;
-    let userinfo = resp
-        .headers()
-        .get("subscription-userinfo")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    Ok((resp.text().await?, userinfo))
+    let headers = sub_headers_from_map(resp.headers());
+    Ok((resp.text().await?, headers))
 }
 
 #[cfg(test)]
@@ -752,5 +891,88 @@ mod tests {
         let (out, removed) = filter_nodes(vec![mk("日本-01")], "火星", "");
         assert!(out.is_empty());
         assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn userinfo_parse_full_and_partial() {
+        let i = parse_subscription_userinfo("upload=1024; download=2048; total=107374182400; expire=1893456000").unwrap();
+        assert_eq!(i.used(), Some(3072));
+        assert_eq!(i.remaining(), Some(107374182400 - 3072));
+        assert_eq!(i.expire, Some(1893456000));
+        assert!(!i.expired(1700000000));
+        assert!(i.expired(1900000000));
+        assert!(!i.low_remaining());
+        // 缺字段、空格、大小写、浮点写法
+        let p = parse_subscription_userinfo(" Download=95.0 ;TOTAL=100").unwrap();
+        assert_eq!(p.download, Some(95));
+        assert_eq!(p.upload, None);
+        assert_eq!(p.used(), Some(95));
+        assert!(p.low_remaining(), "剩余 5% 应判低余量");
+        // total=0 表示不限量：不判低余量
+        let z = parse_subscription_userinfo("upload=1; total=0").unwrap();
+        assert!(!z.low_remaining());
+        // 无可识别字段 → None（保留旧值语义）
+        assert!(parse_subscription_userinfo("").is_none());
+        assert!(parse_subscription_userinfo("foo=bar; baz=1").is_none());
+        // expire=0 不算过期
+        assert!(!parse_subscription_userinfo("expire=0").unwrap().expired(1900000000));
+    }
+
+    /// 审计 M1 回归：不可解析字段不得清掉已有值（解析层 + 合并层）。
+    #[test]
+    fn userinfo_unparsable_fields_never_clobber() {
+        // total=unlimited：该字段不可解析 → 整体无可识别字段 → None（保留旧值）
+        assert!(parse_subscription_userinfo("total=unlimited").is_none());
+        // 重复键后值坏掉：先前的好值保留
+        let i = parse_subscription_userinfo("upload=100; upload=abc; download=5").unwrap();
+        assert_eq!(i.upload, Some(100), "坏掉的重复键不得清掉好值");
+        assert_eq!(i.used(), Some(105));
+        // 重复键后值可解析：后值覆盖（面板最新口径）
+        let i = parse_subscription_userinfo("upload=100; upload=200").unwrap();
+        assert_eq!(i.upload, Some(200));
+        // 部分字段响应经字段级合并：缺的字段保留旧值，带的字段更新
+        let mut old = parse_subscription_userinfo("upload=10; download=20; total=1000; expire=1893456000").unwrap();
+        let partial = parse_subscription_userinfo("download=55").unwrap();
+        old.merge_from(&partial);
+        assert_eq!(old.upload, Some(10), "响应缺 upload 时保留旧值");
+        assert_eq!(old.download, Some(55));
+        assert_eq!(old.total, Some(1000));
+        assert_eq!(old.expire, Some(1893456000));
+        // 显式 0 是可解析值：照常覆盖（显示层对 0 有守卫）
+        let zero = parse_subscription_userinfo("total=0; expire=0").unwrap();
+        old.merge_from(&zero);
+        assert_eq!(old.total, Some(0));
+        assert_eq!(old.expire, Some(0));
+        assert_eq!(old.upload, Some(10), "0 覆盖只影响带的字段");
+        // 全部字段不可解析的响应合并后旧值全保留
+        let mut old2 = parse_subscription_userinfo("upload=7; total=70").unwrap();
+        if let Some(none_info) = parse_subscription_userinfo("total=unlimited; expire=never") {
+            old2.merge_from(&none_info);
+        }
+        assert_eq!(old2.total, Some(70));
+        assert_eq!(old2.upload, Some(7));
+    }
+
+    #[test]
+    fn profile_title_decode() {
+        assert_eq!(decode_profile_title("My Airport"), "My Airport");
+        // base64 中文标题
+        let enc = STANDARD.encode("我的机场");
+        assert_eq!(decode_profile_title(&enc), "我的机场");
+        // 恰好形似 base64 的纯 ASCII 标题不误解码
+        assert_eq!(decode_profile_title("Test"), "Test");
+        assert_eq!(decode_profile_title(""), "");
+        assert_eq!(decode_profile_title("  spaced  "), "spaced");
+    }
+
+    #[test]
+    fn sub_headers_from_shapes() {
+        let h = sub_headers_from("upload=1; total=10", &STANDARD.encode("机场A"), "https://panel.example.com/");
+        assert_eq!(h.userinfo.unwrap().total, Some(10));
+        assert_eq!(h.profile_title, "机场A");
+        assert_eq!(h.profile_url, "https://panel.example.com/");
+        // 非 http(s) 的 profile_url 丢弃
+        assert_eq!(sub_headers_from("", "", "javascript:alert(1)").profile_url, "");
+        assert_eq!(sub_headers_from("", "", "ftp://x").profile_url, "");
     }
 }

@@ -4,11 +4,79 @@ APP=/usr/local/hapfq
 LOG=/tmp/hapfq-install.log
 exec >>"$LOG" 2>&1
 echo "== hapfq postinstall $(date) =="
+echo "install hardening: wait-removal+bootstrap-retry+health-90s (2.6.9)"
+
+# 等 launchd job 真正拆除：launchctl print 查不到才算拆除完成。
+# bootout 是异步的，旧守护优雅停机（停核心/TUN/系统代理）最长约 20 秒量级；
+# 旧版只等端口 5 秒就 bootstrap，旧 job 还在时 bootstrap 必然失败且被吞，
+# 新守护永远不被加载（2026-12-18 2.4.0 装包页面打不开根因）。
+# 用法：wait_launchd_job_removed <job目标> <上限秒>；拆除返回 0，超时返回 1。
+wait_launchd_job_removed() {
+  _target="$1"
+  _max="$2"
+  _i=0
+  while launchctl print "$_target" >/dev/null 2>&1; do
+    if [ "$_i" -ge "$_max" ]; then
+      echo "WARN: job $_target 在 ${_max}s 内未拆除完成"
+      return 1
+    fi
+    sleep 1
+    _i=$((_i+1))
+    if [ $((_i % 10)) -eq 0 ]; then
+      echo "等待 job 拆除: $_target（已等 ${_i}s）"
+    fi
+  done
+  echo "job 已拆除: $_target（等了 ${_i}s）"
+  return 0
+}
+
+# bootstrap 逐轮重试：每轮结果与 stderr 都进安装日志，不再静默 || true。
+# 用法：bootstrap_with_retry <域> <plist路径> <标签>；成功返回 0。
+bootstrap_with_retry() {
+  _domain="$1"
+  _plist="$2"
+  _label="$3"
+  _attempt=1
+  while [ "$_attempt" -le 6 ]; do
+    if launchctl bootstrap "$_domain" "$_plist"; then
+      echo "bootstrap 成功: $_label（第 ${_attempt} 轮）"
+      return 0
+    else
+      echo "bootstrap 失败: $_label（第 ${_attempt} 轮 rc=$?）"
+    fi
+    # job 已 loaded 时 bootstrap 也会报错：查到 job 在册即视为已拉起
+    if launchctl print "$_domain/$_label" >/dev/null 2>&1; then
+      echo "bootstrap 后 job 已在册: $_label（第 ${_attempt} 轮）"
+      return 0
+    fi
+    sleep 2
+    _attempt=$((_attempt+1))
+  done
+  echo "WARN: bootstrap 6 轮未成功: $_label"
+  return 1
+}
+
+# 把本次安装日志耐久化一份到 ~/.hapfq（/tmp 重启即清，失败证据不丢）
+copy_install_log_durable() {
+  if [ -n "$USER_HOME" ]; then
+    mkdir -p "$USER_HOME/.hapfq" 2>/dev/null || true
+    _dest="$USER_HOME/.hapfq/install-$(date +%Y%m%d-%H%M%S).log"
+    if cp "$LOG" "$_dest" 2>/dev/null; then
+      chown "$CONSOLE_USER" "$_dest" 2>/dev/null || true
+      echo "安装日志已耐久化: $_dest"
+    else
+      echo "WARN: 安装日志耐久化失败: $_dest"
+    fi
+  fi
+}
+
 # 先经 helper socket 正规停 TUN（helper 会等 sing-box 退出、路由正常回收），再停 helper
 if [ -S /var/run/hapfq-helper.sock ]; then
   printf '{"cmd":"stop"}\n' | nc -U /var/run/hapfq-helper.sock >/dev/null 2>&1 || true
 fi
 launchctl bootout system/com.hapfq.helper 2>/dev/null || true
+# 等 helper job 真拆除再换二进制/bootstrap，避免新 helper bootstrap 撞旧 job 落空
+wait_launchd_job_removed "system/com.hapfq.helper" 20 || true
 # 等 TUN sing-box 真退出（看门狗回收最长约 3 秒），超时才强杀
 i=0
 while pgrep -f hapfq-sing-box >/dev/null 2>&1 && [ $i -lt 25 ]; do
@@ -38,8 +106,23 @@ cat > /Library/LaunchDaemons/com.hapfq.helper.plist <<'PLIST'
 <key>StandardErrorPath</key><string>/var/log/hapfq-helper.log</string>
 </dict></plist>
 PLIST
-launchctl bootstrap system /Library/LaunchDaemons/com.hapfq.helper.plist || true
+bootstrap_with_retry "system" /Library/LaunchDaemons/com.hapfq.helper.plist "com.hapfq.helper" || true
+# 等 helper socket 就绪再继续（旧版不等：守护启动对账撞上 helper 未就绪会多绕一轮）
+i=0
+while [ ! -S /var/run/hapfq-helper.sock ] && [ $i -lt 15 ]; do
+  sleep 1
+  i=$((i+1))
+  if [ $i -eq 8 ]; then
+    bootstrap_with_retry "system" /Library/LaunchDaemons/com.hapfq.helper.plist "com.hapfq.helper" || true
+  fi
+done
+if [ -S /var/run/hapfq-helper.sock ]; then
+  echo "helper socket 就绪（等了 ${i}s）"
+else
+  echo "WARN: helper socket 15s 未就绪，守护启动对账将自行重试"
+fi
 # 守护 LaunchAgent（每用户登录自启，数据目录 ~/.hapfq）
+# ThrottleInterval=2：bind 失败类重拉自愈从 launchd 默认约 10s 缩到 2s
 cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -47,41 +130,87 @@ cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
 <key>Label</key><string>com.hapfq</string>
 <key>ProgramArguments</key><array><string>$APP/hapfq</string></array>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>2</integer>
 <key>StandardOutPath</key><string>/tmp/hapfq-daemon.log</string>
 <key>StandardErrorPath</key><string>/tmp/hapfq-daemon.log</string>
 </dict></plist>
 PLIST
 # 为当前登录用户立即启动并打开页面
 CONSOLE_USER=$(stat -f %Su /dev/console)
+USER_HOME=""
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   UID_NUM=$(id -u "$CONSOLE_USER")
   # 脚本部署时代的每用户 LaunchAgent 与本包的 /Library/LaunchAgents 同名 com.hapfq，
   # 两份都在会在下次登录时抢同一标签、可能拉起旧二进制；本包接管自启，删旧的那份
   USER_HOME=$(eval echo "~$CONSOLE_USER")
   rm -f "$USER_HOME/Library/LaunchAgents/com.hapfq.plist"
-  launchctl bootout "gui/$UID_NUM/com.hapfq" 2>/dev/null || true
-  # bootout 是异步的：等 2017 端口释放再 bootstrap，避免新守护撞 AddrInUse
+  # bootout 前记下旧守护 pid：拆除判定 = job 查不到 + 旧进程真退出 + 端口释放
+  OLD_PIDS=$(pgrep -f "$APP/hapfq" 2>/dev/null || true)
+  echo "旧守护 pid: ${OLD_PIDS:-（无）}"
+  if launchctl bootout "gui/$UID_NUM/com.hapfq"; then
+    echo "bootout 已发出: gui/$UID_NUM/com.hapfq"
+  else
+    echo "bootout 返回 rc=$?（job 可能本就不在册）: gui/$UID_NUM/com.hapfq"
+  fi
+  # 等拆除：上限 60s（旧守护优雅停机最长约 20s 量级，留 3 倍裕量）
+  wait_launchd_job_removed "gui/$UID_NUM/com.hapfq" 60 || true
+  # 等旧进程真退出
+  for _pid in $OLD_PIDS; do
+    _i=0
+    while kill -0 "$_pid" 2>/dev/null && [ "$_i" -lt 30 ]; do
+      sleep 1
+      _i=$((_i+1))
+    done
+    if kill -0 "$_pid" 2>/dev/null; then
+      echo "WARN: 旧守护 pid $_pid 30s 未退出"
+    else
+      echo "旧守护 pid $_pid 已退出（等了 ${_i}s）"
+    fi
+  done
+  # 等 2017 端口释放（job 拆除后端口应随即释放，此处兜底确认）
   i=0
-  while lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1 && [ $i -lt 25 ]; do
-    sleep 0.2
+  while lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1 && [ $i -lt 15 ]; do
+    sleep 1
     i=$((i+1))
   done
-  launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
-  # 按包内 VERSION 校验新守护真的起来了（只看有响应可能验到旧守护）
+  if lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "WARN: 2017 端口 15s 未释放（占用者见下）"
+    lsof -nP -iTCP:2017 -sTCP:LISTEN || true
+  else
+    echo "2017 端口已释放（等了 ${i}s）"
+  fi
+  bootstrap_with_retry "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist "com.hapfq" || true
+  # 按包内 VERSION 校验新守护真的起来了（只看有响应可能验到旧守护）。
+  # 健康窗 90s：job 不在册就再 bootstrap，在册无应答满 20s 补 kickstart（不带 -k），
+  # 每轮动作都进日志；最终失败写 FAIL 并以非零退出，不再吞失败报成功。
   EXPECTED=$(cat "$APP/VERSION" 2>/dev/null || echo "")
   OK=""
-  i=0
-  while [ $i -lt 20 ]; do
-    sleep 0.5
-    # bootout 异步竞态时首轮 bootstrap 可能落空：3 秒还没起来就再 bootstrap 一次
-    if [ $i -eq 6 ]; then
-      launchctl bootstrap "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist || true
-    fi
-    RESP=$(curl -s --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "")
+  RESP=""
+  _start=$(date +%s)
+  _elapsed=0
+  _last_kick_at=0
+  _kicks=0
+  while [ "$_elapsed" -lt 90 ]; do
+    RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "")
     case "$RESP" in
       *'"version":"'"$EXPECTED"'"'*) OK=1; break ;;
     esac
-    i=$((i+1))
+    _elapsed=$(( $(date +%s) - _start ))
+    if ! launchctl print "gui/$UID_NUM/com.hapfq" >/dev/null 2>&1; then
+      echo "健康检查 ${_elapsed}s: job 不在册，重新 bootstrap"
+      bootstrap_with_retry "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist "com.hapfq" || true
+      _last_kick_at=$_elapsed
+    elif [ $((_elapsed - _last_kick_at)) -ge 20 ] && [ "$_kicks" -lt 3 ]; then
+      _kicks=$((_kicks+1))
+      if launchctl kickstart "gui/$UID_NUM/com.hapfq"; then
+        echo "健康检查 ${_elapsed}s: job 在册无应答，kickstart 第 ${_kicks} 次成功"
+      else
+        echo "健康检查 ${_elapsed}s: kickstart 第 ${_kicks} 次失败 rc=$?"
+      fi
+      _last_kick_at=$_elapsed
+    fi
+    sleep 1
+    _elapsed=$(( $(date +%s) - _start ))
   done
   # 一键恢复入口双写：页面打不开时双击即可（停 TUN/核心/代理 + 拉起守护 + 开页面）。
   # 保底正本写 /Applications（root 可写、不受 TCC 限制）；桌面在在线更新（root installer）
@@ -103,12 +232,27 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     echo "WARN: 桌面恢复入口写入失败（在线更新时 TCC 拒绝属预期，保底入口在 /Applications，守护启动后自检补写）"
   fi
   if [ -n "$OK" ]; then
-    echo "daemon $EXPECTED up"
+    echo "daemon $EXPECTED up（健康检查 ${_elapsed}s，kickstart ${_kicks} 次）"
     launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+    copy_install_log_durable
+    echo "== postinstall done =="
+    exit 0
   else
-    echo "WARN: daemon $EXPECTED not verified in 10s; resp=$RESP"
-    echo "手动恢复: launchctl bootstrap gui/$UID_NUM /Library/LaunchAgents/com.hapfq.plist"
+    echo "FAIL: daemon $EXPECTED not up after 90s; resp=$RESP"
+    echo "--- launchctl print gui/$UID_NUM/com.hapfq ---"
+    launchctl print "gui/$UID_NUM/com.hapfq" || echo "（job 不在册）"
+    echo "--- lsof 2017 ---"
+    lsof -nP -iTCP:2017 || true
+    echo "--- /tmp/hapfq-daemon.log 尾 30 行 ---"
+    tail -n 30 /tmp/hapfq-daemon.log 2>/dev/null || echo "（无此文件）"
+    echo "--- ~/.hapfq/daemon.log 尾 30 行 ---"
+    tail -n 30 "$USER_HOME/.hapfq/daemon.log" 2>/dev/null || echo "（无此文件）"
+    echo "手动恢复: 双击桌面「HapFQ紧急恢复」或运行 /usr/local/hapfq/hapfq rescue"
+    copy_install_log_durable
+    echo "== postinstall FAIL =="
+    exit 1
   fi
 fi
+echo "无控制台登录用户，跳过守护立即启动（登录后 LaunchAgent 自启）"
 echo "== postinstall done =="
 exit 0

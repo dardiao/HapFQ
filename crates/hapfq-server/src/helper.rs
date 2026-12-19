@@ -191,7 +191,8 @@ fn validate_config(cfg: &Value) -> Result<(), String> {
             }
         }
     }
-    // route：规则动作白名单；rule_set 只许本地 .srs（remote 会让 root 拉任意 URL）
+    // route：规则动作白名单；rule_set 只许本地 .srs/.json（remote 会让 root 拉任意 URL；
+    // .json 为 2.5.0 文本规则集的 source 格式本地文件，同样只读本地路径）
     if let Some(rules) = cfg.pointer("/route/rules").and_then(|v| v.as_array()) {
         for r in rules {
             if let Some(action) = r.get("action").and_then(|v| v.as_str()) {
@@ -207,8 +208,14 @@ fn validate_config(cfg: &Value) -> Result<(), String> {
                 return Err("rule_set 只允许本地类型".into());
             }
             let path = s.get("path").and_then(|v| v.as_str()).ok_or("rule_set 缺少 path")?;
-            if !path.ends_with(".srs") || path.split(['/', '\\']).any(|seg| seg == "..") {
+            if !(path.ends_with(".srs") || path.ends_with(".json")) || path.split(['/', '\\']).any(|seg| seg == "..") {
                 return Err(format!("rule_set 路径不合法: {path}"));
+            }
+            // format 与扩展名须一致（生成器恒如此；不一致的配置不放行）
+            match s.get("format").and_then(|v| v.as_str()) {
+                Some("binary") if path.ends_with(".srs") => {}
+                Some("source") if path.ends_with(".json") => {}
+                other => return Err(format!("rule_set format 与路径不一致: {other:?} {path}")),
             }
         }
     }
@@ -1623,7 +1630,7 @@ pub fn run_update_run() -> anyhow::Result<()> {
                 write_state("done", s.code(), "安装器未拉起守护，已由更新任务补拉");
                 return Ok(());
             }
-            let e = "setup.exe 已完成但新守护未在 90 秒内以新版本应答 2017：请双击桌面「HapFQ 紧急恢复」".to_string();
+            let e = "setup.exe 已完成但新守护未在 90 秒内以新版本应答 2017：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue".to_string();
             write_state("failed", s.code(), &e);
             Err(anyhow::anyhow!(e))
         }
@@ -1745,6 +1752,41 @@ mod tests {
         let s = Setting { port_sharing: true, dns_mode: "custom".into(), dns_servers: "223.5.5.5\nhttps://dns.google/dns-query".into(), dns_hosts: "router.local=192.168.1.1".into(), ..Default::default() };
         let native2 = add_tun_inbound(generate_singbox(&node, &s, &Ports::default(), dir, &rules, &[]).unwrap(), &s, dir, &rules);
         assert!(validate_config(&native2).is_ok(), "端口共享/自定义 DNS 配置被误拒: {:?}", validate_config(&native2));
+        // 2.5.0：文本规则集（source .json）+ 进程规则的链式 TUN 配置
+        use hapfq_core::chain::GenCtx;
+        use hapfq_core::rules::parse_rules;
+        use hapfq_core::ruleset::{ResolvedRuleset, RulesetFile};
+        use hapfq_core::singbox_gen::generate_singbox_tun_chain_ctx;
+        let prules = parse_rules("ruleset:ads -> block\nprocess:WeChat -> direct\ndefault -> proxy\n").unwrap();
+        let rs = vec![ResolvedRuleset {
+            name: "ads".into(),
+            tag: "user-ads".into(),
+            file: Some(RulesetFile { path: std::path::PathBuf::from("/Users/x/.hapfq/rulesets/ads.json"), binary: false }),
+            entries: None,
+            matcher: None,
+            entries_error: String::new(),
+            unsupported: 0,
+            xray_dropped: 0,
+            warning: String::new(),
+        }];
+        let ctx = GenCtx { rulesets: &rs, chain: None };
+        let chain2 = generate_singbox_tun_chain_ctx(&Setting::default(), 20170, &[], &[], &[], dir, &prules, &[], &ctx);
+        assert!(validate_config(&chain2).is_ok(), "文本规则集 TUN 配置被误拒: {:?}", validate_config(&chain2));
+        // .srs 二进制规则集同样放行
+        let rs2 = vec![ResolvedRuleset {
+            name: "ads".into(),
+            tag: "user-ads".into(),
+            file: Some(RulesetFile { path: std::path::PathBuf::from("/Users/x/.hapfq/rulesets/ads.srs"), binary: true }),
+            entries: None,
+            matcher: None,
+            entries_error: String::new(),
+            unsupported: 0,
+            xray_dropped: 0,
+            warning: String::new(),
+        }];
+        let ctx2 = GenCtx { rulesets: &rs2, chain: None };
+        let chain3 = generate_singbox_tun_chain_ctx(&Setting::default(), 20170, &[], &[], &[], dir, &prules, &[], &ctx2);
+        assert!(validate_config(&chain3).is_ok(), ".srs 规则集 TUN 配置被误拒: {:?}", validate_config(&chain3));
     }
 
     /// 白名单负例：提权面字段必须被拒。

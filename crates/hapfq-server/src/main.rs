@@ -20,10 +20,10 @@ use hapfq_core::{
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_rules},
     selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
     setting::{Ports, Setting},
-    singbox_gen::{add_tun_inbound, generate_singbox, generate_singbox_auto, generate_singbox_tun_chain, CLASH_API_PORT},
+    singbox_gen::CLASH_API_PORT,
     state::{data_dir, load_state, save_state, Account, OutboundGroup, State, Subscription},
     subscription::{dedupe_nodes, filter_nodes, parse_subscription_report},
-    xray_gen::{generate_xray, generate_xray_auto, stats_api_port},
+    xray_gen::stats_api_port,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,9 +38,15 @@ use std::{
 use tokio::sync::Mutex;
 
 mod helper;
+mod tray_client;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!("ui.html");
+/// 网页图标（2.6.6）：从 assets/logo.webp 同一源图生成，圆角外全透明；
+/// 走静态路由而非 data-URI 内嵌（Safari 不认 data-URI favicon 会回退域名首字符）。
+const FAVICON_ICO: &[u8] = include_bytes!("../../../assets/hapfq.ico");
+const FAVICON_PNG: &[u8] = include_bytes!("../../../assets/favicon.png");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("../../../assets/apple-touch-icon.png");
 const APP_REPO: &str = "dardiao/HapFQ";
 const APP_RELEASE_URL: &str = "https://github.com/dardiao/HapFQ/releases/latest";
 
@@ -557,6 +563,12 @@ struct App {
     core: Mutex<Option<CoreManager>>,
     /// Juicity 链式客户端（随核心生命周期启停，看门狗盯存活）
     juicity: Mutex<Vec<JuicityProc>>,
+    /// 跨家族链式 provider 核心（2.5.0，随核心生命周期启停，看门狗盯存活）：
+    /// (实体键, 子进程)
+    chain_providers: Mutex<Vec<(String, tokio::process::Child)>>,
+    /// 已解析规则集缓存：(缓存键, 解析结果)。键由各规则集 name:hash:format
+    /// 拼成，任一规则集更新后键变化自动重建（连接标注 2 秒轮询不反复解析大文件）
+    rulesets_cache: Mutex<(String, std::sync::Arc<Vec<hapfq_core::ruleset::ResolvedRuleset>>)>,
     logs: Mutex<VecDeque<String>>,
     /// TUN 原生模式（sing-box 家族节点）：核心由特权 helper 以 root 运行，不在 core 里
     tun_native: Mutex<bool>,
@@ -564,14 +576,26 @@ struct App {
     install_step: Mutex<String>,
     /// start_core 进行中深度（巡检在此期间跳过，避免误杀启动中的 TUN/核心）
     starting: Mutex<u32>,
-    /// 守护重启恢复进行中阶段文案（None=未在恢复；状态接口 exposing 给页面显示「恢复中」，
-    /// 恢复窗口内用户点停核心走保留偏好路径，防误触清掉 TUN 偏好）
-    restoring: Mutex<Option<String>>,
+    /// 守护重启恢复进行中阶段文案与起始时刻（None=未在恢复；状态接口 exposing
+    /// 给页面显示「恢复中」，恢复窗口内用户点停核心走保留偏好路径，防误触
+    /// 清掉 TUN 偏好；起始时刻供显示兜底上限判定，阶段更新不重置）
+    restoring: Mutex<Option<(String, std::time::Instant)>>,
+    /// helper TUN 运行观测缓存（最近一次成功观测值与时刻）：托盘状态接口
+    /// 3 秒超时观测不到时用它兜底落定，防 helper 偶发慢响应让托盘 TUN
+    /// 状态抖动；观测到 helper 无响应（调用失败）时清空，不拿旧值冒充
+    tun_helper_cache: Mutex<Option<(bool, i64)>>,
+    /// 托盘快照系统代理 OS 实读缓存（时刻, on, mode, from_os）：托盘 2 秒一轮
+    /// 轮询，OS 实读要起 networksetup/reg 子进程，5 秒内复用缓存防进程风暴
+    tray_sysproxy_cache: Mutex<Option<(i64, bool, String, bool)>>,
     /// 核心启停串行锁：start/stop 全程互斥，防并发启停竞态（回滚递归走 locked 变体）
     core_op_lock: Mutex<()>,
     /// 系统代理操作串行锁：apply/turn_off/看门狗重试互斥，防双标签页并发把
     /// OS 设置写成交错混合态、或核心停后迟到写回指向死端口
     sysproxy_op_lock: Mutex<()>,
+    /// 托盘模式切换串行锁（2.6.5）：TUN↔系统代理一键切换全程互斥，
+    /// 防两次切换交错把模式写成中间态；busy 标记进托盘快照防连点
+    mode_op_lock: Mutex<()>,
+    mode_switch_busy: std::sync::atomic::AtomicBool,
     /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
     shutting_down: std::sync::atomic::AtomicBool,
     /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
@@ -586,6 +610,9 @@ struct App {
     /// 系统代理待恢复模式：恢复时核心启动失败会回滚并清 State.sys_proxy_on，
     /// 这里保留模式证据供看门狗下轮整轮恢复；恢复成功、TUN 接管或用户手动改系统代理时清除
     sysproxy_restore_mode: Mutex<Option<String>>,
+    /// 核心事件页面通知（seq 单调递增）：核心启动失败回滚系统代理、恢复后
+    /// 按偏好恢复系统代理等守护侧动作经 /api/state 下发，页面按 seq 只 toast 一次
+    core_notice: Mutex<CoreNotice>,
     /// 核心运行意图：核心成功启动后为 true、停核心后为 false。核心异常退出时
     /// 看门狗凭它自动重启（纯核心模式无 TUN/系统代理偏好可凭）；手动停核心清掉，
     /// 不会擅自复活。崩溃熔断计数与本次启动时刻同放 CoreCrashState。
@@ -606,6 +633,8 @@ struct App {
     bind_addr: String,
     /// 真测速进度（手动与定时自动共用，页面轮询显示）
     speedtest: Mutex<SpeedtestStatus>,
+    /// 解锁检测互斥：同时只跑一轮（临时核心与请求并发受控）
+    unlock_busy: std::sync::atomic::AtomicBool,
     /// HapFQ 本体版本检查状态（后台 24h 查一次 + 手动触发）
     update_check: Mutex<UpdateCheckState>,
     /// 本体在线更新状态（下载/校验/安装）与取消标记
@@ -627,6 +656,11 @@ struct App {
     singbox_lock: Mutex<()>,
     /// 登录失败限速：来源 IP -> (连续失败次数, 锁定到期 unix 秒)
     login_attempts: Mutex<LoginAttempts>,
+    /// 托盘 token 的 SHA-256（hex）：明文只落在数据目录 tray-token 文件（600），
+    /// 守护内存只存哈希；托盘进程读文件带 X-HapFQ-Tray-Token 头调用 /api/tray/*
+    tray_token_hash: Mutex<String>,
+    /// 托盘子进程（守护按设置开关看护：开则拉起并退避重拉，关/停机则终止）
+    tray_child: Mutex<Option<tokio::process::Child>>,
     // 系统代理开关状态记在 State.sys_proxy_on/sys_proxy_mode（持久化，停核时据此自动关闭）
 }
 
@@ -1148,8 +1182,233 @@ async fn get_traffic(AxState(app): AxState<Shared>) -> Response {
 /// Xray 模式解析 core.log 的 access 行（最近连接事件，无逐连接字节，up/down 为 null，
 /// 以 startTs/durationSecs 给持续时长，目标为 IP 时尽量用 [Info] 隧道日志的嗅探域名显示）。
 /// 两模式连接均按开始时间倒序；旧字段（up/down/start）保留，新增字段向后兼容。
+/// 连接规则求值上下文：生效规则（与配置生成同源）+ 规则集可用性 +
+/// 节点服务器地址（防回环直连判定）+ TUN 排除进程名单。
+struct RuleEvalCtx {
+    node_servers: Vec<String>,
+    tun_exclude_processes: Vec<String>,
+    /// 已解析规则集（ruleset: 规则精确求值用）
+    rulesets: std::sync::Arc<Vec<hapfq_core::ruleset::ResolvedRuleset>>,
+    /// 节点身份 → 链路文案（连接页链路标记；无前置不入表）
+    node_chains: std::collections::HashMap<String, String>,
+    /// 当前连接实体（自动组）的链路文案（候选自身无前置时用）
+    connected_chain: String,
+    /// 预编译求值器（审计 M3）：每轮构建一次，逐连接零分配求值
+    prepared: hapfq_core::rules::PreparedEval,
+    /// 单轮求值结果缓存：同目标同出口的重复连接直接命中
+    eval_cache: std::sync::Mutex<std::collections::HashMap<(bool, bool, Option<String>, Option<std::net::IpAddr>, Option<u16>, Option<String>, String), Option<hapfq_core::rules::RuleHit>>>,
+}
+
+impl RuleEvalCtx {
+    /// 带单轮缓存的规则求值（键含全部影响结果的输入：风味/TUN/目标/实际出口）。
+    fn evaluate(&self, flavor: hapfq_core::rules::CoreFlavor, target: &hapfq_core::rules::ConnTarget, actual: &str, tun_active: bool) -> Option<hapfq_core::rules::RuleHit> {
+        let key = (
+            flavor == hapfq_core::rules::CoreFlavor::Singbox,
+            tun_active,
+            target.domain.clone(),
+            target.ip,
+            target.port,
+            target.process.clone(),
+            actual.to_string(),
+        );
+        if let Ok(cache) = self.eval_cache.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+        let core_ctx = hapfq_core::rules::RuleEvalCtx { rulesets: &self.rulesets, tun_active };
+        let hit = self.prepared.evaluate(flavor, target, Some(actual), &core_ctx);
+        if let Ok(mut cache) = self.eval_cache.lock() {
+            if cache.len() < 4096 {
+                cache.insert(key, hit.clone());
+            }
+        }
+        hit
+    }
+}
+
+async fn build_rule_eval_ctx(app: &Shared) -> RuleEvalCtx {
+    let resolved_rs = resolved_rulesets(app).await;
+    let st = app.state.lock().await;
+    let rules = hapfq_core::rules::effective_rules(&st.setting.pac_mode, &st.rules_text);
+    let mut node_servers: Vec<String> = Vec::new();
+    match st.connected.as_deref() {
+        Some(loc) if loc.starts_with("auto:") => {
+            for (_, n) in st.auto_candidates(loc) {
+                node_servers.push(n.address.to_ascii_lowercase());
+            }
+        }
+        _ => {
+            if let Some(n) = st.connected_node() {
+                node_servers.push(n.address.to_ascii_lowercase());
+            }
+        }
+    }
+    // 链式：全部跳的服务器都是防回环直连目标；链路文案供连接页标记
+    let mut node_chains: std::collections::HashMap<String, String> = Default::default();
+    for n in st.servers.iter().chain(st.subscriptions.iter().flat_map(|s| s.servers.iter())) {
+        if !n.dialer.is_empty() {
+            let text = hapfq_core::chain::chain_display_from_state(&st, &format!("node:{}", n.identity_key()));
+            if !text.is_empty() {
+                node_chains.insert(n.identity_key(), text);
+            }
+        }
+    }
+    let mut connected_chain = String::new();
+    if let Some(loc) = st.connected.as_deref() {
+        if let Ok(g) = hapfq_core::chain::build_chain_graph(&st, loc) {
+            for n in g.all_nodes() {
+                let a = n.address.to_ascii_lowercase();
+                if !node_servers.contains(&a) {
+                    node_servers.push(a);
+                }
+            }
+            if g.has_chain() {
+                let main_key = g.main_key.clone();
+                connected_chain = g.chain_display(&main_key);
+            }
+        }
+    }
+    let mut tun_exclude_processes: Vec<String> = ["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for p in st.setting.tun_exclude_processes.split(',') {
+        let p = p.trim().to_ascii_lowercase();
+        if !p.is_empty() && !tun_exclude_processes.contains(&p) {
+            tun_exclude_processes.push(p);
+        }
+    }
+    let geo = hapfq_core::singbox_gen::geo_availability(&data_dir().join("rules"));
+    let pac_mode = st.setting.pac_mode.clone();
+    let prepared = {
+        let core_ctx = hapfq_core::rules::RuleEvalCtx { rulesets: &resolved_rs, tun_active: false };
+        hapfq_core::rules::PreparedEval::new(&rules, &geo, &pac_mode, &core_ctx)
+    };
+    RuleEvalCtx {
+        node_servers,
+        tun_exclude_processes,
+        rulesets: resolved_rs,
+        node_chains,
+        connected_chain,
+        prepared,
+        eval_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+    }
+}
+
+/// 连接的链路标记文案：出口节点自身有前置用其链路；自动组候选用组链路；
+/// 直连/拦截为空。
+fn conn_chain_text(ctx: &RuleEvalCtx, exit_identity: &str) -> String {
+    if exit_identity.is_empty() || exit_identity == "direct" || exit_identity == "block" {
+        return String::new();
+    }
+    if let Some(t) = ctx.node_chains.get(exit_identity) {
+        return t.clone();
+    }
+    ctx.connected_chain.clone()
+}
+
+/// 目标是否为节点服务器自身（防回环直连规则）：域名或 IP 与节点地址相等。
+fn target_is_node_server(ctx: &RuleEvalCtx, domain: Option<&str>, ip: Option<std::net::IpAddr>) -> bool {
+    if let Some(d) = domain {
+        if ctx.node_servers.iter().any(|s| s == &d.trim().trim_end_matches('.').to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    if let Some(ip) = ip {
+        let ip_s = ip.to_string();
+        if ctx.node_servers.iter().any(|s| s == &ip_s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 求值结果转 (描述, 来源)：exact 精确 / inferred 推断 / 空表示求不出（显示 —）。
+fn hit_pair(hit: Option<hapfq_core::rules::RuleHit>) -> (String, String) {
+    match hit {
+        Some(h) => (h.description, if h.inferred { "inferred".into() } else { "exact".into() }),
+        None => ("—".into(), String::new()),
+    }
+}
+
+/// sing-box 模式连接的规则标注：优先 clash rule 字段（与实际出口一致才用），
+/// 否则本地求值（入站形态决定全局口/TUN 前置规则/规则求值）。
+fn annotate_singbox_conn(ctx: &RuleEvalCtx, c: &hapfq_core::traffic::ClashConn, actual_outbound: &str) -> (String, String) {
+    let actual = hapfq_core::rules::normalize_outbound(actual_outbound);
+    if let Some((desc, ob)) = hapfq_core::rules::translate_clash_rule(&c.rule, &c.rule_payload) {
+        if ob.is_empty() {
+            // final / hijack-dns：出口以 chains 为准
+            let desc = if desc == "默认" { format!("默认 → {}", hapfq_core::rules::outbound_display(&actual)) } else { desc };
+            return (desc, "clash".into());
+        }
+        if hapfq_core::rules::normalize_outbound(&ob) == actual {
+            return (desc, "clash".into());
+        }
+        // clash rule 与实际出口矛盾（不该发生）：落本地求值，不拿矛盾结果误导
+    }
+    let inbound = c.inbound_type.rsplit('/').next().unwrap_or("").to_string();
+    let domain = if !c.host.is_empty() && !hapfq_core::traffic::is_ip_host(&c.host) { Some(c.host.clone()) } else { None };
+    let ip = c.dest_ip.parse::<std::net::IpAddr>().ok().or_else(|| c.host.parse::<std::net::IpAddr>().ok());
+    if inbound == "socks" || inbound == "http" {
+        return ("全局口 → 代理".into(), "exact".into());
+    }
+    if inbound == "tun-in" {
+        if !c.process.is_empty() && ctx.tun_exclude_processes.iter().any(|p| p == &c.process.to_ascii_lowercase()) {
+            return (format!("TUN 排除进程 {} → 直连", c.process), "exact".into());
+        }
+        if target_is_node_server(ctx, domain.as_deref(), ip) {
+            return ("节点服务器直连（防回环）".into(), "exact".into());
+        }
+    }
+    let target = hapfq_core::rules::ConnTarget {
+        domain,
+        ip,
+        port: c.dest_port,
+        process: if c.process.is_empty() { None } else { Some(c.process.clone()) },
+    };
+    // 进程规则只在 TUN 层参与求值（与生成顺序一致：进程优先于域名/IP）
+    hit_pair(ctx.evaluate(hapfq_core::rules::CoreFlavor::Singbox, &target, &actual, inbound == "tun-in"))
+}
+
+/// Xray 模式连接的规则标注：入站决定路径（全局口直达 proxy / 规则口求值 /
+/// DNS 内部）；节点服务器防回环规则排在最前；TUN 链式时全局口连接实际由
+/// TUN 层 sing-box 分流，按 sing-box 风味求值。
+fn annotate_xray_conn(ctx: &RuleEvalCtx, inbound: &str, domain: Option<&str>, ip: Option<std::net::IpAddr>, port: Option<u16>, outbound_tag: &str, tun_chain: bool, process: Option<&str>) -> (String, String) {
+    if inbound == "hapfq-dns" {
+        return ("DNS 内部查询（内部解析）".into(), "exact".into());
+    }
+    if target_is_node_server(ctx, domain, ip) {
+        return ("节点服务器直连（防回环）".into(), "exact".into());
+    }
+    let actual = hapfq_core::rules::normalize_outbound(outbound_tag);
+    if inbound == "socks" || inbound == "http" {
+        if tun_chain {
+            // TUN 链式：TUN 层进程名随字节匹配带出（process），进程规则参与
+            // 求值——命中进程规则时规则列显示「进程 X → 出口」而非推断。
+            // TUN 排除进程（核心防回环 + 设置页排除名单）在最前，与生成顺序一致。
+            if let Some(p) = process {
+                if ctx.tun_exclude_processes.iter().any(|x| x == &p.to_ascii_lowercase()) {
+                    return (format!("TUN 排除进程 {p} → 直连"), "exact".into());
+                }
+            }
+            let target = hapfq_core::rules::ConnTarget {
+                domain: domain.map(|s| s.to_string()),
+                ip,
+                port,
+                process: process.map(|s| s.to_string()),
+            };
+            return hit_pair(ctx.evaluate(hapfq_core::rules::CoreFlavor::Singbox, &target, &actual, true));
+        }
+        return ("全局口 → 代理".into(), "exact".into());
+    }
+    let target = hapfq_core::rules::ConnTarget { domain: domain.map(|s| s.to_string()), ip, port, process: None };
+    hit_pair(ctx.evaluate(hapfq_core::rules::CoreFlavor::Xray, &target, &actual, false))
+}
+
 async fn get_connections(AxState(app): AxState<Shared>) -> Response {
     let source = app.traffic.lock().await.source;
+    let rule_ctx = build_rule_eval_ctx(&app).await;
     match source {
         Some(TrafficSource::Singbox) => {
             let Some(v) = fetch_clash_connections().await else {
@@ -1176,16 +1435,24 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
             };
             let hist = app.hist.lock().await;
             let now = now_secs();
-            let mut conns: Vec<Value> = hapfq_core::traffic::parse_clash_connection_list(&v)
+            let clash_conns = hapfq_core::traffic::parse_clash_connection_list(&v);
+            // 进程识别可观测：有 TUN 连接但全无进程名 = 核心进程识别未工作
+            let tun_proc_missing = clash_conns.iter().any(|c| c.inbound_type.ends_with("tun-in"))
+                && clash_conns.iter().all(|c| c.process.is_empty());
+            let mut conns: Vec<Value> = clash_conns
                 .into_iter()
                 .map(|c| {
                     let tag = c.chains.last().cloned().unwrap_or_default();
-                    let (_, node_name) = hist.node_of(&tag);
+                    let (exit_key, node_name) = hist.node_of(&tag);
                     let start_ts = hapfq_core::traffic::parse_rfc3339_epoch(&c.start);
                     let duration = start_ts.map(|t| (now - t).max(0) as u64);
+                    let (rule, rule_source) = annotate_singbox_conn(&rule_ctx, &c, &tag);
+                    let chain = conn_chain_text(&rule_ctx, &exit_key);
                     json!({
                         "id": c.id, "source": c.source, "target": c.target,
-                        "node": node_name, "outbound": tag,
+                        "process": c.process,
+                        "node": node_name, "outbound": tag, "chain": chain,
+                        "rule": rule, "ruleSource": rule_source,
                         "up": c.up, "down": c.down, "start": c.start, "status": "accepted",
                         "startTs": start_ts, "durationSecs": duration,
                     })
@@ -1203,7 +1470,14 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
             });
             let total = conns.len();
             conns.truncate(500);
-            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "tunBytesAvailable": true, "matchedCount": total, "clashCount": total, "note": ""}))
+            // 进程识别可观测：TUN 连接全无进程名时明说（进程规则此时无法命中，
+            // 不是规则写错）——避免用户对着不生效的进程规则反复改名猜测
+            let note = if tun_proc_missing {
+                "TUN 运行中但核心未识别到任何连接的进程名：进程规则无法命中（进程列为 —），不是进程名写错，请截图此页反馈".to_string()
+            } else {
+                String::new()
+            };
+            ok(json!({"mode": "singbox", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate, "tunBytesAvailable": true, "matchedCount": total, "clashCount": total, "note": note}))
         }
         Some(TrafficSource::Xray) => {
             // 过滤 api 入站的噪音行：守护每 3 秒 statsquery 一次，access 日志里全是 api->api，
@@ -1256,6 +1530,10 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                 start_ts: i64,
                 duration: u64,
                 key: hapfq_core::traffic::AccessConnRef,
+                // 规则求值输入：入站、目标 IP（host 为 IP 时）、端口
+                inbound: String,
+                host_ip: Option<std::net::IpAddr>,
+                port: Option<u16>,
             }
             let rows: Vec<Row> = entries
                 .into_iter()
@@ -1284,6 +1562,7 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                             hosts.push(d.clone());
                         }
                     }
+                    let host_ip = host.parse::<std::net::IpAddr>().ok();
                     Row {
                         id: format!("{}-{}-{}", e.time, e.source, e.target),
                         source: e.source,
@@ -1297,28 +1576,73 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                         start_ts,
                         duration,
                         key: hapfq_core::traffic::AccessConnRef { hosts, port, start_ts: Some(start_ts) },
+                        inbound: e.inbound,
+                        host_ip,
+                        port,
                     }
                 })
                 .collect();
             let keys: Vec<_> = rows.iter().map(|r| r.key.clone()).collect();
             let (matched, match_stats) = hapfq_core::traffic::match_tun_bytes(&keys, &tun_conns);
-            let conns: Vec<Value> = rows
+            let mut conns: Vec<Value> = rows
                 .into_iter()
                 .zip(matched)
                 .map(|(r, m)| {
-                    let (up, down, src) = match m {
-                        Some((u, d)) => (json!(u), json!(d), "tun"),
-                        None => (Value::Null, Value::Null, ""),
+                    let (up, down, src, process) = match &m {
+                        Some(t) => (json!(t.up), json!(t.down), "tun", t.process.clone()),
+                        None => (Value::Null, Value::Null, "", String::new()),
                     };
+                    let process_opt = if process.is_empty() { None } else { Some(process.as_str()) };
+                    let (rule, rule_source) = annotate_xray_conn(&rule_ctx, &r.inbound, r.domain.as_deref(), r.host_ip, r.port, &r.outbound, tun_bytes_available, process_opt);
+                    let (exit_key, _) = hist.node_of(&r.outbound);
+                    let chain = conn_chain_text(&rule_ctx, &exit_key);
                     json!({
                         "id": r.id,
                         "source": r.source, "target": r.target, "domain": r.domain, "targetIp": r.target_ip,
-                        "node": r.node, "outbound": r.outbound,
+                        "process": process,
+                        "node": r.node, "outbound": r.outbound, "chain": chain,
+                        "rule": rule, "ruleSource": rule_source,
                         "up": up, "down": down, "bytesSource": src, "start": r.start, "status": r.status,
                         "startTs": r.start_ts, "durationSecs": r.duration,
                     })
                 })
                 .collect();
+            // TUN 层直连/拦截/自定义出口的连接不进 Xray（在 TUN 层就分流走了），
+            // Xray access 里没有对应行——不补的话进程规则→直连的连接在连接页
+            // 凭空消失，验收时无从确认。从 TUN clash 活连接补这些行（进程名、
+            // 字节、规则标注与 sing-box 模式同口径）；走 proxy 的 TUN 连接已由
+            // 上面的 access 行代表，不重复补。
+            let mut tun_direct_rows = 0usize;
+            if let Some(v) = &clash_live {
+                for c in hapfq_core::traffic::parse_clash_connection_list(v) {
+                    let tag = c.chains.last().cloned().unwrap_or_default();
+                    if tag.is_empty() || tag == "proxy" || tag == "dns-out" {
+                        continue;
+                    }
+                    if !c.inbound_type.ends_with("tun-in") {
+                        continue;
+                    }
+                    let (_, node_name) = hist.node_of(&tag);
+                    let (rule, rule_source) = annotate_singbox_conn(&rule_ctx, &c, &tag);
+                    let start_ts = hapfq_core::traffic::parse_rfc3339_epoch(&c.start);
+                    let duration = start_ts.map(|t| (now - t).max(0) as u64);
+                    let target = if c.network.is_empty() { c.target.clone() } else { format!("{}:{}", c.network, c.target) };
+                    conns.push(json!({
+                        "id": format!("tun-{}", c.id),
+                        "source": c.source, "target": target,
+                        "domain": if c.host.is_empty() { Value::Null } else { json!(c.host) },
+                        "process": c.process,
+                        "node": node_name, "outbound": tag, "chain": "",
+                        "rule": rule, "ruleSource": rule_source,
+                        "up": c.up, "down": c.down, "bytesSource": "tun", "start": c.start, "status": "accepted",
+                        "startTs": start_ts, "durationSecs": duration,
+                    }));
+                    tun_direct_rows += 1;
+                }
+                // 合并后按开始时间倒序（access 行与 TUN 直连行同表）
+                conns.sort_by(|a, b| b["startTs"].as_i64().unwrap_or(0).cmp(&a["startTs"].as_i64().unwrap_or(0)));
+            }
+            let matched_total = match_stats.matched + tun_direct_rows;
             let (up_rate, down_rate) = {
                 let t = app.traffic.lock().await;
                 (t.up_rate, t.down_rate)
@@ -1336,8 +1660,8 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
                     )).await;
                 }
             }
-            let note = if tun_bytes_available && match_stats.matched > 0 {
-                format!("TUN 模式：逐连接字节来自 TUN 层统计，已匹配 {}/{} 条，未匹配到的连接显示 —", match_stats.matched, total)
+            let mut note = if tun_bytes_available && matched_total > 0 {
+                format!("TUN 模式：逐连接字节来自 TUN 层统计，已匹配 {}/{} 条，未匹配到的连接显示 —", matched_total, total)
             } else if tun_bytes_available {
                 format!("TUN 模式：TUN 层字节暂未匹配到连接（TUN 连接 {} 条，键不匹配 {} 条；已关闭连接字节保留 10 分钟）", match_stats.clash_total, match_stats.key_miss)
             } else if tun_running {
@@ -1345,8 +1669,13 @@ async fn get_connections(AxState(app): AxState<Shared>) -> Response {
             } else {
                 "Xray 模式显示最近的连接事件与持续时长（access 日志）；开启 TUN 后可显示逐连接字节".to_string()
             };
+            // 进程识别可观测：TUN 层有连接但全无进程名时明说（进程规则无法命中，
+            // 不是进程名写错）——与 sing-box 模式同口径
+            if tun_bytes_available && !tun_conns.is_empty() && tun_conns.iter().all(|t| t.process.is_empty()) {
+                note.push_str("；TUN 层未识别到任何连接的进程名，进程规则无法命中（进程列为 —），请截图此页反馈");
+            }
             ok(json!({"mode": "xray", "connections": conns, "total": total, "upRate": up_rate, "downRate": down_rate,
-                "tunBytesAvailable": tun_bytes_available, "matchedCount": match_stats.matched,
+                "tunBytesAvailable": tun_bytes_available, "matchedCount": matched_total,
                 "clashCount": match_stats.clash_total, "note": note}))
         }
         None => ok(json!({"mode": "none", "connections": [], "total": 0, "upRate": 0, "downRate": 0, "note": "核心未运行"})),
@@ -1394,6 +1723,10 @@ fn build_backup(st: &State) -> Value {
         "connected": st.connected,
         "manualGroupName": st.manual_group_name,
         "manualGroups": st.manual_groups,
+        // 2.5.0：规则集订阅（只带订阅定义，规则集文件不进备份，恢复后重新下载）
+        // 与自动组前置（节点前置随 Node.dialer 一并序列化）
+        "rulesets": st.rulesets.iter().map(|r| json!({"name": r.name, "url": r.url, "intervalHours": r.interval_hours})).collect::<Vec<_>>(),
+        "autoDialers": st.auto_dialers,
     })
 }
 
@@ -1408,6 +1741,8 @@ struct BackupData {
     connected: Option<String>,
     manual_group_name: String,
     manual_groups: Vec<String>,
+    rulesets: Vec<hapfq_core::ruleset::RulesetSub>,
+    auto_dialers: std::collections::HashMap<String, String>,
 }
 
 /// 校验备份 JSON（纯函数）：任一字段坏掉整体拒绝，不落盘
@@ -1457,7 +1792,62 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
     let connected = v["connected"].as_str().map(|s| s.to_string());
     let manual_group_name = v["manualGroupName"].as_str().unwrap_or("手动节点").to_string();
     let manual_groups: Vec<String> = serde_json::from_value(v["manualGroups"].clone()).unwrap_or_default();
-    Ok(BackupData { nodes, subscriptions, rules_text, custom_rules_text, setting, ports, outbounds, connected, manual_group_name, manual_groups })
+    // 2.5.0 字段：旧备份没有则为空。规则集逐项校验；规则文本引用的规则集
+    // 必须在备份内（恢复后引用不能悬空）；前置引用只验形态，目标存在性在
+    // 启动建图时报（备份自洽时恒存在）
+    let mut rulesets: Vec<hapfq_core::ruleset::RulesetSub> = Vec::new();
+    if let Some(arr) = v["rulesets"].as_array() {
+        if arr.len() > 100 {
+            return Err("备份里的规则集数量超出上限".into());
+        }
+        for item in arr {
+            let name = item["name"].as_str().unwrap_or("").to_string();
+            let url = item["url"].as_str().unwrap_or("").trim().to_string();
+            let interval_hours = item["intervalHours"].as_u64().unwrap_or(0) as u32;
+            if hapfq_core::ruleset::valid_ruleset_name(&name).is_err() {
+                return Err(format!("备份里有名称不合法的规则集：{name}"));
+            }
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!("备份里规则集 {name} 的地址不是 http(s) 链接"));
+            }
+            if ![0u32, 6, 12, 24, 72].contains(&interval_hours) {
+                return Err(format!("备份里规则集 {name} 的更新间隔不合法"));
+            }
+            if rulesets.iter().any(|r: &hapfq_core::ruleset::RulesetSub| r.name == name) {
+                return Err(format!("备份里规则集 {name} 重复"));
+            }
+            rulesets.push(hapfq_core::ruleset::RulesetSub { name, url, interval_hours, last_error: "备份恢复后尚未下载".into(), ..Default::default() });
+        }
+    }
+    let known: Vec<&str> = rulesets.iter().map(|r| r.name.as_str()).collect();
+    for text in [&rules_text, &custom_rules_text] {
+        if let Ok(parsed) = parse_rules(text) {
+            for name in hapfq_core::rules::referenced_rulesets(&parsed) {
+                if !known.contains(&name.as_str()) {
+                    return Err(format!("备份的规则引用了备份中不存在的规则集「{name}」"));
+                }
+            }
+        }
+    }
+    let dialer_form_ok = |d: &str| d.is_empty() || hapfq_core::chain::parse_dialer_ref(d).is_some();
+    for n in nodes.iter().chain(subscriptions.iter().flat_map(|s| s.servers.iter())) {
+        if !dialer_form_ok(&n.dialer) {
+            return Err(format!("备份里节点「{}」的前置引用形态不合法", n.name));
+        }
+    }
+    let mut auto_dialers: std::collections::HashMap<String, String> = Default::default();
+    if let Some(obj) = v["autoDialers"].as_object() {
+        for (k, val) in obj {
+            let Some(d) = val.as_str() else {
+                return Err("备份里的自动组前置形态不合法".into());
+            };
+            if !k.starts_with("auto:") || !dialer_form_ok(d) || d.is_empty() {
+                return Err("备份里的自动组前置形态不合法".into());
+            }
+            auto_dialers.insert(hapfq_core::chain::normalize_auto_locator(k), d.to_string());
+        }
+    }
+    Ok(BackupData { nodes, subscriptions, rules_text, custom_rules_text, setting, ports, outbounds, connected, manual_group_name, manual_groups, rulesets, auto_dialers })
 }
 
 /// 应用备份（纯函数）：替换配置字段，保留账号/token/系统代理与 TUN 偏好；返回 (节点数, 订阅数)。
@@ -1478,6 +1868,21 @@ fn apply_backup(st: &mut State, b: BackupData) -> (usize, usize) {
     st.outbounds = b.outbounds;
     st.manual_group_name = b.manual_group_name;
     st.manual_groups = b.manual_groups;
+    // 2.5.0：规则集订阅定义随备份走（文件不在备份内，恢复后为未下载状态，
+    // 自动更新间隔>0 的会在一分钟内被自动更新循环拉取）；自动组前置过滤
+    // 指向不存在订阅的键
+    st.rulesets = b.rulesets;
+    st.auto_dialers = b
+        .auto_dialers
+        .into_iter()
+        .filter(|(k, _)| {
+            if let Some(rest) = k.strip_prefix("auto:sub:") {
+                rest.parse::<usize>().map(|m| m >= 1 && m <= st.subscriptions.len()).unwrap_or(false)
+            } else {
+                true
+            }
+        })
+        .collect();
     // locator 随节点列表变化：旧延迟表作废；连接选择能解析才保留
     st.latencies.clear();
     st.http_latencies.clear();
@@ -1606,11 +2011,47 @@ fn append_daemon_log(line: &str) {
     static LOG_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     let _guard = LOG_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     let path = daemon_log_path();
+    // 数据目录可能尚不存在（首装/首启时状态还没落盘）：先建目录，
+    // 否则 OpenOptions create 只建文件不建目录，早期日志与 panic 落盘会静默丢
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     rotate_daemon_log(&path, DAEMON_LOG_MAX_BYTES);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         use std::io::Write;
         let _ = writeln!(f, "{line}");
     }
+}
+
+/// panic 落盘行（纯函数，可测）：载荷 + 位置 + backtrace 摘要（截前 24 行、总长封顶）。
+/// 守护 panic 的 stderr 只进 launchd 的 /tmp/hapfq-daemon.log，重启即失——
+/// 落一份到 ~/.hapfq/daemon.log，崩溃证据与业务日志同处、重启不丢。
+fn panic_log_line(payload: &str, location: Option<&str>, backtrace: &str) -> String {
+    let bt: String = backtrace.lines().take(24).collect::<Vec<_>>().join(" | ");
+    let bt: String = if bt.chars().count() > 3000 { format!("{}…", bt.chars().take(3000).collect::<String>()) } else { bt };
+    match location {
+        Some(loc) => format!("PANIC: {payload}（{loc}）backtrace: {bt}"),
+        None => format!("PANIC: {payload} backtrace: {bt}"),
+    }
+}
+
+/// 装 panic hook：先把 panic 写进 daemon.log 再走默认 hook（stderr 照常输出）。
+/// hook 内只做容错的文件追加，绝不二次 panic。
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload: String = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "（无载荷）".to_string()
+        };
+        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        append_daemon_log(&format!("[{}] {}", chrono_like(), panic_log_line(&payload, location.as_deref(), &backtrace)));
+        prev(info);
+    }));
 }
 
 async fn log(app: &Shared, line: String) {
@@ -1712,6 +2153,7 @@ async fn post_logout_all(AxState(app): AxState<Shared>) -> Response {
         let n = st.token_hashes.len();
         st.token_hashes.clear();
         st.token_order.clear();
+        st.session_meta.clear();
         if let Err(e) = save_state(&st) {
             return fail(format!("注销全部会话失败: {e}"));
         }
@@ -1719,6 +2161,66 @@ async fn post_logout_all(AxState(app): AxState<Shared>) -> Response {
     };
     log(&app, format!("已注销全部会话（作废 {n} 个登录 token）")).await;
     ok(json!({"revoked": n}))
+}
+
+/// 从请求头取当前会话的 token 哈希（会话 ID）；无 Bearer 返回空串
+fn bearer_hash(headers: &axum::http::HeaderMap) -> String {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    if token.is_empty() { String::new() } else { sha256_hex(token) }
+}
+
+/// 会话列表（2.6.4）：当前账号全部登录会话，当前会话置顶；
+/// 只回显 token 哈希作会话 ID，不回显 token 原文
+async fn get_sessions(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap) -> Response {
+    let current = bearer_hash(&headers);
+    let st = app.state.lock().await;
+    let Some(username) = st.token_hashes.get(&current).cloned() else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    };
+    let list = hapfq_core::session::list_sessions(&st.token_hashes, &st.session_meta, &username, &current);
+    let sessions: Vec<Value> = list
+        .iter()
+        .map(|s| json!({
+            "id": s.id, "os": s.os, "device": s.device, "browser": s.browser,
+            "ip": s.ip, "createdAt": s.created_at, "lastSeen": s.last_seen, "current": s.current
+        }))
+        .collect();
+    ok(json!({"sessions": sessions}))
+}
+
+#[derive(Deserialize)]
+struct RevokeSession {
+    id: String,
+}
+
+/// 注销单个会话（2.6.4）：只能注销自己账号的会话；
+/// 注销当前会话等同退出登录（前端据 wasCurrent 回登录页）
+async fn post_revoke_session(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap, Json(r): Json<RevokeSession>) -> Response {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return fail("在线更新安装中，请等新守护起来后再注销会话");
+    }
+    let current = bearer_hash(&headers);
+    let mut st = app.state.lock().await;
+    let Some(username) = st.token_hashes.get(&current).cloned() else {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+    };
+    let revoked = {
+        let State { token_hashes, token_order, session_meta, .. } = &mut *st;
+        hapfq_core::session::revoke_session(token_hashes, token_order, session_meta, &r.id, &username)
+    };
+    if !revoked {
+        return fail("会话不存在或不属于当前账号");
+    }
+    if let Err(e) = save_state(&st) {
+        return fail(format!("注销会话失败: {e}"));
+    }
+    let was_current = r.id == current;
+    log(&app, format!("已注销一个登录会话{}", if was_current { "（当前会话）" } else { "" })).await;
+    ok(json!({"revoked": true, "wasCurrent": was_current}))
 }
 
 /// 登录失败记录：(连续失败数, 锁定截止秒, 最近失败秒)
@@ -1798,12 +2300,42 @@ fn host_allowed(headers: &axum::http::HeaderMap, bind_addr: &str) -> bool {
         || (!bind_host.is_empty() && hostname.eq_ignore_ascii_case(bind_host))
 }
 
+/// 免登录路径：页面本体、版本/账户/登录接口与网页图标（2.6.6，登录页也要有图标）。
+fn is_public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/api/version"
+            | "/api/account"
+            | "/api/login"
+            | "/favicon.ico"
+            | "/favicon.png"
+            | "/apple-touch-icon.png"
+            | "/apple-touch-icon-precomposed.png"
+    )
+}
+
 async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Response {
     if !host_allowed(req.headers(), &app.bind_addr) {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请求 Host 不在允许范围内，已拒绝"}))).into_response();
     }
     let path = req.uri().path().to_string();
-    let public = path == "/" || path == "/api/version" || path == "/api/account" || path == "/api/login";
+    // 托盘专用接口（2.6.0）：回环 + tray-token 双门，网页登录 token 不通用；
+    // 带 Origin 头的跨站请求一律拒绝（判定逻辑见 hapfq_core::tray::tray_auth_allowed）
+    if path.starts_with("/api/tray/") {
+        let is_loopback = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().is_loopback()).unwrap_or(false);
+        let has_origin = req.headers().contains_key(header::ORIGIN);
+        let presented = req.headers().get("x-hapfq-tray-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let stored_hash = app.tray_token_hash.lock().await.clone();
+        let presented_hash = if presented.is_empty() { String::new() } else { sha256_hex(&presented) };
+        if hapfq_core::tray::tray_auth_allowed(is_loopback, has_origin, &presented_hash, &stored_hash) {
+            return next.run(req).await;
+        }
+        if !is_loopback || has_origin {
+            return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "托盘接口仅接受本机请求"}))).into_response();
+        }
+        return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "托盘 token 无效"}))).into_response();
+    }
+    let public = is_public_path(&path);
     if public {
         return next.run(req).await;
     }
@@ -1815,7 +2347,24 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         .unwrap_or("")
         .to_string();
     let token_hash = sha256_hex(&token);
-    if !token.is_empty() && app.state.lock().await.token_hashes.contains_key(&token_hash) {
+    let authed = if token.is_empty() {
+        false
+    } else {
+        // 会话活跃节流更新（2.6.4）：5 分钟内只落盘一次，避免每请求写库
+        let mut st = app.state.lock().await;
+        match st.token_hashes.get(&token_hash).cloned() {
+            Some(username) => {
+                let ip = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+                let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                if hapfq_core::session::touch_session(&mut st.session_meta, &token_hash, &username, &ip, &ua, now_secs(), 300) {
+                    let _ = save_state(&st);
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    if authed {
         next.run(req).await
     } else {
         (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response()
@@ -1905,11 +2454,15 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     st.token_hashes.insert(new_hash.clone(), c.username.clone());
     st.token_order.retain(|k| k != &new_hash);
     st.token_order.push(new_hash.clone());
+    // 会话元数据（2.6.4）：记录 UA/IP/登录时间，供会话管理列表
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
+    hapfq_core::session::record_login(&mut st.session_meta, &new_hash, &c.username, &ip.to_string(), ua, now);
     log(&app, format!("登录成功（来源 {ip}）")).await;
     // 只保留最近 20 个 token（按签发顺序淘汰最旧，避免无限增长）
     {
-        let State { token_hashes, token_order, .. } = &mut *st;
+        let State { token_hashes, token_order, session_meta, .. } = &mut *st;
         evict_old_tokens(token_hashes, token_order, &new_hash, 20);
+        hapfq_core::session::prune_session_meta(session_meta, token_hashes);
     }
     if let Err(e) = save_state(&st) {
         return fail(format!("登录状态保存失败（重启后需重新登录）: {e}"));
@@ -1997,6 +2550,20 @@ fn state_value(st: &State, running: bool) -> Value {
     v
 }
 
+/// 当前连接主实体是否为 Xray 家族（规则集警告口径：Xray 部分展开才报，
+/// sing-box 家族原生引用全集不报）。未选节点时不报（核心无从启动）；
+/// 建图失败时按 Xray 口径报（警告文案本身明说 sing-box 家族完整生效，不误导）。
+fn current_main_family_is_xray(st: &State) -> bool {
+    let locator = st.connected.clone().unwrap_or_default();
+    if locator.is_empty() {
+        return false;
+    }
+    match hapfq_core::chain::build_chain_graph(st, &locator) {
+        Ok(g) => hapfq_core::chain::main_family(&g) == hapfq_core::chain::Family::Xray,
+        Err(_) => true,
+    }
+}
+
 async fn get_state(AxState(app): AxState<Shared>) -> Response {
     let running = core_running(&app).await;
     let mut v = {
@@ -2006,11 +2573,61 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
     // 桌面紧急恢复入口自检自愈（设置页按状态显示，缺失时指向 /Applications 保底入口）
     let re = rescue_entry_status(&app).await;
     // 守护重启恢复进度：页面核心开关据此显示「恢复中」并置灰，防恢复窗口误触
-    let restore_stage_text = app.restoring.lock().await.clone();
+    // （显示兜底上限内才算恢复中，防恢复任务挂起时页面无限期置灰）
+    let restore_stage_text = restoring_display(&app).await;
+    // 规则集部分展开状态：unsupported/warning/entriesError 从已解析规则集注入，
+    // 页面规则集行据此显示「Xray 部分展开，跳过 N 条…」警告（与守护日志同口径）
+    {
+        let resolved = resolved_rulesets(&app).await;
+        if let Some(arr) = v.get_mut("rulesets").and_then(|r| r.as_array_mut()) {
+            for item in arr.iter_mut() {
+                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                if let Some(rs) = resolved.iter().find(|r| r.name == name) {
+                    if let Some(o) = item.as_object_mut() {
+                        o.insert("unsupported".into(), json!(rs.unsupported));
+                        o.insert("xrayDropped".into(), json!(rs.xray_dropped));
+                        o.insert("warning".into(), json!(rs.warning));
+                        o.insert("entriesError".into(), json!(rs.entries_error));
+                    }
+                }
+            }
+        }
+    }
+    // 规则集未完整生效警告（核心状态区）：当前出口为 Xray 家族时按引用
+    // 规则汇总（部分展开/条目不可用/超上限）；sing-box 家族原生全集生效不报
+    // 注意：resolved_rulesets 内部会再锁 state，绝不能持锁跨 await 调它（自死锁）
+    let ruleset_warnings: Vec<String> = {
+        let eff = {
+            let st = app.state.lock().await;
+            if current_main_family_is_xray(&st) {
+                Some(hapfq_core::rules::effective_rules(&st.setting.pac_mode, &st.rules_text))
+            } else {
+                None
+            }
+        };
+        match eff {
+            Some(eff) => {
+                let resolved = resolved_rulesets(&app).await;
+                hapfq_core::rules::xray_ruleset_warnings(&eff, &resolved)
+            }
+            None => Vec::new(),
+        }
+    };
     if let Some(obj) = v.as_object_mut() {
         obj.insert("rescueEntry".into(), re);
         obj.insert("restoring".into(), json!(restore_stage_text.is_some()));
         obj.insert("restoreStage".into(), json!(restore_stage_text.unwrap_or_default()));
+        obj.insert("rulesetWarnings".into(), json!(ruleset_warnings));
+        // 核心事件通知（启动失败回滚系统代理/恢复后按偏好恢复）：页面按 seq toast 一次
+        {
+            let n = app.core_notice.lock().await;
+            obj.insert("coreNotice".into(), json!({"seq": n.seq, "text": n.text, "kind": n.kind}));
+        }
+        // 提示与实际恢复模式一致：TUN 偏好开（恢复的是 TUN）或抑制态（rescue 后）
+        // 不报「系统代理将恢复」，即使运行时留有旧证据
+        let sys_pending = app.sysproxy_restore_mode.lock().await.is_some();
+        let tun_pref_now = app.state.lock().await.tun_enabled;
+        obj.insert("sysproxyPendingRestore".into(), json!(sysproxy_pending_display(sys_pending, tun_pref_now, auto_restore_suppressed())));
         // 状态落盘失败标记（磁盘满/DB 损坏时 save_state 写标记文件）：页面据此告警，
         // 不再出现「保存成功但重启回退」的静默分叉
         let save_err = std::fs::read_to_string(data_dir().join("save-error.txt")).unwrap_or_default();
@@ -2105,7 +2722,7 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
         // 抓取在锁外做：fetch_subscription_routed 内部要读 setting/ports，持锁抓取会死锁，
         // 且网络等待期间不该挡住其他请求
         match fetch_subscription_routed(app, &text).await {
-            Ok((body, userinfo)) => {
+            Ok((body, headers)) => {
                 let (nodes, skipped) = parse_subscription_report(&body, &text);
                 if nodes.is_empty() {
                     return fail(format!("订阅里没有可解析的节点（跳过 {} 条：{}）", skipped.len(), skipped.first().cloned().unwrap_or_default()));
@@ -2127,11 +2744,11 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                     existing.servers = nodes;
                     existing.status = "updated".into();
                     existing.updated_at = now_secs();
-                    if !userinfo.is_empty() {
-                        existing.info = userinfo;
-                    }
+                    apply_sub_headers(existing, &headers);
                 } else {
-                    st.subscriptions.push(Subscription { address: text.clone(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs(), ..Default::default() });
+                    let mut sub = Subscription { address: text.clone(), remarks: String::new(), servers: nodes, status: "updated".into(), auto_select: false, updated_at: now_secs(), ..Default::default() };
+                    apply_sub_headers(&mut sub, &headers);
+                    st.subscriptions.push(sub);
                 }
                 let cleaned = st.clean_bogus_subscription_nodes();
                 let _ = save_state(&st);
@@ -2162,33 +2779,39 @@ struct LocatorBody {
     locator: String,
 }
 
-async fn post_connect(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>) -> Response {
-    if let Some(r) = installing_gate(&app).await {
-        return r;
+/// 连接节点/自动组（网页与托盘共用）：语义与原 post_connect 完全一致。
+async fn connect_locator(app: &Shared, loc: &str) -> Result<(), String> {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return Err("在线更新安装中，请等新守护起来后再操作".into());
     }
-    let loc = w.locator;
+    let loc = loc.to_string();
     let mut st = app.state.lock().await;
     if loc.starts_with("auto:") {
         if st.auto_label(&loc).is_none() {
-            return fail(format!("自动组不存在 {loc}"));
+            return Err(format!("自动组不存在 {loc}"));
         }
         if st.auto_candidates(&loc).is_empty() {
-            return fail("自动组没有可用节点：先对该组做一次真测速".to_string());
+            return Err("自动组没有可用节点：先对该组做一次真测速".to_string());
         }
     } else if let Err(e) = st.resolve(&loc) {
-        return fail(e.to_string());
+        return Err(e.to_string());
     }
     st.connected = Some(loc.clone());
     let _ = save_state(&st);
     drop(st);
-    log(&app, format!("connected {loc}")).await;
+    log(app, format!("connected {loc}")).await;
     // 已在运行则以新节点重载
-    if core_running(&app).await {
-        if let Err(e) = start_core(&app).await {
-            return fail(e);
-        }
+    if core_running(app).await {
+        start_core(app).await?;
     }
-    get_state(AxState(app)).await
+    Ok(())
+}
+
+async fn post_connect(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>) -> Response {
+    match connect_locator(&app, &w.locator).await {
+        Ok(()) => get_state(AxState(app)).await,
+        Err(e) => fail(e),
+    }
 }
 
 async fn delete_connect(AxState(app): AxState<Shared>) -> Response {
@@ -2210,6 +2833,93 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
     let loc_snap = st.locator_identity_snapshot();
     let sub_addrs: Vec<String> = st.subscriptions.iter().map(|s| s.address.clone()).collect();
     let parts: Vec<&str> = loc.split(':').collect();
+    // 前置引用拦截（2.5.0）：被用作前置的节点/订阅自动组不能直接删除，
+    // 指出引用方并要求先解除前置（避免链路静默断掉）
+    {
+        let mut deleted_identities: Vec<String> = Vec::new();
+        let mut deleted_sub: Option<usize> = None;
+        match parts.as_slice() {
+            ["server", id] => {
+                let i: usize = id.parse().unwrap_or(0);
+                if let Some(n) = st.servers.get(i.wrapping_sub(1)) {
+                    deleted_identities.push(n.identity_key());
+                }
+            }
+            ["sub", sid] => {
+                let i: usize = sid.parse().unwrap_or(0);
+                if let Some(sub) = st.subscriptions.get(i.wrapping_sub(1)) {
+                    deleted_sub = Some(i);
+                    deleted_identities.extend(sub.servers.iter().map(|n| n.identity_key()));
+                }
+            }
+            ["sub", sid, id] => {
+                let (s, i): (usize, usize) = (sid.parse().unwrap_or(0), id.parse().unwrap_or(0));
+                if let Some(n) = st.subscriptions.get(s.wrapping_sub(1)).and_then(|sub| sub.servers.get(i.wrapping_sub(1))) {
+                    deleted_identities.push(n.identity_key());
+                }
+            }
+            _ => {}
+        }
+        let deleted_set: std::collections::HashSet<&str> = deleted_identities.iter().map(|s| s.as_str()).collect();
+        let mut referrers: Vec<String> = Vec::new();
+        let mut target_desc = String::new();
+        let node_name_of = |st: &State, identity: &str| -> String {
+            st.servers
+                .iter()
+                .chain(st.subscriptions.iter().flat_map(|s| s.servers.iter()))
+                .find(|n| n.identity_key() == identity)
+                .map(|n| n.name.clone())
+                .unwrap_or_default()
+        };
+        for n in st.servers.iter().chain(st.subscriptions.iter().flat_map(|s| s.servers.iter())) {
+            if deleted_set.contains(n.identity_key().as_str()) {
+                continue;
+            }
+            if let Some(target) = n.dialer.strip_prefix("node:") {
+                if deleted_set.contains(target) {
+                    referrers.push(format!("节点「{}」", n.name));
+                    if target_desc.is_empty() {
+                        target_desc = format!("节点「{}」", node_name_of(&st, target));
+                    }
+                }
+            }
+            if let Some(m) = deleted_sub {
+                if n.dialer == format!("auto:sub:{m}") {
+                    referrers.push(format!("节点「{}」", n.name));
+                    if target_desc.is_empty() {
+                        target_desc = format!("订阅 {m} 的自动组");
+                    }
+                }
+            }
+        }
+        for (key, dialer) in &st.auto_dialers {
+            if let Some(m) = deleted_sub {
+                if key == &format!("auto:sub:{m}") {
+                    continue; // 组随订阅一起删，自身前置不算引用方
+                }
+            }
+            let label = hapfq_core::chain::entity_label(&st, key);
+            if let Some(target) = dialer.strip_prefix("node:") {
+                if deleted_set.contains(target) {
+                    referrers.push(format!("自动组「{label}」"));
+                    if target_desc.is_empty() {
+                        target_desc = format!("节点「{}」", node_name_of(&st, target));
+                    }
+                }
+            }
+            if let Some(m) = deleted_sub {
+                if dialer == &format!("auto:sub:{m}") {
+                    referrers.push(format!("自动组「{label}」"));
+                    if target_desc.is_empty() {
+                        target_desc = format!("订阅 {m} 的自动组");
+                    }
+                }
+            }
+        }
+        if !referrers.is_empty() {
+            return fail(format!("{target_desc}正被用作前置节点（引用方：{}），请先在引用方解除前置再删除", referrers.join("、")));
+        }
+    }
     match parts.as_slice() {
         ["server", id] => {
             let i: usize = id.parse().unwrap_or(0);
@@ -2240,6 +2950,354 @@ async fn delete_nodes(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>)
     drop(st);
     log(&app, format!("已删除节点/订阅：{loc}")).await;
     ok(v)
+}
+
+/// 自动组当前出口的节点身份（清理保护与解锁结果归属共用）：
+/// Xray 家族读 observatory 日志挑最快 alive；sing-box 家族从 clash 连接链
+/// 尾巴的节点身份推（取字节最多者）；都拿不到时回退候选排名第一
+/// （最可能的出口，宁可多保护也不误删正在用的出口）。
+async fn auto_current_identity(app: &Shared, st: &State) -> Option<String> {
+    let loc = st.connected.as_deref().filter(|l| l.starts_with("auto:"))?;
+    let cands = st.auto_candidates(loc);
+    if cands.is_empty() {
+        return None;
+    }
+    if !cands[0].1.uses_singbox() {
+        if let Some(id) = observatory_exit_identity(&cands) {
+            return Some(id);
+        }
+        return Some(cands[0].1.identity_key());
+    }
+    // sing-box 家族：clash 连接链尾巴 tag 经 hist 映射回节点身份
+    if let Some(v) = fetch_clash_connections().await {
+        let hist = app.hist.lock().await;
+        let mut best: Option<(u64, String)> = None;
+        for c in hapfq_core::traffic::parse_clash_connection_list(&v) {
+            let tag = c.chains.last().cloned().unwrap_or_default();
+            let (key, _) = hist.node_of(&tag);
+            if key == "direct" || key == "block" || key == tag {
+                continue;
+            }
+            let bytes = c.up.saturating_add(c.down);
+            if best.as_ref().map(|(b, _)| bytes > *b).unwrap_or(true) {
+                best = Some((bytes, key));
+            }
+        }
+        if let Some((_, key)) = best {
+            return Some(key);
+        }
+    }
+    Some(cands[0].1.identity_key())
+}
+
+/// 同步版自动组出口推断（Xray 家族 observatory 日志；sing-box 家族返回
+/// None——其出口要走 clash 异步推断）。清理执行临界区内复核用（审计 M2）。
+fn observatory_exit_identity(cands: &[(String, Node)]) -> Option<String> {
+    if cands.is_empty() || cands[0].1.uses_singbox() {
+        return None;
+    }
+    let map = parse_observatory_log(&read_core_log_tail());
+    let in_range: std::collections::BTreeMap<usize, _> = map.into_iter().filter(|(i, _)| *i >= 1 && *i <= cands.len()).collect();
+    observatory_pick(&in_range).map(|idx| cands[idx - 1].1.identity_key())
+}
+
+/// 清理保护集（纯函数，审计 M2）：当前连接节点身份 + 自动组出口身份
+/// （异步推断与同步复核取并集）+ 被用作前置的节点身份。
+/// 推断出口不在当前候选集内（映射陈旧）时额外保护候选排名第一，
+/// 防候选被删空（审计 L4）。
+fn cleanup_protected_set(st: &State, auto_exit_async: Option<&str>, auto_exit_sync: Option<&str>) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if let Some(loc) = st.connected.as_deref() {
+        if let Some(id) = st.identity_at(loc) {
+            set.insert(id);
+        }
+        if loc.starts_with("auto:") {
+            let cands = st.auto_candidates(loc);
+            let mut any_exit_in_cands = false;
+            for exit in [auto_exit_async, auto_exit_sync].into_iter().flatten() {
+                set.insert(exit.to_string());
+                if cands.iter().any(|(_, n)| n.identity_key() == exit) {
+                    any_exit_in_cands = true;
+                }
+            }
+            if !any_exit_in_cands {
+                if let Some((_, first)) = cands.first() {
+                    set.insert(first.identity_key());
+                }
+            }
+        }
+    }
+    set.extend(hapfq_core::chain::dialer_front_identities(st));
+    set
+}
+
+/// 清理保护集（异步版，dryRun 与执行前推断用）：自动组出口走
+/// auto_current_identity（sing-box 家族需 clash 请求），再并同步复核。
+async fn cleanup_protected_identities(app: &Shared, st: &State) -> std::collections::HashSet<String> {
+    let auto_exit = auto_current_identity(app, st).await;
+    let sync_exit = st.connected.as_deref().filter(|l| l.starts_with("auto:")).and_then(|loc| observatory_exit_identity(&st.auto_candidates(loc)));
+    cleanup_protected_set(st, auto_exit.as_deref(), sync_exit.as_deref())
+}
+
+#[derive(Deserialize)]
+struct CleanupTimeoutBody {
+    #[serde(default, rename = "dryRun")]
+    dry_run: bool,
+}
+
+/// 一键清理超时节点：dryRun 只报数（超时总数/受保护/待删），执行时删除并
+/// 重映射引用；核心在跑且连接的是自动组、候选集受影响时重载核心配置。
+async fn post_cleanup_timeout(AxState(app): AxState<Shared>, Json(b): Json<CleanupTimeoutBody>) -> Response {
+    if b.dry_run {
+        let st = app.state.lock().await;
+        let protected = cleanup_protected_identities(&app, &st).await;
+        let (total, prot, removable) = st.timeout_cleanup_plan(&protected);
+        return ok(json!({"timeoutTotal": total, "protectedCount": prot, "removable": removable.len()}));
+    }
+    // 执行：保护集在同一临界区内重新判定（审计 M2）——dryRun 报数与执行
+    // 之间出口切换也不误删。自动组出口推断需 await，先锁外算好，进锁后
+    // 复核 connected 未变并补同步推断；connected 在窗口内变了就重算一轮。
+    // 返回的删除数与保护数均为执行时实算。
+    let (removed, prot, auto_connected, running) = {
+        let mut applied: Option<(usize, usize, bool)> = None;
+        for _attempt in 0..3 {
+            let (loc_snap, auto_exit) = {
+                let st = app.state.lock().await;
+                let snapshot = st.clone();
+                (st.connected.clone(), auto_current_identity(&app, &snapshot).await)
+            };
+            let mut st = app.state.lock().await;
+            if st.connected != loc_snap {
+                continue;
+            }
+            let sync_exit = st.connected.as_deref().filter(|l| l.starts_with("auto:")).and_then(|loc| observatory_exit_identity(&st.auto_candidates(loc)));
+            let protected = cleanup_protected_set(&st, auto_exit.as_deref(), sync_exit.as_deref());
+            let auto_connected = st.connected.as_deref().map(|l| l.starts_with("auto:")).unwrap_or(false);
+            let (removed, prot) = st.apply_timeout_cleanup(&protected);
+            let _ = save_state(&st);
+            applied = Some((removed, prot, auto_connected));
+            break;
+        }
+        let (removed, prot, auto_connected) = applied.unwrap_or((0, 0, false));
+        (removed, prot, auto_connected, core_running(&app).await)
+    };
+    log(&app, format!("清理超时节点：删除 {removed} 个，受保护保留 {prot} 个")).await;
+    // 自动组候选集可能变了（超时节点可能在候选里）：核心在跑时重载配置
+    let mut reload_note = "";
+    if removed > 0 && auto_connected && running {
+        match start_core(&app).await {
+            Ok(()) => reload_note = "，自动组已重载",
+            Err(e) => {
+                log(&app, format!("清理超时节点后核心重载失败: {e}")).await;
+                reload_note = "，但核心重载失败，请手动重启核心";
+            }
+        }
+    }
+    let v = {
+        let st = app.state.lock().await;
+        state_value(&st, running)
+    };
+    ok(json!({"removed": removed, "protectedCount": prot, "note": reload_note, "state": v}))
+}
+
+#[derive(Deserialize)]
+struct UnlockBody {
+    #[serde(default)]
+    locator: String,
+}
+
+/// 流媒体解锁检测：locator 为空测当前出口（经运行中核心的 SOCKS 口），
+/// 给 locator 测单个节点（临时核心 harness 拉起该节点出口）。结果按节点
+/// 身份缓存到 State.unlock_results。单轮总超时 40s，四项并行单请求 8s。
+async fn post_unlock_check(AxState(app): AxState<Shared>, Json(b): Json<UnlockBody>) -> Response {
+    use std::sync::atomic::Ordering;
+    if app.unlock_busy.swap(true, Ordering::SeqCst) {
+        return fail("解锁检测正在进行中，请等本轮完成");
+    }
+    struct BusyGuard(Shared);
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            self.0.unlock_busy.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = BusyGuard(app.clone());
+    let result = tokio::time::timeout(Duration::from_secs(40), run_unlock_check(&app, b.locator.trim())).await;
+    match result {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => fail(e),
+        Err(_) => fail("解锁检测超时（40 秒），请稍后重试"),
+    }
+}
+
+/// 链式临时核心装配（真测速/TCPing/解锁共用，2.5.0）：建图 → juicity
+/// 预解析配对 → provider 端口 → 图内钉扎。Infra 表示缺核心（调用方按
+/// 基础设施跳过，不写 timeout）；Other 为建图/装配错误（节点侧问题）。
+enum TempChainErr {
+    Infra(String),
+    Other(String),
+}
+
+struct TempChainSetup {
+    ctx: hapfq_core::chain::ChainContext,
+    juicity_pairs: Vec<(Node, u16, String)>,
+}
+
+async fn build_temp_chain(app: &Shared, main_locator: &str, setting: &Setting) -> Result<TempChainSetup, TempChainErr> {
+    let (mut graph, loc_by_identity) = {
+        let st = app.state.lock().await;
+        let g = hapfq_core::chain::build_chain_graph(&st, main_locator).map_err(TempChainErr::Other)?;
+        (g, locator_by_identity(&st))
+    };
+    // 核心可用性预检：主家族 + provider 家族 + juicity
+    let providers = hapfq_core::chain::plan_providers(&graph);
+    let need_xray = hapfq_core::chain::main_family(&graph) == hapfq_core::chain::Family::Xray
+        || providers.iter().any(|k| graph.entities.get(k).map(|e| e.family == hapfq_core::chain::Family::Xray).unwrap_or(false));
+    let need_singbox = hapfq_core::chain::main_family(&graph) == hapfq_core::chain::Family::Singbox
+        || providers.iter().any(|k| graph.entities.get(k).map(|e| e.family == hapfq_core::chain::Family::Singbox).unwrap_or(false));
+    let need_juicity = graph.all_nodes().iter().any(|n| n.protocol == Protocol::Juicity);
+    if need_xray && find_xray(setting).is_none() {
+        return Err(TempChainErr::Infra("xray 核心未就绪".into()));
+    }
+    if need_singbox && ensure_singbox(app).await.is_err() {
+        return Err(TempChainErr::Infra("sing-box 未就绪".into()));
+    }
+    if need_juicity && ensure_juicity(app).await.is_err() {
+        return Err(TempChainErr::Infra("juicity-client 未就绪".into()));
+    }
+    let mut juicity_port_of: std::collections::HashMap<String, u16> = Default::default();
+    let mut juicity_pairs: Vec<(Node, u16, String)> = Vec::new();
+    for n in graph.all_nodes().into_iter().filter(|n| n.protocol == Protocol::Juicity) {
+        let port = hapfq_core::speedtest::free_port().map_err(|e| TempChainErr::Other(e.to_string()))?;
+        juicity_port_of.insert(n.identity_key(), port);
+        let addr = resolve_server_addr(&n).await;
+        juicity_pairs.push((n, port, addr));
+    }
+    graph.apply_juicity_transform(&juicity_port_of);
+    let mut provider_ports: std::collections::HashMap<String, u16> = Default::default();
+    for k in providers {
+        provider_ports.insert(k, hapfq_core::speedtest::free_port().map_err(|e| TempChainErr::Other(e.to_string()))?);
+    }
+    for e in graph.entities.values_mut() {
+        for n in e.nodes.iter_mut() {
+            if n.protocol != Protocol::Juicity && !n.uses_singbox() {
+                if let Some(loc) = loc_by_identity.get(&n.identity_key()) {
+                    ensure_pin(app, loc, n).await;
+                }
+            }
+        }
+    }
+    Ok(TempChainSetup { ctx: hapfq_core::chain::ChainContext { graph, provider_ports }, juicity_pairs })
+}
+
+/// 前置引用编码 → locator（TCPing 以前置实体为临时链主实体时用）。
+fn dialer_ref_to_locator(st: &State, dialer_ref: &str) -> Option<String> {
+    if let Some(id) = dialer_ref.strip_prefix("node:") {
+        locator_by_identity(st).get(id).cloned()
+    } else if dialer_ref.starts_with("auto:") {
+        Some(hapfq_core::chain::normalize_auto_locator(dialer_ref))
+    } else {
+        None
+    }
+}
+
+async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> {
+    if locator.is_empty() {
+        // 当前出口：核心必须在跑，经 SOCKS 口检测
+        if !core_running(app).await {
+            return Err("核心未运行，无法检测当前出口；请先连接节点，或对单个节点点「解锁检测」".into());
+        }
+        let (socks_port, exit_identity, exit_name) = {
+            let st = app.state.lock().await;
+            let exit_identity = match st.connected.as_deref() {
+                Some(loc) if loc.starts_with("auto:") => auto_current_identity(app, &st).await,
+                Some(loc) => st.identity_at(loc),
+                None => None,
+            };
+            let exit_name = st.connected_node().map(|n| n.name).unwrap_or_else(|| "当前出口".into());
+            (st.ports.socks5, exit_identity, exit_name)
+        };
+        let result = hapfq_core::unlock::check_unlock(Some(socks_port), Duration::from_secs(8), now_secs()).await?;
+        if let Some(id) = &exit_identity {
+            let mut st = app.state.lock().await;
+            st.unlock_results.insert(id.clone(), result.clone());
+            let _ = save_state(&st);
+        }
+        log(app, format!("解锁检测（当前出口 {exit_name}）：{}", result.summary())).await;
+        let v = {
+            let st = app.state.lock().await;
+            state_value(&st, true)
+        };
+        return Ok(json!({"result": result.to_json(), "summary": result.summary(), "exitName": exit_name, "state": v}));
+    }
+    // 单个节点：临时核心 harness（与真测速同路：家族分发 + cert pin + juicity 预解析）
+    let (mut node, setting) = {
+        let st = app.state.lock().await;
+        let node = st.resolve(locator).map_err(|e| e.to_string())?;
+        (node, st.setting.clone())
+    };
+    let identity = node.identity_key();
+    // 链式节点：临时链测整链出口（解锁结果代表经前置后的实际出口地区）
+    if !node.dialer.is_empty() {
+        let setup = build_temp_chain(app, locator, &setting).await.map_err(|e| match e {
+            TempChainErr::Infra(m) | TempChainErr::Other(m) => format!("链式临时核心装配失败: {m}"),
+        })?;
+        let xray_p = find_xray(&setting);
+        let singbox_p = ensure_singbox(app).await.ok();
+        let juicity_p = ensure_juicity(app).await.ok();
+        let cores = hapfq_core::speedtest::ChainTempCores {
+            xray: xray_p.as_deref(),
+            singbox: singbox_p.as_deref(),
+            juicity: juicity_p.as_deref(),
+        };
+        let temp = hapfq_core::speedtest::start_temp_socks_chain(&setup.ctx, &setting, &cores, &setup.juicity_pairs)
+            .await
+            .map_err(|e| format!("临时核心拉起失败（节点可能不可用）: {e}"))?;
+        let port = temp.port;
+        let result = hapfq_core::unlock::check_unlock(Some(port), Duration::from_secs(8), now_secs()).await;
+        temp.stop().await;
+        let result = result?;
+        {
+            let mut st = app.state.lock().await;
+            st.unlock_results.insert(identity, result.clone());
+            let _ = save_state(&st);
+        }
+        log(app, format!("解锁检测（{}，链式）：{}", node.name, result.summary())).await;
+        let v = {
+            let st = app.state.lock().await;
+            state_value(&st, core_running(app).await)
+        };
+        return Ok(json!({"result": result.to_json(), "summary": result.summary(), "exitName": node.name, "state": v}));
+    }
+    let temp = if node.protocol == Protocol::Juicity {
+        let j = ensure_juicity(app).await.map_err(|e| format!("juicity-client 未就绪: {e}"))?;
+        let x = find_xray(&setting).ok_or("xray 核心未就绪，无法检测该节点")?;
+        let server_addr = resolve_server_addr(&node).await;
+        hapfq_core::speedtest::start_temp_socks_juicity(&node, &j, &x, &server_addr).await
+    } else if node.uses_singbox() {
+        let p = ensure_singbox(app).await.map_err(|e| format!("sing-box 未就绪: {e}"))?;
+        hapfq_core::speedtest::start_temp_socks_singbox(&node, &p).await
+    } else {
+        ensure_pin(app, locator, &mut node).await;
+        let x = find_xray(&setting).ok_or("xray 核心未就绪，无法检测该节点")?;
+        hapfq_core::speedtest::start_temp_socks_xray(&node, &x).await
+    }
+    .map_err(|e| format!("临时核心拉起失败（节点可能不可用）: {e}"))?;
+    let port = temp.port;
+    let result = hapfq_core::unlock::check_unlock(Some(port), Duration::from_secs(8), now_secs()).await;
+    temp.stop().await;
+    let result = result?;
+    {
+        let mut st = app.state.lock().await;
+        // 节点在检测期间被删也不影响缓存（按身份存，删了只是多一条无主缓存）
+        st.unlock_results.insert(identity, result.clone());
+        let _ = save_state(&st);
+    }
+    log(app, format!("解锁检测（{}）：{}", node.name, result.summary())).await;
+    let v = {
+        let st = app.state.lock().await;
+        state_value(&st, core_running(app).await)
+    };
+    Ok(json!({"result": result.to_json(), "summary": result.summary(), "exitName": node.name, "state": v}))
 }
 
 #[derive(Deserialize)]
@@ -2765,9 +3823,27 @@ fn subscription_attempts(mode: &str, core_on: bool, socks_port: u16, sys_proxy: 
     out
 }
 
+/// 把订阅响应头落到 Subscription：userinfo 解析到新值才覆盖（无头保留旧值，
+/// 不把一次无头响应误判成流量清零）；profile-title/url 非空才覆盖。
+fn apply_sub_headers(sub: &mut Subscription, h: &hapfq_core::subscription::SubHeaders) {
+    // 字段级合并（2.5.0 审计 M1）：部分字段响应不清掉已有流量数据
+    if let Some(ui) = h.userinfo {
+        sub.userinfo.merge_from(&ui);
+    }
+    if !h.userinfo_raw.is_empty() {
+        sub.info = h.userinfo_raw.clone();
+    }
+    if !h.profile_title.is_empty() {
+        sub.profile_title = h.profile_title.clone();
+    }
+    if !h.profile_url.is_empty() {
+        sub.profile_url = h.profile_url.clone();
+    }
+}
+
 /// 按 setting.proxyModeWhenSubscribe 选路线抓取订阅，逐条尝试、首个成功即返回。
-/// 返回 (正文, subscription-userinfo 头)，与旧 fetch_subscription 形状一致。
-async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, String), String> {
+/// 返回 (正文, 订阅响应头)。
+async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, hapfq_core::subscription::SubHeaders), String> {
     // 私网订阅提示（不拦截）：守护会按导入者的要求去抓内网地址，
     // 日志明说让用户事后可核对（自建局域网订阅是合法场景）
     if subscription_host_is_private(url) {
@@ -2798,7 +3874,7 @@ async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, S
 
 /// 单条路线抓取：proxy 为 None 时显式 no_proxy（reqwest 默认会读环境变量代理，
 /// 直连路线必须关掉它，否则「直连」名不副实）。
-async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(String, String), String> {
+async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(String, hapfq_core::subscription::SubHeaders), String> {
     let mut b = reqwest::Client::builder()
         .user_agent(concat!("hapfq/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30));
@@ -2808,7 +3884,7 @@ async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(Strin
     };
     let client = b.build().map_err(|e| e.to_string())?;
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
-    let userinfo = resp.headers().get("subscription-userinfo").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let headers = hapfq_core::subscription::sub_headers_from_map(resp.headers());
     // 响应大小上限 16MB：防异常订阅源撑爆内存（正常订阅远小于此）
     const MAX_SUB_BYTES: usize = 16 * 1024 * 1024;
     if let Some(len) = resp.content_length() {
@@ -2826,7 +3902,7 @@ async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(Strin
         }
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
-    Ok((text, userinfo))
+    Ok((text, headers))
 }
 
 /// 确保 sing-box 二进制就绪：本地包优先，否则分段并行+断点续传下载固定版本到数据目录。
@@ -3655,6 +4731,14 @@ async fn helper_call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
+/// 带超时的 helper 调用（仅启动对账用）：helper 客户端 socket 读超时 20s，
+/// 对账的 status/stop 两步最长能吃 40s，把 serve 与安装校验窗一起拖垮。
+/// 超时返回 None；底层阻塞线程不被取消、继续跑完（status 无副作用，
+/// stop 本就是要停，晚到完成无害），对账按「未确认」继续往下走。
+async fn helper_call_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static, secs: u64) -> Option<T> {
+    tokio::time::timeout(Duration::from_secs(secs), helper_call(f)).await.ok().flatten()
+}
+
 /// TUN 自检失败的回滚：停 TUN（路由恢复）、把 tun_enabled 持久化关掉、记日志。
 /// 调用方负责决定核心去留（链式保留 Xray 走 socks；原生需重启非 TUN 核心）。
 /// 经 helper 启动 TUN sing-box；若被 Gatekeeper 拦截（隔离标记），自动清除标记、
@@ -3715,6 +4799,14 @@ fn crash_breaker_tripped(deaths_in_window: usize) -> bool {
 /// 稳定运行判定（纯函数）：核心连续运行满 CRASH_STABLE_SECS 后崩溃计数清零。
 fn crash_history_expired(started_at: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     started_at.is_some_and(|t| now.duration_since(t).as_secs() >= CRASH_STABLE_SECS)
+}
+
+/// 核心事件页面通知：seq 每次递增，页面据此只 toast 一次（与 saveError 同模式）。
+#[derive(Default)]
+struct CoreNotice {
+    seq: u64,
+    text: String,
+    kind: String,
 }
 
 /// TUN 自动恢复重试状态（内存态，守护重启清零——重启后 restore 会重新触发恢复）。
@@ -3881,6 +4973,8 @@ async fn tun_rollback(app: &Shared, reason: &str) {
 /// 失败回滚本次 TUN（保留偏好、记失败原因）返回 Err(原因)，由看门狗退避重试。
 /// 参数收进结构体（随核心启动上下文走的字段一组），调用点组装一次。
 struct TunChainCtx<'a> {
+    /// 防回环快照来源：链式时为图内全部原节点（含每一跳服务器），
+    /// 无链时与候选一致。locator 仅作占位，快照只用地址/端口。
     candidates: &'a [(String, hapfq_core::node::Node)],
     setting: &'a hapfq_core::setting::Setting,
     ports: &'a hapfq_core::setting::Ports,
@@ -3888,6 +4982,8 @@ struct TunChainCtx<'a> {
     ext_outbounds: &'a [hapfq_core::rules::ExtOutbound],
     auto_group: bool,
     obs_cap_secs: u64,
+    /// 已解析规则集（TUN 层 ruleset:/process: 规则生成用）
+    rulesets: &'a [hapfq_core::ruleset::ResolvedRuleset],
 }
 
 async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), String> {
@@ -3896,7 +4992,7 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
         log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
         return Err("自动恢复已被抑制，跳过 TUN 启动".into());
     }
-    let TunChainCtx { candidates, setting, ports, rules, ext_outbounds, auto_group, obs_cap_secs } = *ctx;
+    let TunChainCtx { candidates, setting, ports, rules, ext_outbounds, auto_group, obs_cap_secs, rulesets } = *ctx;
     let probe_url = setting.node_probe_url.clone();
     if auto_group {
         wait_observatory_alive(app, setting, ports, obs_cap_secs).await;
@@ -3935,7 +5031,8 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
     cidrs.dedup();
     domains.sort();
     domains.dedup();
-    let chain = generate_singbox_tun_chain(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds);
+    let gen_ctx = hapfq_core::chain::GenCtx { rulesets, chain: None };
+    let chain = hapfq_core::singbox_gen::generate_singbox_tun_chain_ctx(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds, &gen_ctx);
     match helper_start_tun(app, chain).await {
         Ok(()) => {
             // 自检窗口 15 秒：helper 启动后路由/DNS 接管要几秒才稳，窗口内每 2 秒双目标探一次
@@ -3968,15 +5065,26 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
         let auto_group = locator.starts_with("auto:");
-        let cands = if auto_group {
-            st.auto_candidates(&locator)
-        } else {
-            match st.connected_node() {
-                Some(n) => vec![(locator.clone(), n)],
-                None => Vec::new(),
+        // 链式时快照与原生判定都按图走（快照含两跳、原生按主家族）；
+        // 建图失败退回候选口径（start_core 会报建图错误）
+        let graph = hapfq_core::chain::build_chain_graph(&st, &locator).ok();
+        let cands = match &graph {
+            Some(g) => g.all_nodes().into_iter().map(|n| (String::new(), n)).collect::<Vec<_>>(),
+            None => {
+                if auto_group {
+                    st.auto_candidates(&locator)
+                } else {
+                    match st.connected_node() {
+                        Some(n) => vec![(locator.clone(), n)],
+                        None => Vec::new(),
+                    }
+                }
             }
         };
-        let native = cands.first().map(|(_, n)| n.uses_singbox()).unwrap_or(false);
+        let native = match &graph {
+            Some(g) => hapfq_core::chain::main_family(g) == hapfq_core::chain::Family::Singbox,
+            None => cands.first().map(|(_, n)| n.uses_singbox()).unwrap_or(false),
+        };
         (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), native, auto_group)
     };
     if candidates.is_empty() {
@@ -4000,7 +5108,8 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
             }
         };
         let _op = app.core_op_lock.lock().await;
-        let chain_result = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group, obs_cap_secs }).await;
+        let resolved_rs = resolved_rulesets(app).await;
+        let chain_result = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group, obs_cap_secs, rulesets: &resolved_rs }).await;
         drop(_op);
         chain_result?;
     }
@@ -4047,32 +5156,149 @@ async fn start_core_tun(app: &Shared, allow_tun: bool) -> Result<(), String> {
 
 /// 锁外预热核心启动要用的下载物：sing-box 二进制、规则集、juicity 客户端、证书指纹。
 async fn prewarm_core_assets(app: &Shared) {
-    let (cands, tun_pref) = {
+    // 按链式图预热（2.5.0）：主家族/provider 家族的 sing-box、图内 juicity、
+    // 图内 Xray 节点钉扎；建图失败时退回候选口径（start_core_inner 会再报建图错误）
+    let (graph, cands, tun_pref, loc_by_identity) = {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
+        let graph = hapfq_core::chain::build_chain_graph(&st, &locator).ok();
         let cands = if locator.starts_with("auto:") {
             st.auto_candidates(&locator)
         } else {
             st.connected_node().map(|n| vec![(locator.clone(), n)]).unwrap_or_default()
         };
-        (cands, st.tun_enabled)
+        let loc_by_identity = locator_by_identity(&st);
+        (graph, cands, st.tun_enabled, loc_by_identity)
     };
     if cands.is_empty() {
         return;
     }
-    let singbox_family = cands[0].1.uses_singbox();
-    if singbox_family || tun_pref {
+    let (need_singbox, need_juicity, pin_nodes): (bool, bool, Vec<Node>) = match &graph {
+        Some(g) => {
+            let providers = hapfq_core::chain::plan_providers(g);
+            let need_sb = hapfq_core::chain::main_family(g) == hapfq_core::chain::Family::Singbox
+                || providers.iter().any(|k| g.entities.get(k).map(|e| e.family == hapfq_core::chain::Family::Singbox).unwrap_or(false));
+            let all = g.all_nodes();
+            let need_j = all.iter().any(|n| n.protocol == Protocol::Juicity);
+            let pins: Vec<Node> = all.into_iter().filter(|n| n.protocol != Protocol::Juicity && !n.uses_singbox()).collect();
+            (need_sb, need_j, pins)
+        }
+        None => {
+            let sb = cands[0].1.uses_singbox();
+            let j = cands.iter().any(|(_, n)| n.protocol == Protocol::Juicity);
+            let pins: Vec<Node> = if sb { Vec::new() } else { cands.iter().map(|(_, n)| n.clone()).collect() };
+            (sb, j, pins)
+        }
+    };
+    if need_singbox || tun_pref {
         let _ = ensure_singbox(app).await;
         ensure_rulesets(app).await;
     }
-    if cands.iter().any(|(_, n)| n.protocol == Protocol::Juicity) {
+    if need_juicity {
         let _ = ensure_juicity(app).await;
     }
-    if !singbox_family {
-        for (loc, n) in &cands {
+    for n in &pin_nodes {
+        if let Some(loc) = loc_by_identity.get(&n.identity_key()) {
             let mut n = n.clone();
             ensure_pin(app, loc, &mut n).await;
         }
+    }
+}
+
+/// 身份键 → locator 全表（钉扎/链式临时核心按身份找节点定位用）。
+fn locator_by_identity(st: &State) -> std::collections::HashMap<String, String> {
+    let mut m = std::collections::HashMap::new();
+    for (i, n) in st.servers.iter().enumerate() {
+        m.insert(n.identity_key(), format!("server:{}", i + 1));
+    }
+    for (mi, sub) in st.subscriptions.iter().enumerate() {
+        for (i, n) in sub.servers.iter().enumerate() {
+            m.insert(n.identity_key(), format!("sub:{}:{}", mi + 1, i + 1));
+        }
+    }
+    m
+}
+
+/// 拉起跨家族链式 provider 核心（2.5.0）：每个 provider 实体一个核心进程，
+/// 本地 SOCKS 入站供主核心/上层 provider 拨号。配置写 chain-provider-<i>.json、
+/// 日志 chain-provider-<i>.log；逐个等端口就绪（5 秒），任一失败杀掉已拉起的
+/// 并报错（调用方 fail-stop 停旧核，不留半链黑洞）。
+async fn start_chain_providers(app: &Shared, cc: &hapfq_core::chain::ChainContext, setting: &Setting) -> Result<(), String> {
+    stop_chain_providers(app).await;
+    let mut keys: Vec<&String> = cc.provider_ports.keys().collect();
+    keys.sort();
+    let mut started: Vec<(String, tokio::process::Child)> = Vec::new();
+    for (idx, key) in keys.iter().enumerate() {
+        let port = cc.provider_ports[*key];
+        let entity = &cc.graph.entities[*key];
+        let label = entity.label.clone();
+        let result: Result<tokio::process::Child, String> = async {
+            let (cfg, bin) = match entity.family {
+                hapfq_core::chain::Family::Singbox => {
+                    let bin = ensure_singbox(app).await?;
+                    (hapfq_core::singbox_gen::build_singbox_provider(cc, key, port, setting).map_err(|e| e.to_string())?, bin)
+                }
+                _ => {
+                    let bin = find_xray(setting).ok_or_else(|| "core binary not found (looked for xray)".to_string())?;
+                    (hapfq_core::xray_gen::build_xray_provider(cc, key, port, setting).map_err(|e| e.to_string())?, bin)
+                }
+            };
+            let cfg_path = data_dir().join(format!("chain-provider-{idx}.json"));
+            std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+            restrict_file_perms(&cfg_path);
+            let log_path = data_dir().join(format!("chain-provider-{idx}.log"));
+            let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+            let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+            let mut child = tokio::process::Command::new(&bin)
+                .arg("run")
+                .arg("-c")
+                .arg(&cfg_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(log_file)
+                .stderr(log_err)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("拉起 provider 核心失败: {e}"))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                    break;
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(format!("provider 核心启动后退出（{status}），请看 chain-provider-{idx}.log"));
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill().await;
+                    return Err(format!("provider SOCKS 端口 {port} 在 5 秒内未就绪，请看 chain-provider-{idx}.log"));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Ok(child)
+        }
+        .await;
+        match result {
+            Ok(child) => {
+                log(app, format!("链式 provider 已启动: {label}（127.0.0.1:{port}）")).await;
+                started.push(((*key).clone(), child));
+            }
+            Err(e) => {
+                for (_, mut c) in started {
+                    let _ = c.kill().await;
+                    let _ = c.wait().await;
+                }
+                return Err(format!("链式 provider「{label}」启动失败: {e}"));
+            }
+        }
+    }
+    *app.chain_providers.lock().await = started;
+    Ok(())
+}
+
+async fn stop_chain_providers(app: &Shared) {
+    let mut v = app.chain_providers.lock().await;
+    for (_, mut child) in v.drain(..) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 }
 
@@ -4081,10 +5307,16 @@ async fn start_core_tun_locked(app: &Shared, allow_tun: bool) -> Result<(), Stri
     let _starting = StartingGuard(app.clone());
     let result = start_core_inner(app, allow_tun).await;
     if result.is_err() {
-        // 启动失败不留 juicity 链式客户端占端口（TUN 回滚递归的内层失败同理，
+        // 启动失败不留 juicity 链式客户端/provider 占端口（TUN 回滚递归的内层失败同理，
         // 外层成功路径会在 start_core_inner 里重新拉起）
         stop_juicity_clients(app).await;
-        rollback_sysproxy_if_down(app).await;
+        stop_chain_providers(app).await;
+        // 启动失败（含配置生成失败）：系统代理自动关闭防死端口陷阱，
+        // 偏好转入待恢复证据，核心恢复后按偏好自动恢复；页面 toast 明示
+        rollback_sysproxy_if_down(app, true, Some("核心启动失败，系统代理已自动关闭")).await;
+    } else {
+        // 启动成功：有待恢复证据则按偏好立即恢复系统代理（TUN 接管时作废证据）
+        restore_sysproxy_pending(app).await;
     }
     result
 }
@@ -4117,12 +5349,74 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         log(app, format!("auto group {locator}: {} candidates, fastest {}", candidates.len(), node.name)).await;
     }
     restore_stage_if_active(app, &format!("正在启动核心（出口 {}）…", node.name)).await;
-    // Juicity 链式转换：juicity 节点替换为本地 socks 节点并拉起 juicity-client 组；
-    // 候选原列表保留给 TUN 节点 IP 快照（快照须用真实节点地址）
-    let cand_nodes: Vec<Node> = candidates.iter().map(|(_, n)| n.clone()).collect();
     // 流量历史归因映射（用转换前的真实节点：juicity 流量记 juicity 节点名下）
     let node_tags = build_node_tags(&candidates, auto);
-    let (gen_nodes, juicity_pairs) = hapfq_core::juicity::chain_transform(&cand_nodes, &ports);
+    // 链式代理图（2.5.0）：主实体 + 全部前置跳（环路/缺失/超深在建图时报错）。
+    // 无链时图只含主实体，生成 ctx.chain=None，产出与旧版一致。
+    let mut graph = {
+        let st = app.state.lock().await;
+        hapfq_core::chain::build_chain_graph(&st, &locator)?
+    };
+    let has_chain = graph.has_chain();
+    if has_chain {
+        let main_key = graph.main_key.clone();
+        log(app, format!("链式代理：{}", graph.chain_display(&main_key))).await;
+    }
+    let resolved_rs = resolved_rulesets(app).await;
+    let eff_rules = hapfq_core::rules::effective_rules_from(&setting.pac_mode, &rules);
+    for name in hapfq_core::rules::referenced_rulesets(&eff_rules) {
+        match resolved_rs.iter().find(|r| r.name == name) {
+            Some(r) if r.file.is_none() => log(app, format!("warning: 规则集 {name} 尚未下载成功，引用它的规则本轮不生效")).await,
+            None => log(app, format!("warning: 规则引用了不存在的规则集 {name}，相关规则本轮不生效")).await,
+            _ => {}
+        }
+    }
+    // Xray 侧未完整生效汇总（条目不可用被跳过/部分展开/超上限）：照常启动，
+    // 跳过原因明说（规则集状态与页面警告同口径，永不因规则集阻断启动）；
+    // sing-box 家族原生全集生效，不报 Xray 口径警告
+    if hapfq_core::chain::main_family(&graph) == hapfq_core::chain::Family::Xray {
+        for w in hapfq_core::rules::xray_ruleset_warnings(&eff_rules, &resolved_rs) {
+            log(app, format!("warning: {w}")).await;
+        }
+    }
+    // TUN 防回环快照来源：图内全部原节点（含每一跳服务器），变换前取
+    let snapshot_nodes: Vec<Node> = graph.all_nodes();
+    // 端口分配：juicity 链式口与跨家族 provider 口统一从链式段分配
+    let juicity_originals: Vec<Node> = snapshot_nodes.iter().filter(|n| n.protocol == Protocol::Juicity).cloned().collect();
+    let mut provider_keys: Vec<String> = if has_chain { hapfq_core::chain::plan_providers(&graph).into_iter().collect() } else { Vec::new() };
+    provider_keys.sort();
+    let chain_ports = hapfq_core::juicity::alloc_chain_ports(juicity_originals.len() + provider_keys.len(), &hapfq_core::juicity::reserved_ports(&ports));
+    let mut juicity_port_of: std::collections::HashMap<String, u16> = Default::default();
+    let mut juicity_pairs: Vec<(Node, u16)> = Vec::new();
+    for (i, n) in juicity_originals.iter().enumerate() {
+        juicity_port_of.insert(n.identity_key(), chain_ports[i]);
+        juicity_pairs.push((n.clone(), chain_ports[i]));
+    }
+    let mut provider_ports: std::collections::HashMap<String, u16> = Default::default();
+    for (i, k) in provider_keys.iter().enumerate() {
+        provider_ports.insert(k.clone(), chain_ports[juicity_originals.len() + i]);
+    }
+    graph.apply_juicity_transform(&juicity_port_of);
+    // 证书钉扎：图内 Xray 家族原节点按身份找 locator 钉扎后写回
+    // （skip-cert 节点经前置拨号时同样需要钉扎；sing-box 家族原生支持 insecure 不钉）
+    {
+        let loc_by_identity = {
+            let st = app.state.lock().await;
+            locator_by_identity(&st)
+        };
+        for e in graph.entities.values_mut() {
+            for n in e.nodes.iter_mut() {
+                if n.protocol != Protocol::Juicity && !n.uses_singbox() {
+                    if let Some(loc) = loc_by_identity.get(&n.identity_key()) {
+                        ensure_pin(app, loc, n).await;
+                    }
+                }
+            }
+        }
+    }
+    let chain_ctx = if has_chain { Some(hapfq_core::chain::ChainContext { graph: graph.clone(), provider_ports: provider_ports.clone() }) } else { None };
+    let gen_ctx = hapfq_core::chain::GenCtx { rulesets: &resolved_rs, chain: chain_ctx.as_ref() };
+    let gen_nodes: Vec<Node> = graph.main().nodes.clone();
     let node = gen_nodes[0].clone();
     if let Err(e) = start_juicity_clients(app, &juicity_pairs).await {
         // 旧 juicity 组已被停掉：旧核心若继续跑，链式出口是黑洞而 UI 显示运行中。
@@ -4132,27 +5426,38 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         }
         return Err(e);
     }
+    // 跨家族 provider 核心：主核心启动前拉起并等端口就绪；失败 fail-stop 同 juicity 路径
+    if let Some(cc) = &chain_ctx {
+        if let Err(e) = start_chain_providers(app, cc, &setting).await {
+            stop_chain_providers(app).await;
+            if let Some(mut old) = app.core.lock().await.take() {
+                old.stop().await;
+            }
+            return Err(e);
+        }
+    }
     if tun_enabled && !helper_call(helper::installed).await.unwrap_or(false) {
         return Err("TUN 辅助服务未安装：点页面「安装 TUN 辅助服务」后重试".into());
     }
     std::fs::create_dir_all(data_dir()).map_err(|e| e.to_string())?;
     let node_name = node.name.clone();
-    // 核心选择：anytls/hysteria2/tuic 走 sing-box，其余走 Xray（xhttp 只有 Xray 支持）
-    let singbox_family = node.uses_singbox();
+    // 核心选择：主实体家族决定主核心（anytls/hysteria2/tuic 走 sing-box，
+    // 其余走 Xray；juicity 主实体经链式变换走 Xray；跨家族前置由 provider 承接）
+    let singbox_family = hapfq_core::chain::main_family(&graph) == hapfq_core::chain::Family::Singbox;
     let (cfg_path, core_path) = if singbox_family {
         let core_path = ensure_singbox(app).await?;
         ensure_rulesets(app).await;
         // sing-box 路径不做证书钉扎：tls.insecure 原生支持 skip-cert-verify
         let cfg = if auto {
-            generate_singbox_auto(&gen_nodes, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
+            hapfq_core::singbox_gen::generate_singbox_auto_ctx(&gen_nodes, &setting, &ports, &rules_dir(), &rules, &ext_outbounds, &gen_ctx, hapfq_core::singbox_gen::next_rr_index()).map_err(|e| e.to_string())?
         } else {
-            generate_singbox(&node, &setting, &ports, &rules_dir(), &rules, &ext_outbounds).map_err(|e| e.to_string())?
+            hapfq_core::singbox_gen::generate_singbox_ctx(&node, &setting, &ports, &rules_dir(), &rules, &ext_outbounds, &gen_ctx).map_err(|e| e.to_string())?
         };
         let cfg_path = data_dir().join("singbox.json");
 
         if tun_enabled {
             // TUN 原生模式：整套 sing-box 配置（含 TUN 入站）交给特权 helper 以 root 运行
-            let cfg = add_tun_inbound(cfg, &setting, &rules_dir(), &rules);
+            let cfg = hapfq_core::singbox_gen::add_tun_inbound_ctx(cfg, &setting, &rules_dir(), &rules, &gen_ctx);
             std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
             restrict_file_perms(&cfg_path);
             // helper 启动失败（如 TUN 设备创建被拒）不能把核心留在停机状态：
@@ -4206,18 +5511,11 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         restrict_file_perms(&cfg_path);
         (cfg_path, core_path)
     } else {
+        // gen_nodes 已含图内钉扎（无链时候选原节点亦在图内钉扎过）
         let cfg = if auto {
-            let mut nodes: Vec<Node> = Vec::new();
-            for ((cloc, _), gn) in candidates.iter().zip(gen_nodes.iter()) {
-                let mut n = gn.clone();
-                ensure_pin(app, cloc, &mut n).await;
-                nodes.push(n);
-            }
-            generate_xray_auto(&nodes, &setting, &ports, &rules, &ext_outbounds).map_err(|e| e.to_string())?
+            hapfq_core::xray_gen::generate_xray_auto_ctx(&gen_nodes, &setting, &ports, &rules, &ext_outbounds, &gen_ctx).map_err(|e| e.to_string())?
         } else {
-            let mut node = node;
-            ensure_pin(app, &locator, &mut node).await;
-            generate_xray(&node, &setting, &ports, &rules, &ext_outbounds).map_err(|e| e.to_string())?
+            hapfq_core::xray_gen::generate_xray_ctx(&node, &setting, &ports, &rules, &ext_outbounds, &gen_ctx).map_err(|e| e.to_string())?
         };
         let cfg_path = data_dir().join("core.json");
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
@@ -4265,8 +5563,10 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     }
     if tun_enabled {
         restore_stage_if_active(app, "核心已起，正在开启 TUN…").await;
-        // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试
-        let _ = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group: auto, obs_cap_secs: 60 }).await;
+        // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试。
+        // 快照来源用图内全部原节点：链式时含两跳服务器（防回环不能漏前置跳）
+        let snapshot_candidates: Vec<(String, Node)> = snapshot_nodes.iter().map(|n| (String::new(), n.clone())).collect();
+        let _ = start_tun_chain(app, &TunChainCtx { candidates: &snapshot_candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group: auto, obs_cap_secs: 60, rulesets: &resolved_rs }).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -4308,11 +5608,107 @@ fn sysproxy_needs_rollback(sys_on: bool, core_running: bool) -> bool {
 }
 
 /// 启动失败/核心死亡后统一回滚：核心不在跑时关系统代理
-async fn rollback_sysproxy_if_down(app: &Shared) {
-    let sys_on = app.state.lock().await.sys_proxy_on;
+/// 设置核心事件页面通知（seq 递增，页面按 seq 只 toast 一次）。
+async fn set_core_notice(app: &Shared, text: &str, kind: &str) {
+    let mut n = app.core_notice.lock().await;
+    n.seq += 1;
+    n.text = text.to_string();
+    n.kind = kind.to_string();
+}
+
+/// 系统代理待恢复证据是否该生成（纯函数）：TUN 偏好开着时实际恢复模式是
+/// TUN（互斥，TUN 优先），再生成系统代理证据会让页面误报「系统代理将
+/// 恢复」；rescue/手动停核心抑制态下同样不生成（恢复已被明确暂停，
+/// 页面应显示已停而非将开启）。2026-12-18 真机：TUN 开着 rescue 后
+/// 页面误报系统代理将恢复，实际恢复的是 TUN。
+fn sysproxy_pending_should_preserve(tun_pref: bool, suppressed: bool) -> bool {
+    !tun_pref && !suppressed
+}
+
+/// 页面「系统代理将按偏好自动恢复」提示是否该显示（纯函数）：证据在、
+/// TUN 偏好关、未被抑制三者齐备才显示，保证提示与实际将恢复的模式一致。
+fn sysproxy_pending_display(pending: bool, tun_pref: bool, suppressed: bool) -> bool {
+    pending && sysproxy_pending_should_preserve(tun_pref, suppressed)
+}
+
+/// 系统代理回滚：核心不在跑时关系统代理防全机指向死端口（2.6.0 修复：
+/// 旧版只关 OS 代理并清状态，用户切系统代理模式撞上核心启动失败后
+/// 全机无代理且无提示）。preserve_pref=true 时把模式转入待恢复证据，
+/// 核心恢复启动成功后按偏好自动恢复（与 TUN 恢复语义一致）；熔断时
+/// preserve_pref=false，不再擅自恢复。TUN 偏好开或抑制态下不生成证据
+/// （实际恢复模式是 TUN / 已明确暂停恢复）。notice 非空时页面 toast 明示。
+async fn rollback_sysproxy_if_down(app: &Shared, preserve_pref: bool, notice: Option<&str>) {
+    let (sys_on, mode, tun_pref) = {
+        let st = app.state.lock().await;
+        (st.sys_proxy_on, st.sys_proxy_mode.clone(), st.tun_enabled)
+    };
     if sysproxy_needs_rollback(sys_on, core_running(app).await) {
+        let preserve = preserve_pref && sysproxy_pending_should_preserve(tun_pref, auto_restore_suppressed());
+        *app.sysproxy_restore_mode.lock().await = if preserve { Some(mode) } else { None };
         log(app, "核心未运行，自动关系统代理防断网".into()).await;
         turn_off_sysproxy_bg(app);
+        if let Some(text) = notice {
+            set_core_notice(app, text, "err").await;
+        }
+    }
+}
+
+/// 系统代理待恢复处置判定（纯函数）：有待恢复证据时，TUN 已接管或
+/// TUN 偏好开着（实际恢复模式是 TUN，互斥 TUN 优先）则证据作废；
+/// 核心在跑且未被抑制则立即按偏好恢复；其余等待。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysproxyRestore {
+    Restore,
+    ClearPending,
+    Wait,
+}
+
+fn sysproxy_restore_decision(pending: bool, core_running: bool, tun_running: bool, tun_pref: bool, suppressed: bool) -> SysproxyRestore {
+    if !pending {
+        SysproxyRestore::Wait
+    } else if tun_running || tun_pref {
+        SysproxyRestore::ClearPending
+    } else if core_running && !suppressed {
+        SysproxyRestore::Restore
+    } else {
+        SysproxyRestore::Wait
+    }
+}
+
+/// 核心启动成功后按偏好恢复系统代理：待恢复证据在、TUN 未接管、未被
+/// 抑制时立即设置；设置失败保留证据（看门狗退避重试兜底）。
+async fn restore_sysproxy_pending(app: &Shared) {
+    let pending = app.sysproxy_restore_mode.lock().await.clone();
+    let tun_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+    let tun_pref = app.state.lock().await.tun_enabled;
+    match sysproxy_restore_decision(pending.is_some(), core_running(app).await, tun_running, tun_pref, auto_restore_suppressed()) {
+        SysproxyRestore::Restore => {
+            let mode = pending.as_deref().unwrap_or("global");
+            let ports = app.state.lock().await.ports.clone();
+            match set_system_proxy(true, mode, &ports).await {
+                Ok(()) => {
+                    {
+                        let mut st = app.state.lock().await;
+                        st.sys_proxy_on = true;
+                        st.sys_proxy_mode = mode.to_string();
+                        let _ = save_state(&st);
+                    }
+                    *app.sysproxy_restore_mode.lock().await = None;
+                    log(app, format!("核心已恢复，系统代理已按偏好恢复（{mode}）")).await;
+                    set_core_notice(app, "核心已恢复，系统代理已按偏好恢复", "ok").await;
+                }
+                Err(e) => log(app, format!("warning: 恢复系统代理失败（待恢复证据保留，看门狗将重试）: {e}")).await,
+            }
+        }
+        SysproxyRestore::ClearPending => {
+            *app.sysproxy_restore_mode.lock().await = None;
+            let mut st = app.state.lock().await;
+            if st.sys_proxy_on {
+                st.sys_proxy_on = false;
+                let _ = save_state(&st);
+            }
+        }
+        SysproxyRestore::Wait => {}
     }
 }
 
@@ -4354,6 +5750,7 @@ async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
         c.stop().await;
     }
     stop_juicity_clients(app).await;
+    stop_chain_providers(app).await;
     // 停核心即清运行意图：看门狗崩溃重启只认异常退出，不认主动停核
     // （内部重启流程随后 start 成功会重新置位）
     {
@@ -4368,11 +5765,12 @@ async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
     turn_off_sysproxy_bg(app);
 }
 
-async fn post_core(AxState(app): AxState<Shared>) -> Response {
+/// 启动核心（网页核心开关与托盘共用）：语义与原 post_core 完全一致。
+async fn core_start(app: &Shared) -> Result<(), String> {
     // 在线更新安装中不许手动启停核心：安装任务已停核并写好恢复意图，
     // 此时启核会与安装器替换守护竞态，恢复意图也会被打乱
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
-        return fail("在线更新安装中，核心将在新守护起来后自动恢复");
+        return Err("在线更新安装中，核心将在新守护起来后自动恢复".into());
     }
     // 手动启动重置崩溃熔断计数（熔断后靠手动启动恢复自动重启资格）
     app.core_crash.lock().await.deaths.clear();
@@ -4393,10 +5791,7 @@ async fn post_core(AxState(app): AxState<Shared>) -> Response {
             st.sys_proxy_mode = snap.sys_proxy_mode.clone();
             let _ = save_state(&st);
         }
-        return match run_restore(&app, snap.sys_proxy_on, &snap.sys_proxy_mode, format!("手动启动核心：按停核心前状态恢复（TUN={} 系统代理={} {}）", snap.tun_enabled, snap.sys_proxy_on, snap.sys_proxy_mode)).await {
-            Ok(()) => get_state(AxState(app)).await,
-            Err(e) => fail(e),
-        };
+        return run_restore(&app, snap.sys_proxy_on, &snap.sys_proxy_mode, format!("手动启动核心：按停核心前状态恢复（TUN={} 系统代理={} {}）", snap.tun_enabled, snap.sys_proxy_on, snap.sys_proxy_mode)).await;
     }
     // 核心已在跑时再次启动 = 重启：保留 TUN/网关偏好，核心起来后按偏好恢复 TUN
     // （start_core_inner 停旧 TUN→起新核→按 tun_enabled 重开 TUN 链，全程不清偏好；
@@ -4404,14 +5799,20 @@ async fn post_core(AxState(app): AxState<Shared>) -> Response {
     if core_start_action(core_running(&app).await) == CoreStartAction::RestartPreservePrefs {
         log(&app, "核心已在运行：按重启处理（保留 TUN/网关偏好，TUN 随核心重启恢复）".into()).await;
     }
-    match start_core(&app).await {
+    start_core(&app).await
+}
+
+async fn post_core(AxState(app): AxState<Shared>) -> Response {
+    match core_start(&app).await {
         Ok(()) => get_state(AxState(app)).await,
         Err(e) => fail(e),
     }
 }
-async fn delete_core(AxState(app): AxState<Shared>) -> Response {
+
+/// 停止核心（网页核心开关与托盘共用）：语义与原 delete_core 完全一致。
+async fn core_stop(app: &Shared) -> Result<(), String> {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
-        return fail("在线更新安装中，核心将在新守护起来后自动恢复");
+        return Err("在线更新安装中，核心将在新守护起来后自动恢复".into());
     }
     // 手动停核心：活动 TUN/系统代理偏好照常清（停核一步全关、看门狗与守护
     // 重启都不擅自重开），但停核心前的 TUN/网关/系统代理状态留进抑制标记
@@ -4435,7 +5836,14 @@ async fn delete_core(AxState(app): AxState<Shared>) -> Response {
         *app.restoring.lock().await = None;
     }
     stop_core(&app, stop_clear_pref_during_restore(restoring)).await;
-    get_state(AxState(app)).await
+    Ok(())
+}
+
+async fn delete_core(AxState(app): AxState<Shared>) -> Response {
+    match core_stop(&app).await {
+        Ok(()) => get_state(AxState(app)).await,
+        Err(e) => fail(e),
+    }
 }
 
 // ---------- 测速 ----------
@@ -4500,7 +5908,9 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
         sp.last_error = err;
     };
     let xray_path = find_xray(setting);
-    let singbox_path = if targets.iter().any(|(_, n)| n.uses_singbox()) {
+    // 链式节点的前置可能跨家族/含 juicity：有链式目标时三家族核心都预备
+    let any_chain = targets.iter().any(|(_, n)| !n.dialer.is_empty());
+    let singbox_path = if any_chain || targets.iter().any(|(_, n)| n.uses_singbox()) {
         match ensure_singbox(app).await {
             Ok(p) => Some(p),
             Err(e) => {
@@ -4511,7 +5921,7 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
     } else {
         None
     };
-    let juicity_path = if targets.iter().any(|(_, n)| n.protocol == Protocol::Juicity) {
+    let juicity_path = if any_chain || targets.iter().any(|(_, n)| n.protocol == Protocol::Juicity) {
         match ensure_juicity(app).await {
             Ok(p) => Some(p),
             Err(e) => {
@@ -4525,6 +5935,10 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
     // 家族可用性：某家族核心缺失时该家族节点跳过（保留旧延迟），不写 timeout——
     // 基础设施错误与节点超时分开；全部家族都不可用才整轮报错
     let can_run = |n: &hapfq_core::Node| -> bool {
+        if !n.dialer.is_empty() {
+            // 链式：具体家族需求由任务内建图预检判定（缺核心按 infra 跳过）
+            return xray_path.is_some() || singbox_path.is_some();
+        }
         if n.protocol == Protocol::Juicity {
             return juicity_path.is_some() && xray_path.is_some();
         }
@@ -4543,12 +5957,36 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
         let singbox_path = singbox_path.clone();
         let juicity_path = juicity_path.clone();
         let test_url = test_url.clone();
+        let setting2 = setting.clone();
         let app2 = app.clone();
         set.spawn(async move {
             let _permit = sem.acquire().await.ok();
             let mut node = node;
             let identity = node.identity_key();
-            let lat: Option<String> = if node.protocol == Protocol::Juicity {
+            let lat: Option<String> = if !node.dialer.is_empty() {
+                // 链式节点测整链延迟（临时链：前置跳 + 本节点）
+                match build_temp_chain(&app2, &loc, &setting2).await {
+                    Ok(setup) => {
+                        let cores = hapfq_core::speedtest::ChainTempCores {
+                            xray: xray_path.as_deref(),
+                            singbox: singbox_path.as_deref(),
+                            juicity: juicity_path.as_deref(),
+                        };
+                        Some(match hapfq_core::speedtest::http_ping_chain(&setup.ctx, &setting2, &cores, &setup.juicity_pairs, &test_url, Duration::from_secs(10)).await {
+                            Ok(d) => format!("{}ms", d.as_millis()),
+                            Err(e) => { log(&app2, format!("http ping chain {loc} ({}) failed: {e}", node.name)).await; "timeout".to_string() }
+                        })
+                    }
+                    Err(TempChainErr::Infra(e)) => {
+                        log(&app2, format!("http ping chain {loc} ({}) skipped (infra): {e}", node.name)).await;
+                        None
+                    }
+                    Err(TempChainErr::Other(e)) => {
+                        log(&app2, format!("http ping chain {loc} ({}) failed: {e}", node.name)).await;
+                        Some("timeout".to_string())
+                    }
+                }
+            } else if node.protocol == Protocol::Juicity {
                 match (&juicity_path, &xray_path) {
                     (Some(j), Some(x)) => {
                         let server_addr = resolve_server_addr(&node).await;
@@ -4759,21 +6197,63 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
         let mut set = tokio::task::JoinSet::new();
         for (loc, node) in targets {
             let sem = std::sync::Arc::clone(&sem);
+            let app2 = app.clone();
+            let setting2 = setting.clone();
             set.spawn(async move {
                 let _permit = sem.acquire().await.ok();
                 // Juicity 是 QUIC/UDP 协议，TCP 握手测不出连通性：标记 udp，以真测速为准
-                let lat = if node.protocol == Protocol::Juicity {
-                    "udp".to_string()
+                let lat: Option<String> = if node.protocol == Protocol::Juicity {
+                    Some("udp".to_string())
+                } else if !node.dialer.is_empty() {
+                    // 链式节点：以前置实体为临时链主实体，经整链对本节点服务器
+                    // 做 TCP 握手（测的是整链 TCP 延迟，不是直连延迟）
+                    let dialer_loc = {
+                        let st = app2.state.lock().await;
+                        dialer_ref_to_locator(&st, &node.dialer)
+                    };
+                    match dialer_loc {
+                        None => Some("timeout".to_string()),
+                        Some(dloc) => match build_temp_chain(&app2, &dloc, &setting2).await {
+                            Ok(setup) => {
+                                let xray_p = find_xray(&setting2);
+                                let singbox_p = ensure_singbox(&app2).await.ok();
+                                let juicity_p = ensure_juicity(&app2).await.ok();
+                                let cores = hapfq_core::speedtest::ChainTempCores { xray: xray_p.as_deref(), singbox: singbox_p.as_deref(), juicity: juicity_p.as_deref() };
+                                match hapfq_core::speedtest::start_temp_socks_chain(&setup.ctx, &setting2, &cores, &setup.juicity_pairs).await {
+                                    Ok(ts) => {
+                                        let r = hapfq_core::speedtest::tcping_via_socks(ts.port, &node.address, node.port, Duration::from_secs(5)).await;
+                                        ts.stop().await;
+                                        Some(match r {
+                                            Ok(d) => format!("{}ms", d.as_millis()),
+                                            Err(_) => "timeout".to_string(),
+                                        })
+                                    }
+                                    Err(e) => {
+                                        log(&app2, format!("tcping chain {loc} ({}) failed: {e}", node.name)).await;
+                                        Some("timeout".to_string())
+                                    }
+                                }
+                            }
+                            Err(TempChainErr::Infra(e)) => {
+                                log(&app2, format!("tcping chain {loc} ({}) skipped (infra): {e}", node.name)).await;
+                                None
+                            }
+                            Err(TempChainErr::Other(e)) => {
+                                log(&app2, format!("tcping chain {loc} ({}) failed: {e}", node.name)).await;
+                                Some("timeout".to_string())
+                            }
+                        },
+                    }
                 } else {
-                    match hapfq_core::speedtest::tcping(&node, Duration::from_secs(5)).await {
+                    Some(match hapfq_core::speedtest::tcping(&node, Duration::from_secs(5)).await {
                         Ok(d) => format!("{}ms", d.as_millis()),
                         Err(_) => "timeout".to_string(),
-                    }
+                    })
                 };
                 (loc, node.identity_key(), lat)
             });
         }
-        let mut raw: Vec<(String, String, String)> = Vec::new();
+        let mut raw: Vec<(String, String, Option<String>)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             if let Ok(item) = joined {
                 raw.push(item);
@@ -4781,9 +6261,12 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
         }
         let mut st = app.state.lock().await;
         for (loc, identity, lat) in raw {
-            if st.identity_at(&loc).as_deref() == Some(identity.as_str()) {
-                st.latencies.insert(loc.clone(), lat.clone());
-                results.push(json!({"locator": loc, "latency": lat}));
+            // lat=None 为链式 infra 跳过：保留旧延迟不写
+            if let Some(lat) = lat {
+                if st.identity_at(&loc).as_deref() == Some(identity.as_str()) {
+                    st.latencies.insert(loc.clone(), lat.clone());
+                    results.push(json!({"locator": loc, "latency": lat}));
+                }
             }
         }
         let _ = save_state(&st);
@@ -4823,6 +6306,15 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
         Ok(mirror) => s.github_mirror = mirror,
         Err(e) => return fail(e),
     }
+    // 仅托盘开关变化不重启核心（2.6.0：托盘开关与核心配置无关，看护循环自会拉起/终止托盘）
+    let tray_only = {
+        let st = app.state.lock().await;
+        let mut old = st.setting.clone();
+        let mut new = s.clone();
+        old.tray_enabled = false;
+        new.tray_enabled = false;
+        old == new
+    };
     let mut st = app.state.lock().await;
     st.setting = s;
     let _ = save_state(&st);
@@ -4830,7 +6322,9 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
     log(&app, "设置已保存".into()).await;
-    restart_if_running(&app).await;
+    if !tray_only {
+        restart_if_running(&app).await;
+    }
     get_settings(AxState(app)).await
 }
 async fn get_ports(AxState(app): AxState<Shared>) -> Response {
@@ -4919,8 +6413,20 @@ struct RulesBody {
 }
 async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> Response {
     // parse_rules 的错误串含行号，直接透传给页面
-    if let Err(e) = parse_rules(&b.rules) {
-        return fail(e);
+    let parsed = match parse_rules(&b.rules) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
+    // ruleset: 引用的规则集必须存在（2.5.0）：拼错名字在保存时就拦下并明说，
+    // 不留到启动时才发现规则集缺失
+    {
+        let st = app.state.lock().await;
+        let known: Vec<&str> = st.rulesets.iter().map(|r| r.name.as_str()).collect();
+        for name in hapfq_core::rules::referenced_rulesets(&parsed) {
+            if !known.contains(&name.as_str()) {
+                return fail(format!("规则引用了不存在的规则集「{name}」：请先在下方「规则集订阅」添加，或修正规则中的名称"));
+            }
+        }
     }
     let mut st = app.state.lock().await;
     st.custom_rules_text = b.rules.clone();
@@ -4931,6 +6437,289 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
     log(&app, "分流规则已保存".into()).await;
     restart_if_running(&app).await;
     get_rules(AxState(app)).await
+}
+
+// ---------- 规则集订阅与进程/前置端点（2.5.0）----------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RulesetBody {
+    name: String,
+    url: String,
+    #[serde(default)]
+    interval_hours: u32,
+}
+
+fn validate_ruleset_body(b: &RulesetBody) -> Result<(), String> {
+    if let Err(e) = hapfq_core::ruleset::valid_ruleset_name(&b.name) {
+        return Err(e);
+    }
+    let url = b.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("规则集地址须为 http(s) 链接".into());
+    }
+    if ![0u32, 6, 12, 24, 72].contains(&b.interval_hours) {
+        return Err("更新间隔只支持 6/12/24/72 小时或仅手动（0）".into());
+    }
+    Ok(())
+}
+
+async fn get_rulesets(AxState(app): AxState<Shared>) -> Response {
+    let resolved = resolved_rulesets(&app).await;
+    let st = app.state.lock().await;
+    let list: Vec<Value> = st
+        .rulesets
+        .iter()
+        .map(|r| {
+            let rs = resolved.iter().find(|x| x.name == r.name);
+            json!({
+                "name": r.name, "url": r.url, "intervalHours": r.interval_hours,
+                "format": r.format, "updatedAt": r.updated_at, "entryCount": r.entry_count,
+                "lastError": r.last_error,
+                "unsupported": rs.map(|x| x.unsupported).unwrap_or(0),
+                "xrayDropped": rs.map(|x| x.xray_dropped).unwrap_or(0),
+                "warning": rs.map(|x| x.warning.clone()).unwrap_or_default(),
+                "entriesError": rs.map(|x| x.entries_error.clone()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    ok(json!({"rulesets": list}))
+}
+
+async fn post_ruleset(AxState(app): AxState<Shared>, Json(b): Json<RulesetBody>) -> Response {
+    if let Err(e) = validate_ruleset_body(&b) {
+        return fail(e);
+    }
+    {
+        let mut st = app.state.lock().await;
+        if st.rulesets.iter().any(|r| r.name == b.name) {
+            return fail(format!("规则集「{}」已存在", b.name));
+        }
+        st.rulesets.push(hapfq_core::ruleset::RulesetSub {
+            name: b.name.clone(),
+            url: b.url.trim().to_string(),
+            interval_hours: b.interval_hours,
+            ..Default::default()
+        });
+        let _ = save_state(&st);
+    }
+    log(&app, format!("规则集 {} 已添加，开始首次更新", b.name)).await;
+    // 首次更新同步完成：失败也保留订阅（状态里有错误，可改地址后重试）
+    match update_ruleset(&app, &b.name).await {
+        Ok(out) => ok(json!({"name": b.name, "format": out.format, "entryCount": out.entry_count, "note": out.note})),
+        Err(e) => ok(json!({"name": b.name, "firstUpdateError": e})),
+    }
+}
+
+async fn put_ruleset(AxState(app): AxState<Shared>, Json(b): Json<RulesetBody>) -> Response {
+    if let Err(e) = validate_ruleset_body(&b) {
+        return fail(e);
+    }
+    let url_changed = {
+        let mut st = app.state.lock().await;
+        let Some(sub) = st.rulesets.iter_mut().find(|r| r.name == b.name) else {
+            return fail(format!("规则集 {} 不存在", b.name));
+        };
+        let changed = sub.url != b.url.trim();
+        sub.url = b.url.trim().to_string();
+        sub.interval_hours = b.interval_hours;
+        let _ = save_state(&st);
+        changed
+    };
+    if url_changed {
+        match update_ruleset(&app, &b.name).await {
+            Ok(out) => return ok(json!({"name": b.name, "format": out.format, "entryCount": out.entry_count, "note": out.note})),
+            Err(e) => return ok(json!({"name": b.name, "updateError": e})),
+        }
+    }
+    ok(json!({"name": b.name}))
+}
+
+#[derive(Deserialize)]
+struct RulesetNameBody {
+    name: String,
+}
+
+/// 删除规则集：被任一规则文本引用时拦截并指出引用处（哪份文本第几行）。
+async fn delete_ruleset(AxState(app): AxState<Shared>, Json(b): Json<RulesetNameBody>) -> Response {
+    let mut st = app.state.lock().await;
+    if !st.rulesets.iter().any(|r| r.name == b.name) {
+        return fail(format!("规则集 {} 不存在", b.name));
+    }
+    let mut refs: Vec<String> = Vec::new();
+    for (label, text) in [("当前生效规则", &st.rules_text), ("自定义规则文本", &st.custom_rules_text)] {
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with('#') {
+                continue;
+            }
+            if let Some(rest) = t.strip_prefix("ruleset:") {
+                let name_part = rest.split("->").next().unwrap_or("").trim();
+                if name_part == b.name {
+                    refs.push(format!("{label}第 {} 行", i + 1));
+                }
+            }
+        }
+    }
+    if !refs.is_empty() {
+        return fail(format!("规则集「{}」正被引用（{}），请先删除对应 ruleset: 规则行再删除规则集", b.name, refs.join("、")));
+    }
+    st.rulesets.retain(|r| r.name != b.name);
+    let _ = save_state(&st);
+    drop(st);
+    let _ = std::fs::remove_file(ruleset_srs_path(&b.name));
+    let _ = std::fs::remove_file(ruleset_json_path(&b.name));
+    let _ = std::fs::remove_file(ruleset_txt_path(&b.name));
+    log(&app, format!("规则集 {} 已删除", b.name)).await;
+    ok(json!({"name": b.name}))
+}
+
+async fn post_ruleset_update(AxState(app): AxState<Shared>, Json(b): Json<RulesetNameBody>) -> Response {
+    match update_ruleset(&app, &b.name).await {
+        Ok(out) => ok(json!({"name": b.name, "format": out.format, "entryCount": out.entry_count, "changed": out.changed, "note": out.note})),
+        Err(e) => fail(e),
+    }
+}
+
+/// 本机运行进程名枚举（进程规则选择器）：macOS/Linux ps、Windows tasklist。
+/// 枚举失败返回空列表 + error 说明，前端降级为纯手动输入并明说。
+async fn get_processes(AxState(app): AxState<Shared>) -> Response {
+    let _ = &app;
+    let (names, source, error) = enumerate_processes().await;
+    ok(json!({"processes": names, "source": source, "error": error}))
+}
+
+async fn enumerate_processes() -> (Vec<String>, String, String) {
+    #[cfg(target_os = "windows")]
+    {
+        match run_tool(&["tasklist", "/FO", "CSV", "/NH"], Duration::from_secs(10)).await {
+            Ok(out) => (hapfq_core::process::parse_tasklist_csv(&out), "tasklist".into(), String::new()),
+            Err(e) => (Vec::new(), "tasklist".into(), format!("进程枚举失败: {e}")),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match run_tool(&["ps", "-axo", "comm="], Duration::from_secs(10)).await {
+            Ok(out) => (hapfq_core::process::parse_ps_output(&out), "ps".into(), String::new()),
+            Err(e) => (Vec::new(), "ps".into(), format!("进程枚举失败: {e}")),
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        match run_tool(&["ps", "-eo", "comm="], Duration::from_secs(10)).await {
+            Ok(out) => (hapfq_core::process::parse_ps_output(&out), "ps".into(), String::new()),
+            Err(e) => (Vec::new(), "ps".into(), format!("进程枚举失败: {e}")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DialerBody {
+    locator: String,
+    /// ""=清除前置；"node:<identity>"/"auto:sub:N"/"auto:grp:N" 引用编码；
+    /// 或目标节点/自动组的 locator（服务端转成引用编码）
+    dialer: String,
+}
+
+/// 设置/清除前置节点（链式代理，2.5.0）：locator 可为节点或自动组。
+/// 校验：目标存在、自引用/环路拒绝（报路径）；应用后若当前连接的链路
+/// 无法构建则回滚。保存后核心在跑则重载（走既有重启路径）。
+async fn put_node_dialer(AxState(app): AxState<Shared>, Json(b): Json<DialerBody>) -> Response {
+    let locator = b.locator.trim().to_string();
+    let dialer_raw = b.dialer.trim().to_string();
+    let mut st = app.state.lock().await;
+    // dialer 归一为引用编码：locator 形态（server:/sub:/auto:）转实体键
+    let dialer_ref = if dialer_raw.is_empty() || dialer_raw.starts_with("node:") {
+        dialer_raw.clone()
+    } else if dialer_raw.starts_with("auto:") {
+        hapfq_core::chain::normalize_auto_locator(&dialer_raw)
+    } else {
+        match hapfq_core::chain::entity_key_of_locator(&st, &dialer_raw) {
+            Ok(k) => k,
+            Err(e) => return fail(e),
+        }
+    };
+    if let Err(e) = hapfq_core::chain::validate_dialer_set(&st, &locator, &dialer_ref) {
+        return fail(e);
+    }
+    // 暂存应用 → 复核当前连接链路可构建 → 失败回滚
+    let backup_dialer: Option<(bool, String)> = if locator.starts_with("auto:") {
+        let key = hapfq_core::chain::normalize_auto_locator(&locator);
+        let old = st.auto_dialers.get(&key).cloned().unwrap_or_default();
+        if dialer_ref.is_empty() {
+            st.auto_dialers.remove(&key);
+        } else {
+            st.auto_dialers.insert(key, dialer_ref.clone());
+        }
+        Some((true, old))
+    } else {
+        let Some(identity) = st.identity_at(&locator) else {
+            return fail(format!("节点 {locator} 不存在"));
+        };
+        let mut old = String::new();
+        let mut applied = false;
+        let mut apply_to = |n: &mut Node| {
+            if n.identity_key() == identity {
+                old = n.dialer.clone();
+                n.dialer = dialer_ref.clone();
+                applied = true;
+            }
+        };
+        for n in st.servers.iter_mut() {
+            apply_to(n);
+        }
+        for sub in st.subscriptions.iter_mut() {
+            for n in sub.servers.iter_mut() {
+                apply_to(n);
+            }
+        }
+        if !applied {
+            return fail(format!("节点 {locator} 不存在"));
+        }
+        Some((false, old))
+    };
+    if let Some(conn) = st.connected.clone() {
+        if let Err(e) = hapfq_core::chain::build_chain_graph(&st, &conn) {
+            // 回滚
+            if let Some((is_auto, old)) = backup_dialer {
+                if is_auto {
+                    let key = hapfq_core::chain::normalize_auto_locator(&locator);
+                    if old.is_empty() {
+                        st.auto_dialers.remove(&key);
+                    } else {
+                        st.auto_dialers.insert(key, old);
+                    }
+                } else {
+                    let identity = st.identity_at(&locator);
+                    if let Some(identity) = identity {
+                        for n in st.servers.iter_mut() {
+                            if n.identity_key() == identity {
+                                n.dialer = old.clone();
+                            }
+                        }
+                        for sub in st.subscriptions.iter_mut() {
+                            for n in sub.servers.iter_mut() {
+                                if n.identity_key() == identity {
+                                    n.dialer = old.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return fail(format!("设置后当前连接的链路无法构建，已取消本次设置: {e}"));
+        }
+    }
+    let _ = save_state(&st);
+    drop(st);
+    let label = {
+        let st = app.state.lock().await;
+        let key = hapfq_core::chain::entity_key_of_locator(&st, &locator).unwrap_or_else(|_| locator.clone());
+        hapfq_core::chain::chain_display_from_state(&st, &key)
+    };
+    log(&app, format!("前置节点已更新: {locator} -> {}", if dialer_ref.is_empty() { "（无）".into() } else { label.clone() })).await;
+    restart_if_running(&app).await;
+    ok(json!({"locator": locator, "dialer": dialer_ref, "chain": label}))
 }
 
 // ---------- 分流预设 / GFWList / Geo 与核心更新（1.2.0）----------
@@ -6876,16 +8665,17 @@ async fn app_update_loop(app: Shared) {
 /// 一键重启守护：先优雅停核心/关系统代理，再拉起新守护进程后退出。
 /// Mac：launchd KeepAlive 会自动拉起，兜底脚本再 kickstart/bootstrap/直跑；
 /// Windows：隐藏脚本等 1 秒后经 run-hidden.vbs 拉起。改监听地址后用它生效。
-async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
+/// 重启守护（网页与托盘共用）：校验后异步停核、写恢复意图、拉起新守护并退出。
+async fn daemon_restart(app: &Shared) -> Result<(), String> {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
-        return fail("在线更新安装中，守护即将被新版本替换，无需手动重启");
+        return Err("在线更新安装中，守护即将被新版本替换，无需手动重启".into());
     }
     // 与核心启动/真测速互斥：进行中重启会把半成品状态带进恢复快照
     if *app.starting.lock().await > 0 {
-        return fail("核心正在启动中，请等启动完成后再重启守护");
+        return Err("核心正在启动中，请等启动完成后再重启守护".into());
     }
     if app.speedtest.lock().await.running {
-        return fail("真测速正在进行中，请等本轮完成后再重启守护");
+        return Err("真测速正在进行中，请等本轮完成后再重启守护".into());
     }
     let app2 = app.clone();
     tokio::spawn(async move {
@@ -6896,10 +8686,21 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
         // 保留 TUN 偏好停核心（不像用户点「停止」那样清掉开关），新守护起核心时 TUN 随之恢复
         stop_core(&app2, false).await;
         turn_off_sysproxy_now(&app2).await;
+        // 托盘随守护停机终止（新守护起来后按设置重新拉起；process::exit 不跑 Drop，须显式杀；
+        // 先立停机标志防看护循环在退出前把托盘又拉起来）
+        app2.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        kill_tray(&app2).await;
         spawn_daemon_restarter(&app2.bind_addr);
         std::process::exit(0);
     });
-    ok(json!({"restarting": true}))
+    Ok(())
+}
+
+async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
+    match daemon_restart(&app).await {
+        Ok(()) => ok(json!({"restarting": true})),
+        Err(e) => fail(e),
+    }
 }
 
 /// 恢复意图快照 JSON（纯函数）：coreRunning/tunEnabled/gatewayEnabled/sysProxyOn/sysProxyMode/at。
@@ -6923,16 +8724,40 @@ async fn write_restart_intent(app: &Shared) -> (bool, bool, bool, String) {
 }
 
 /// 恢复阶段文案更新（状态接口与页面「恢复中」显示用）。
+/// 阶段更新保留首次进入恢复的起始时刻（显示兜底上限从恢复开始计）。
 async fn restore_stage(app: &Shared, stage: &str) {
-    *app.restoring.lock().await = Some(stage.to_string());
+    let mut g = app.restoring.lock().await;
+    match &mut *g {
+        Some((text, _)) => *text = stage.to_string(),
+        None => *g = Some((stage.to_string(), std::time::Instant::now())),
+    }
 }
 
 /// 恢复进行中才更新阶段（start_core 内部钩子用：手动启动不误标「恢复中」）。
 async fn restore_stage_if_active(app: &Shared, stage: &str) {
     let mut g = app.restoring.lock().await;
-    if g.is_some() {
-        *g = Some(stage.to_string());
+    if let Some((text, _)) = &mut *g {
+        *text = stage.to_string();
     }
+}
+
+/// 恢复中显示兜底上限（秒）：恢复动作正常在数十秒内落定（RestoreGuard
+/// 退出即清标记、TUN 真运行即按运行证据落定）；超过上限仍未落定按
+/// 显示落定处理（不再显示恢复中，改按运行证据/重试/待启动归类），
+/// 防恢复任务异常挂起时页面与托盘无限期「恢复中」。仅影响显示归类，
+/// 看门狗与停核心语义仍看原始恢复标记。
+const RESTORING_DISPLAY_CAP_SECS: u64 = 600;
+
+fn restoring_display_within_cap(elapsed_secs: u64) -> bool {
+    elapsed_secs < RESTORING_DISPLAY_CAP_SECS
+}
+
+/// 恢复中显示文案（页面状态接口与托盘快照共用）：恢复标记在且未超
+/// 显示兜底上限才返回阶段文案。
+async fn restoring_display(app: &Shared) -> Option<String> {
+    app.restoring.lock().await.as_ref().and_then(|(text, started)| {
+        restoring_display_within_cap(started.elapsed().as_secs()).then(|| text.clone())
+    })
 }
 
 /// 恢复守卫：Drop 时清 restoring（panic/早退也不让页面永远卡在「恢复中」）。
@@ -7005,11 +8830,13 @@ impl RestorePrefsSnapshot {
 
 /// 手动停核心是否值得留快照（纯函数）：TUN 或系统代理开着才留，
 /// 网关只随 TUN 恢复；两者都关时停核心就是全关，不写标记。
+/// TUN 与系统代理互斥、TUN 优先：TUN 开着时快照不带系统代理，
+/// 否则手动启动恢复会先生成系统代理待恢复证据、页面误报将开启系统代理。
 fn manual_stop_restore_prefs(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str) -> Option<RestorePrefsSnapshot> {
     let snap = RestorePrefsSnapshot {
         tun_enabled,
         gateway_enabled: gateway_enabled && tun_enabled,
-        sys_proxy_on,
+        sys_proxy_on: sys_proxy_on && !tun_enabled,
         sys_proxy_mode: if sys_proxy_mode.is_empty() { "global".to_string() } else { sys_proxy_mode.to_string() },
     };
     snap.any().then_some(snap)
@@ -7084,12 +8911,13 @@ fn implicit_restore_decision(tun_pref: bool, sys_pref: bool, marker_present: boo
 
 /// 隐式恢复意图构造（纯函数）：无显式意图时按偏好拼与显式意图同形状的快照，
 /// coreRunning 恒 true（TUN/系统代理开着必然伴随核心曾运行）；两者都关返回 None。
+/// TUN 优先归一：TUN 开着时意图不带系统代理（互斥，实际恢复模式是 TUN）。
 fn implicit_restart_intent(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str, at: i64) -> Option<Value> {
     if !tun_enabled && !sys_proxy_on {
         return None;
     }
     let mode = if sys_proxy_mode.is_empty() { "global" } else { sys_proxy_mode };
-    Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on, mode, at))
+    Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on && !tun_enabled, mode, at))
 }
 
 /// 写抑制标记到指定目录（文件操作，可测）。
@@ -7115,17 +8943,17 @@ fn clear_no_auto_restore_in(dir: &Path) -> bool {
     std::fs::remove_file(no_auto_restore_path_in(dir)).is_ok()
 }
 
-/// 写抑制标记并删恢复意图：rescue 共用（不带手动启动快照）。
-/// 同步文件操作，rescue 的同步上下文也能直接调用。
-fn suppress_auto_restore(reason: &str) {
+/// 写抑制标记并删恢复意图（指定数据目录版）：rescue 共用（不带手动启动
+/// 快照）。同步文件操作，rescue 的同步上下文也能直接调用。
+fn suppress_auto_restore_in(dir: &Path, reason: &str) {
     let marker = NoAutoRestoreMarker {
         at: now_secs(),
         reason: reason.to_string(),
         restore_on_manual_start: false,
         prefs: RestorePrefsSnapshot { tun_enabled: false, gateway_enabled: false, sys_proxy_on: false, sys_proxy_mode: "global".to_string() },
     };
-    write_no_auto_restore_in(&data_dir(), &marker);
-    let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
+    write_no_auto_restore_in(dir, &marker);
+    let _ = std::fs::remove_file(dir.join("restart-intent.json"));
 }
 
 /// 写带偏好快照的抑制标记并删恢复意图：手动停核心共用，
@@ -7157,7 +8985,10 @@ async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: Stri
     let restore_t0 = std::time::Instant::now();
     restore_stage(app, "正在恢复核心…").await;
     let _restore_guard = RestoreGuard(app.clone());
-    if sys_on {
+    // TUN 偏好开着时不生成系统代理待恢复证据：实际恢复模式是 TUN，
+    // 证据在恢复窗口内会让页面误报「系统代理将恢复」（互斥 TUN 优先）
+    let tun_pref_at_entry = app.state.lock().await.tun_enabled;
+    if sys_on && sysproxy_pending_should_preserve(tun_pref_at_entry, false) {
         let mode = if sys_mode == "rule" { "rule" } else { "global" };
         *app.sysproxy_restore_mode.lock().await = Some(mode.to_string());
     }
@@ -7829,7 +9660,7 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         }
     }
     let _guard = SubInflightGuard(app.clone(), address.to_string());
-    let (body, userinfo) = fetch_subscription_routed(app, address).await?;
+    let (body, headers) = fetch_subscription_routed(app, address).await?;
     let (nodes, skipped) = parse_subscription_report(&body, address);
     if nodes.is_empty() {
         return Err(format!("订阅里没有可解析的节点（跳过 {} 条）", skipped.len()));
@@ -7850,7 +9681,9 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
     {
         let mut st = app.state.lock().await;
         let Some(si) = st.subscriptions.iter().position(|s| s.address == address) else {
-            st.subscriptions.push(Subscription { address: address.to_string(), remarks: String::new(), servers: nodes, status: "updated".into(), info: userinfo, auto_select: false, updated_at: now_secs(), ..Default::default() });
+            let mut sub = Subscription { address: address.to_string(), remarks: String::new(), servers: nodes, status: "updated".into(), auto_select: false, updated_at: now_secs(), ..Default::default() };
+            apply_sub_headers(&mut sub, &headers);
+            st.subscriptions.push(sub);
             let _ = save_state(&st);
             return Ok(n);
         };
@@ -7874,9 +9707,7 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         st.replace_subscription_by_identity(si, nodes);
         st.subscriptions[si].status = "updated".into();
         st.subscriptions[si].updated_at = now_secs();
-        if !userinfo.is_empty() {
-            st.subscriptions[si].info = userinfo;
-        }
+        apply_sub_headers(&mut st.subscriptions[si], &headers);
         if st.connected.as_deref() == Some(format!("auto:sub:{}", si + 1).as_str()) {
             reload = true;
         }
@@ -8030,6 +9861,76 @@ fn tun_display_running(helper_running: bool, tun_native: bool, core_alive: bool)
     helper_running && (tun_native || core_alive)
 }
 
+/// helper 运行观测兜底窗（秒）：托盘状态接口 3 秒超时观测不到时，
+/// 用最近一次成功观测落定（防 helper 偶发慢响应让托盘 TUN 状态在
+/// 运行中/待启动间抖动）；超窗按未运行处理。
+const HELPER_OBSERVE_TTL_SECS: i64 = 15;
+
+/// helper 运行观测落定（纯函数）：本轮观测到即用观测值；观测超时
+/// （None）时用窗内最近一次成功观测，超窗或从未观测到按未运行。
+fn helper_running_effective(observed: Option<bool>, last: Option<(bool, i64)>, now: i64) -> bool {
+    match observed {
+        Some(v) => v,
+        None => last.filter(|(_, at)| now.saturating_sub(*at) <= HELPER_OBSERVE_TTL_SECS).map(|(v, _)| v).unwrap_or(false),
+    }
+}
+
+/// TUN 抑制显示判定（纯函数）：自动恢复抑制标记存在且 TUN 未运行即 suppressed。
+/// rescue 后标记拦住看门狗，TUN 实际已停；页面据此显示「已停（救援后）」
+/// 而不是误导的「待启动」（待启动暗示守护会自动把它拉起来，实际不会）。
+fn tun_suppressed_display(marker_present: bool, running: bool) -> bool {
+    marker_present && !running
+}
+
+/// TUN 恢复重试显示判定（纯函数）：抑制时看门狗不会重试，recovering 恒 false。
+fn tun_recovering_display(enabled: bool, running: bool, attempts: u32, suppressed: bool) -> bool {
+    enabled && !running && attempts > 0 && !suppressed
+}
+
+/// TUN 显示状态归类（纯函数，与页面状态栏同口径）：
+/// 未安装 / 运行中 / 已停（救援后，抑制）/ 恢复中 / 恢复重试中 / 待启动 / 已关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunDisplayState {
+    NotInstalled,
+    Running,
+    Suppressed,
+    Restoring,
+    Recovering,
+    PendingStart,
+    Off,
+}
+
+fn tun_display_state(installed: bool, running: bool, enabled: bool, restoring: bool, recovering: bool, suppressed: bool) -> TunDisplayState {
+    if !installed {
+        TunDisplayState::NotInstalled
+    } else if running {
+        TunDisplayState::Running
+    } else if suppressed && enabled {
+        TunDisplayState::Suppressed
+    } else if restoring {
+        TunDisplayState::Restoring
+    } else if recovering {
+        TunDisplayState::Recovering
+    } else if enabled {
+        TunDisplayState::PendingStart
+    } else {
+        TunDisplayState::Off
+    }
+}
+
+/// 显示状态的接口字符串（/api/tun displayState 字段，页面状态栏据此渲染）。
+fn tun_display_state_name(state: TunDisplayState) -> &'static str {
+    match state {
+        TunDisplayState::NotInstalled => "notInstalled",
+        TunDisplayState::Running => "running",
+        TunDisplayState::Suppressed => "suppressed",
+        TunDisplayState::Restoring => "restoring",
+        TunDisplayState::Recovering => "recovering",
+        TunDisplayState::PendingStart => "pendingStart",
+        TunDisplayState::Off => "off",
+    }
+}
+
 /// 核心存活巡检（5 秒）：核心运行中死亡时自动停 TUN、关系统代理、关 TUN 开关，
 /// 避免 TUN 继续捕获流量转发到死端口造成全机黑洞；残留 TUN（核心不在册）同样清理
 /// 核心异常退出统一处置：停 TUN/网关恢复路由、回滚系统代理防断网；
@@ -8060,17 +9961,13 @@ async fn handle_core_death(app: &Shared, what: &str) {
         app.core_crash.lock().await.intent = false;
         log(app, format!("{what}已退出（异常）：10 分钟内崩溃 {deaths} 次，已熔断自动重启并关闭 TUN/网关（请看核心日志找原因，手动启动核心可重置）")).await;
     } else {
-        // 系统代理证据转入待恢复模式：OS 侧马上回滚防断网，偏好证据保留给整轮恢复
-        {
-            let st = app.state.lock().await;
-            if st.sys_proxy_on {
-                *app.sysproxy_restore_mode.lock().await = Some(st.sys_proxy_mode.clone());
-            }
-        }
         log(app, format!("{what}已退出（异常）：保留 TUN/系统代理偏好，看门狗将自动重启（10 分钟内第 {deaths} 次崩溃）")).await;
     }
     tun_retry_reset(app).await;
-    rollback_sysproxy_if_down(app).await;
+    // 系统代理回滚防断网：未熔断时偏好转入待恢复证据（核心恢复后自动恢复），
+    // 熔断时不保留；两种情形页面都 toast 明示
+    let notice = if tripped { "核心多次崩溃已熔断，系统代理已自动关闭" } else { "核心异常退出，系统代理已自动关闭，看门狗将自动重启" };
+    rollback_sysproxy_if_down(app, !tripped, Some(notice)).await;
 }
 
 /// 常驻 loop 监督：loop panic 后记录日志并重启该 loop（原裸 spawn 时 loop 死亡
@@ -8165,6 +10062,18 @@ async fn core_watchdog_loop(app: Shared) {
                 handle_core_death(&app, "juicity 链式客户端").await;
                 continue;
             }
+            // 跨家族链式 provider 死亡：链路已断，按核心死亡同等语义处置（2.5.0）
+            let provider_dead = {
+                let mut ps = app.chain_providers.lock().await;
+                !ps.is_empty() && ps.iter_mut().any(|(_, c)| matches!(c.try_wait(), Ok(Some(_))))
+            };
+            if provider_dead && (core_present || *app.tun_native.lock().await) {
+                if let Some(mut c) = app.core.lock().await.take() {
+                    c.stop().await;
+                }
+                handle_core_death(&app, "链式 provider 核心").await;
+                continue;
+            }
             if should_cleanup_dead_core(core_present, core_alive, false) {
                 let _ = app.core.lock().await.take();
                 handle_core_death(&app, "核心进程").await;
@@ -8233,7 +10142,7 @@ async fn core_watchdog_loop(app: Shared) {
                 }
                 app.core_crash.lock().await.intent = false;
                 log(&app, format!("TUN sing-box 已退出（异常）：10 分钟内崩溃 {deaths} 次，已熔断自动重试并关闭 TUN/网关（请看核心日志找原因，手动启动核心可重置）")).await;
-                rollback_sysproxy_if_down(&app).await;
+                rollback_sysproxy_if_down(&app, false, Some("核心多次崩溃已熔断，系统代理已自动关闭")).await;
             } else if auto_restore_suppressed() {
                 // rescue 刚停掉 TUN：抑制标记在有效期内，看门狗不许把 TUN 带回来
                 // （原生 TUN 模式下 rescue 停 helper 后本分支否则会整轮重启核心复活 TUN）
@@ -8486,9 +10395,12 @@ async fn startup_sysproxy_rollback_deferred(app: &Shared) -> bool {
 /// 启动对账：清掉上一守护进程留下的孤儿——残留 TUN 停掉、
 /// 按配置文件路径杀掉孤儿核心进程、系统代理状态与核心存活对齐
 async fn startup_reconcile(app: &Shared) {
-    if helper_call(helper::status).await.flatten().unwrap_or(false) {
-        let _ = helper_call(helper::stop).await;
-        log(app, "启动对账：已停止残留 TUN".into()).await;
+    // 对账步 helper 调用带 6s 超时：helper 挂起时对账不再吃满 20s 读超时×2
+    if helper_call_timeout(helper::status, 6).await.flatten().unwrap_or(false) {
+        match helper_call_timeout(helper::stop, 6).await {
+            Some(_) => log(app, "启动对账：已停止残留 TUN".into()).await,
+            None => log(app, "启动对账：停残留 TUN 超时（后台线程继续停，对账先行）".into()).await,
+        }
     }
     // juicity 链式客户端孤儿：按配置路径模式清（上一守护被 kill -9 时子进程可能残留占链式口）
     {
@@ -8532,7 +10444,7 @@ async fn startup_reconcile(app: &Shared) {
     if startup_sysproxy_rollback_deferred(app).await {
         log(app, "启动对账：无恢复意图但 TUN/系统代理偏好开，暂缓系统代理回滚，交隐式恢复处理".into()).await;
     } else {
-        rollback_sysproxy_if_down(app).await;
+        rollback_sysproxy_if_down(app, true, Some("核心未运行，系统代理已自动关闭")).await;
     }
 }
 
@@ -8582,6 +10494,312 @@ async fn subscription_auto_update_loop(app: Shared) {
                     attempts[&addr] = json!(now_secs());
                     write_meta("sub-auto-attempt.json", &attempts);
                     log(&app, format!("auto-update subscription {addr} failed: {e}（1 小时后重试）")).await;
+                }
+            }
+        }
+    }
+}
+
+// ---------- 规则集订阅（2.5.0） ----------
+
+/// 规则集下载大小上限：超过拒绝并保留旧集（防误填大文件 URL 打爆磁盘/解析）
+const RULESET_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn rulesets_dir() -> PathBuf {
+    data_dir().join("rulesets")
+}
+
+fn ruleset_srs_path(name: &str) -> PathBuf {
+    rulesets_dir().join(format!("{name}.srs"))
+}
+
+fn ruleset_json_path(name: &str) -> PathBuf {
+    rulesets_dir().join(format!("{name}.json"))
+}
+
+fn ruleset_txt_path(name: &str) -> PathBuf {
+    rulesets_dir().join(format!("{name}.txt"))
+}
+
+/// 原子写文件：先写同目录临时文件再改名，读者永远看不到半成品。
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_file_name(format!(".{}.tmp", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入失败: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("保存失败: {e}"))
+}
+
+/// 从 State + 本地文件构建已解析规则集（生成器与连接求值共用）。
+/// 文件形态：.srs 集引用 <name>.srs（binary），文本集引用 <name>.json
+/// （source 格式，由解析条目生成）；条目从 <name>.json 解析
+/// （文本集是生成物、.srs 集是反编译产物）。含 Xray 无法展开的条目时
+/// 走部分展开（可展开条目照常生效、跳过条数进 warning 明说）；超展开
+/// 上限只展开前 LIMIT 条（跳过条数同样明说）；无可展开条目时
+/// entries=None 并在 entries_error 明说（Xray 模式下引用它的规则被跳过，
+/// 永不因规则集阻断核心启动）；反编译失败/文件损坏同理明说不阻断。
+/// 匹配器按 Xray 展开切片构建，保证连接求值口径与 Xray 实际展开一致。
+fn build_resolved_rulesets(st: &State) -> Vec<hapfq_core::ruleset::ResolvedRuleset> {
+    use hapfq_core::ruleset::{classify_parsed_entries, expand_limit_warning, parse_source_json, ruleset_tag, xray_expand_dropped, xray_expand_slice, ResolvedRuleset, RulesetFile, RulesetMatcher};
+    st.rulesets
+        .iter()
+        .map(|sub| {
+            let srs = ruleset_srs_path(&sub.name);
+            let json_p = ruleset_json_path(&sub.name);
+            // 返回 (entries, entries_error, unsupported, warning)
+            let parse_entries = |json_p: &std::path::Path| -> (Option<Vec<hapfq_core::ruleset::RsEntry>>, String, usize, String) {
+                let Ok(text) = std::fs::read_to_string(json_p) else {
+                    return (None, "二进制规则集反编译失败（sing-box 未就绪或文件损坏），Xray 模式下引用它的规则不生效；sing-box 家族可正常使用".into(), 0, String::new());
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                    return (None, "规则集条目文件损坏，请重新更新该规则集".into(), 0, String::new());
+                };
+                let (entries, unsupported) = parse_source_json(&v);
+                let (entries, err, warning) = classify_parsed_entries(entries, unsupported);
+                (entries, err, unsupported, warning)
+            };
+            let (file, entries, entries_error, unsupported, warning) = match sub.format.as_str() {
+                "srs" if srs.exists() => {
+                    let (entries, err, unsupported, warning) = parse_entries(&json_p);
+                    (Some(RulesetFile { path: srs, binary: true }), entries, err, unsupported, warning)
+                }
+                "text" if json_p.exists() => {
+                    let (entries, err, unsupported, warning) = parse_entries(&json_p);
+                    (Some(RulesetFile { path: json_p, binary: false }), entries, err, unsupported, warning)
+                }
+                _ => (None, None, "尚未下载成功".to_string(), 0, String::new()),
+            };
+            // 超上限跳过条数与警告合并：部分展开 + 超上限两类跳过都明说（与 xray_ruleset_warnings 同口径）
+            let xray_dropped = entries.as_ref().map(|e| xray_expand_dropped(e.len())).unwrap_or(0);
+            let warning = if xray_dropped > 0 {
+                let limit = expand_limit_warning(xray_dropped);
+                if warning.is_empty() { limit } else { format!("{warning}；{limit}") }
+            } else {
+                warning
+            };
+            let matcher = entries.as_ref().map(|e| RulesetMatcher::from_entries(xray_expand_slice(e)));
+            ResolvedRuleset { name: sub.name.clone(), tag: ruleset_tag(&sub.name), file, entries, matcher, entries_error, unsupported, xray_dropped, warning }
+        })
+        .collect()
+}
+
+/// 已解析规则集（带缓存）：任一规则集内容变化后缓存键变化自动重建。
+async fn resolved_rulesets(app: &Shared) -> std::sync::Arc<Vec<hapfq_core::ruleset::ResolvedRuleset>> {
+    let (key, st_snapshot) = {
+        let st = app.state.lock().await;
+        let key = st.rulesets.iter().map(|r| format!("{}:{}:{}", r.name, r.content_hash, r.format)).collect::<Vec<_>>().join("|");
+        (key, st.clone())
+    };
+    {
+        let cache = app.rulesets_cache.lock().await;
+        if cache.0 == key {
+            return cache.1.clone();
+        }
+    }
+    let built = std::sync::Arc::new(build_resolved_rulesets(&st_snapshot));
+    let mut cache = app.rulesets_cache.lock().await;
+    *cache = (key, built.clone());
+    built
+}
+
+/// 生效规则是否引用某规则集（更新后是否需要重载核心的判定）。
+fn ruleset_referenced_by_effective(st: &State, name: &str) -> bool {
+    let eff = hapfq_core::rules::effective_rules(&st.setting.pac_mode, &st.rules_text);
+    hapfq_core::rules::referenced_rulesets(&eff).iter().any(|n| n == name)
+}
+
+async fn set_ruleset_error(app: &Shared, name: &str, err: &str) {
+    let mut st = app.state.lock().await;
+    if let Some(sub) = st.rulesets.iter_mut().find(|r| r.name == name) {
+        sub.last_error = err.to_string();
+        let _ = save_state(&st);
+    }
+}
+
+/// .srs 反编译失败分类：Infra=sing-box 未就绪（.srs 本体仍可安装，
+/// sing-box 家族照常可用）；Invalid=文件本身坏（拒绝安装、保留旧集）。
+enum DecompileErr {
+    Infra(String),
+    Invalid(String),
+}
+
+/// 反编译指定 .srs 文件到 json_out（临时路径）：成功返回 (条目数, 不支持条数)。
+async fn decompile_srs_file(app: &Shared, srs_path: &std::path::Path, json_out: &std::path::Path) -> Result<(usize, usize), DecompileErr> {
+    let sb = match find_singbox() {
+        Some(p) => p,
+        None => ensure_singbox(app).await.map_err(|e| DecompileErr::Infra(format!("sing-box 未就绪（{e}），二进制规则集未反编译条目")))?,
+    };
+    let args: Vec<String> = vec![sb.to_string_lossy().to_string(), "rule-set".into(), "decompile".into(), "-o".into(), json_out.to_string_lossy().to_string(), srs_path.to_string_lossy().to_string()];
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    run_tool(&refs, Duration::from_secs(60)).await.map_err(|e| DecompileErr::Invalid(format!("反编译失败: {e}")))?;
+    let text = std::fs::read_to_string(json_out).map_err(|e| DecompileErr::Invalid(format!("反编译产物读取失败: {e}")))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| DecompileErr::Invalid(format!("反编译产物解析失败: {e}")))?;
+    let (entries, unsupported) = hapfq_core::ruleset::parse_source_json(&v);
+    Ok((entries.len(), unsupported))
+}
+
+struct RulesetUpdateOutcome {
+    changed: bool,
+    format: String,
+    entry_count: usize,
+    note: String,
+}
+
+/// 更新一条规则集：多路线下载（镜像/应用内代理）→ 校验（大小上限、格式、
+/// 条目非空）→ 原子替换 → 记录状态。任何一步失败保留旧集并记 last_error。
+/// 内容变化且被生效规则引用、核心在跑时自动重载核心（走 start_core
+/// 既有路径，TUN/系统代理按既有语义恢复）。
+async fn update_ruleset(app: &Shared, name: &str) -> Result<RulesetUpdateOutcome, String> {
+    let (url, old_hash) = {
+        let st = app.state.lock().await;
+        let sub = st.rulesets.iter().find(|r| r.name == name).ok_or_else(|| format!("规则集 {name} 不存在"))?;
+        (sub.url.clone(), sub.content_hash.clone())
+    };
+    let dir = rulesets_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建规则集目录失败: {e}"))?;
+    let staging = dir.join(format!(".staging-{name}.bin"));
+    let (size, via) = match download_file_opts_via(app, &url, &staging, 300, true).await {
+        Ok(v) => v,
+        Err(e) => {
+            set_ruleset_error(app, name, &e).await;
+            return Err(e);
+        }
+    };
+    let fail = |app: &Shared, name: &str, staging: &std::path::Path, e: String| {
+        let _ = std::fs::remove_file(staging);
+        let app = app.clone();
+        let name = name.to_string();
+        async move {
+            set_ruleset_error(&app, &name, &e).await;
+            e
+        }
+    };
+    if size > RULESET_MAX_BYTES {
+        let e = fail(app, name, &staging, format!("下载文件 {size} 字节，超过规则集上限 {} MB，已保留旧规则集", RULESET_MAX_BYTES / 1024 / 1024)).await;
+        return Err(e);
+    }
+    let bytes = match std::fs::read(&staging) {
+        Ok(b) => b,
+        Err(e) => {
+            let e = fail(app, name, &staging, format!("读取下载文件失败: {e}")).await;
+            return Err(e);
+        }
+    };
+    let hash = hapfq_core::selfupdate::sha256_hex(&bytes);
+    // 校验并安装：.srs 走魔数校验 + 反编译；文本走解析（0 条有效即失败）
+    let installed: Result<(String, usize, String), String> = if hapfq_core::ruleset::srs_bytes_valid(&bytes) {
+        // 先反编译验证再安装：文件坏则拒绝并保留旧集；sing-box 未就绪时
+        // 仍安装 .srs 本体（sing-box 家族可用，条目待下次更新反编译）
+        let dir2 = rulesets_dir();
+        let tmp_srs = dir2.join(format!(".staging-{name}.srs"));
+        let tmp_json = dir2.join(format!(".staging-{name}.json"));
+        match write_file_atomic(&tmp_srs, &bytes) {
+            Ok(()) => match decompile_srs_file(app, &tmp_srs, &tmp_json).await {
+                Ok((count, unsupported)) => {
+                    let note = if unsupported > 0 && count > 0 {
+                        format!("反编译 {count} 条，{}", hapfq_core::ruleset::partial_expand_warning(unsupported))
+                    } else if unsupported > 0 {
+                        format!("反编译 0 条可展开条目，{}", hapfq_core::ruleset::all_unsupported_error(unsupported))
+                    } else {
+                        format!("反编译 {count} 条")
+                    };
+                    match std::fs::rename(&tmp_srs, ruleset_srs_path(name)).and_then(|()| std::fs::rename(&tmp_json, ruleset_json_path(name))) {
+                        Ok(()) => Ok(("srs".to_string(), count, note)),
+                        Err(e) => Err(format!("保存规则集失败: {e}")),
+                    }
+                }
+                Err(DecompileErr::Infra(note)) => match std::fs::rename(&tmp_srs, ruleset_srs_path(name)) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(ruleset_json_path(name));
+                        let _ = std::fs::remove_file(&tmp_json);
+                        Ok(("srs".to_string(), 0, note))
+                    }
+                    Err(e) => Err(format!("保存规则集失败: {e}")),
+                },
+                Err(DecompileErr::Invalid(e)) => {
+                    let _ = std::fs::remove_file(&tmp_srs);
+                    let _ = std::fs::remove_file(&tmp_json);
+                    Err(format!("二进制规则集校验失败（{e}），已保留旧规则集"))
+                }
+            },
+            Err(e) => Err(e),
+        }
+    } else {
+        let text = String::from_utf8_lossy(&bytes);
+        let (entries, stats) = hapfq_core::ruleset::parse_text_ruleset(&text);
+        if entries.is_empty() {
+            Err(format!("下载内容解析出 0 条有效条目（无效行 {}），已保留旧规则集", stats.invalid_lines))
+        } else {
+            let src = hapfq_core::ruleset::build_source_json(&entries).to_string();
+            match write_file_atomic(&ruleset_txt_path(name), &bytes).and_then(|()| write_file_atomic(&ruleset_json_path(name), src.as_bytes())) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(ruleset_srs_path(name));
+                    Ok(("text".to_string(), entries.len(), format!("有效 {} 行、无效 {} 行", stats.valid_lines, stats.invalid_lines)))
+                }
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let _ = std::fs::remove_file(&staging);
+    let (format, entry_count, note) = match installed {
+        Ok(v) => v,
+        Err(e) => {
+            set_ruleset_error(app, name, &e).await;
+            return Err(e);
+        }
+    };
+    let changed = hash != old_hash;
+    {
+        let mut st = app.state.lock().await;
+        if let Some(sub) = st.rulesets.iter_mut().find(|r| r.name == name) {
+            sub.format = format.clone();
+            sub.updated_at = now_secs() as u64;
+            sub.entry_count = entry_count;
+            sub.last_error = String::new();
+            sub.content_hash = hash;
+            let _ = save_state(&st);
+        }
+    }
+    log(app, format!("规则集 {name} 更新成功（{format}，{entry_count} 条，来源 {via}）：{note}")).await;
+    if changed {
+        let referenced = {
+            let st = app.state.lock().await;
+            ruleset_referenced_by_effective(&st, name)
+        };
+        if referenced && core_running(app).await {
+            match start_core(app).await {
+                Ok(()) => log(app, format!("规则集 {name} 内容已变化，核心已重载")).await,
+                Err(e) => log(app, format!("规则集 {name} 更新后核心重载失败: {e}（请手动重启核心）")).await,
+            }
+        }
+    }
+    Ok(RulesetUpdateOutcome { changed, format, entry_count, note })
+}
+
+/// 规则集自动更新：60 秒检查到期（interval_hours>0），失败 1 小时退避
+/// （与订阅自动更新同节拍，退避时刻记 meta）。
+async fn ruleset_auto_update_loop(app: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let due: Vec<String> = {
+            let st = app.state.lock().await;
+            let now = now_secs() as u64;
+            st.rulesets
+                .iter()
+                .filter(|r| r.interval_hours > 0 && now.saturating_sub(r.updated_at) >= r.interval_hours as u64 * 3600)
+                .map(|r| r.name.clone())
+                .collect()
+        };
+        let mut attempts = read_meta("ruleset-auto-attempt.json");
+        for name in due {
+            let last_fail = attempts.get(&name).and_then(|v| v.as_i64()).unwrap_or(0);
+            if now_secs() - last_fail < 3600 {
+                continue;
+            }
+            match update_ruleset(&app, &name).await {
+                Ok(out) => log(&app, format!("规则集自动更新 {name}: {} 条（changed={}）", out.entry_count, out.changed)).await,
+                Err(e) => {
+                    attempts[&name] = json!(now_secs());
+                    write_meta("ruleset-auto-attempt.json", &attempts);
+                    log(&app, format!("规则集自动更新 {name} 失败: {e}（1 小时后重试）")).await;
                 }
             }
         }
@@ -8905,6 +11123,20 @@ fn helper_outdated(installed: bool, helper_version: Option<&str>, daemon_version
     installed && helper_version != Some(daemon_version)
 }
 
+/// 开 TUN 的系统代理互斥门（纯判定）：系统代理未开直接继续；已开且关闭成功继续；
+/// 已开且关闭失败中止——调用方据此不写 tun_enabled、不清自动恢复抑制标记、不重启核心，
+/// sys_proxy_on 保持 true，避免 TUN 与系统代理双开（与托盘切换失败即中止一致）。
+/// off_error 为 None 表示关闭成功（系统代理未开时不尝试关闭，也传 None）。
+fn tun_on_sysproxy_gate(sys_proxy_on: bool, off_error: Option<&str>) -> Result<(), String> {
+    if !sys_proxy_on {
+        return Ok(());
+    }
+    match off_error {
+        None => Ok(()),
+        Some(e) => Err(format!("开 TUN 前关系统代理失败：{e}；TUN 未开启，请检查系统代理设置后重试")),
+    }
+}
+
 async fn get_tun(AxState(app): AxState<Shared>) -> Response {
     let enabled = app.state.lock().await.tun_enabled;
     let installed = helper_call(helper::installed).await.unwrap_or(false);
@@ -8927,11 +11159,15 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
         let rt = app.gateway.lock().await;
         (rt.active, rt.lan_ip.clone())
     };
+    // 自动恢复抑制状态：rescue/手动停核心写了抑制标记且 TUN 未运行时为 true。
+    // 页面据此显示「TUN 已停（救援后）」而非「待启动」——抑制期间看门狗不会
+    // 自动拉起 TUN，手动开启核心或手动开 TUN（清标记）才恢复。
+    let suppressed = tun_suppressed_display(auto_restore_suppressed(), running);
     // TUN 自动恢复重试状态：页面据此显示「恢复重试中（第 N 次）」与最近失败原因，
-    // 用户不用再猜为什么 TUN 没回来、还要等多久
+    // 用户不用再猜为什么 TUN 没回来、还要等多久；抑制时不显示恢复中。
     let retry = {
         let rt = app.tun_retry.lock().await;
-        let recovering = enabled && !running && rt.attempts > 0;
+        let recovering = tun_recovering_display(enabled, running, rt.attempts, suppressed);
         let next_in = if recovering {
             let interval = tun_retry_interval(rt.attempts);
             rt.last.map(|t| interval.saturating_sub(t.elapsed()).as_secs()).unwrap_or(0)
@@ -8946,7 +11182,16 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
             "recovering": recovering,
         })
     };
-    ok(json!({"enabled": enabled, "installed": installed, "running": running, "installStep": install_step,
+    // 显示归类单一口径：页面状态栏优先按 displayState 渲染，不再自行拼三态
+    let display_state = tun_display_state_name(tun_display_state(
+        installed,
+        running,
+        enabled,
+        restoring_display(&app).await.is_some(),
+        retry.get("recovering").and_then(|v| v.as_bool()).unwrap_or(false),
+        suppressed,
+    ));
+    ok(json!({"enabled": enabled, "installed": installed, "running": running, "suppressed": suppressed, "displayState": display_state, "installStep": install_step,
         "helperVersion": helper_version, "helperOutdated": outdated,
         "externalProxyOn": external_on, "externalProxyServer": external_server,
         "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip, "retry": retry}))
@@ -8957,19 +11202,46 @@ struct TunReq {
     on: bool,
 }
 
-async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Response {
-    if let Some(r) = installing_gate(&app).await {
-        return r;
+/// 开关 TUN（网页 TUN 开关与托盘共用）：语义与原 post_tun 完全一致。
+async fn tun_set(app: &Shared, on: bool) -> Result<(), String> {
+    let req = TunReq { on };
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return Err("在线更新安装中，请等新守护起来后再操作".into());
     }
     if req.on && !helper_call(helper::installed).await.unwrap_or(false) {
-        return fail("TUN 辅助服务未安装：先点「安装 TUN 辅助服务」");
+        return Err("TUN 辅助服务未安装：先点「安装 TUN 辅助服务」".into());
     }
     // 旧版辅助服务不许开 TUN：守护升级后旧 helper 仍在（Windows 上旧任务还没普通用户
     // 运行权限），直接开只会撞上含糊的启动失败；先重新安装更新到当前版本
     if req.on {
         let hv = helper_call(helper::version).await.flatten();
         if helper_outdated(true, hv.as_deref(), env!("CARGO_PKG_VERSION")) {
-            return fail("TUN 辅助服务是旧版本：先点「重新安装 TUN 辅助服务」更新，再开 TUN");
+            return Err("TUN 辅助服务是旧版本：先点「重新安装 TUN 辅助服务」更新，再开 TUN".into());
+        }
+    }
+    // TUN 与系统代理互斥：开 TUN 前先关系统代理，关失败即中止（tun_enabled 不写、
+    // 自动恢复抑制标记不清、核心不重启，sys_proxy_on 保持 true），避免双开；
+    // 系统代理未开时不尝试关闭。托盘 SysProxy→TUN 切换的 StopSysProxy 步已先关，
+    // 到这里 sys_proxy_on 为 false，本门直接放行，切换语义不变。
+    if req.on {
+        let (sys_on, ports) = {
+            let st = app.state.lock().await;
+            (st.sys_proxy_on, st.ports.clone())
+        };
+        let off_error = if sys_on {
+            match set_system_proxy(false, "global", &ports).await {
+                Ok(()) => None,
+                Err(e) => Some(e),
+            }
+        } else {
+            None
+        };
+        tun_on_sysproxy_gate(sys_on, off_error.as_deref())?;
+        if sys_on {
+            let mut st = app.state.lock().await;
+            st.sys_proxy_on = false;
+            let _ = save_state(&st);
+            log(&app, "system proxy turned off (TUN on)".into()).await;
         }
     }
     {
@@ -8980,7 +11252,7 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
             st.gateway_enabled = false;
         }
         if let Err(e) = save_state(&st) {
-            return fail(e.to_string());
+            return Err(e.to_string());
         }
     }
     if req.on {
@@ -8994,32 +11266,19 @@ async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Res
         // 用户手动关 TUN：清重试状态，看门狗不擅自重开
         tun_retry_reset(&app).await;
     }
-    // TUN 与系统代理互斥：开 TUN 时关系统代理（TUN 已覆盖全机流量）
-    if req.on {
-        let (sys_on, ports) = {
-            let st = app.state.lock().await;
-            (st.sys_proxy_on, st.ports.clone())
-        };
-        if sys_on {
-            match set_system_proxy(false, "global", &ports).await {
-                Ok(()) => {
-                    let mut st = app.state.lock().await;
-                    st.sys_proxy_on = false;
-                    let _ = save_state(&st);
-                    log(&app, "system proxy turned off (TUN on)".into()).await;
-                }
-                Err(e) => log(&app, format!("warning: 开 TUN 时关系统代理失败: {e}")).await,
-            }
-        }
-    }
     // 核心运行中则重启应用新模式
     if core_running(&app).await {
         stop_core(&app, false).await;
-        if let Err(e) = start_core(&app).await {
-            return fail(e);
-        }
+        start_core(&app).await?;
     }
-    get_tun(AxState(app)).await
+    Ok(())
+}
+
+async fn post_tun(AxState(app): AxState<Shared>, Json(req): Json<TunReq>) -> Response {
+    match tun_set(&app, req.on).await {
+        Ok(()) => get_tun(AxState(app)).await,
+        Err(e) => fail(e),
+    }
 }
 
 fn build_install_script(exe: &std::path::Path, singbox: &std::path::Path) -> String {
@@ -9650,21 +11909,56 @@ async fn installing_gate(app: &Shared) -> Option<Response> {
     }
 }
 
-async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
-    if let Some(r) = installing_gate(app).await {
-        return r;
+/// 开关系统代理（网页与托盘共用）：语义与原 apply_system_proxy 完全一致，成功返回状态 JSON。
+async fn apply_system_proxy_inner(app: &Shared, on: bool, mode: &str) -> Result<Value, String> {
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return Err("在线更新安装中，请等新守护起来后再操作".into());
     }
     // 系统代理操作全程串行：双标签页并发开关会把 OS 设置写成交错混合态
     let _sp = app.sysproxy_op_lock.lock().await;
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        return fail(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
+        return Err(format!("系统代理开关不支持当前系统（{}）", std::env::consts::OS));
     }
     if on && !core_running(app).await {
-        return fail("先启动核心再开系统代理，否则全机流量会指向未运行的代理端口而断网");
+        return Err("先启动核心再开系统代理，否则全机流量会指向未运行的代理端口而断网".into());
     }
-    // TUN 与系统代理互斥（双向）：TUN 已捕获全机流量，再开系统代理只会多一层重复分流
-    if on && helper_call(helper::status).await.flatten().unwrap_or(false) {
-        return fail("TUN 运行中，无需开系统代理（全机流量已由 TUN 捕获）；如需用系统代理，先关闭 TUN");
+    // TUN 与系统代理互斥（双向）：TUN 已捕获全机流量，再开系统代理只会多一层重复分流。
+    // 守卫分偏好判定（2.6.8）：偏好开着且 TUN 运行 = 真在用，立即拒绝（页面语义不变）；
+    // 偏好已关但 helper 仍报运行 = TUN 正在停止（helper 侧进程退出异步，tun_set(false)
+    // 重启核心后即返回），轮询等真停再开——旧守卫见运行即拒，托盘 TUN→系统代理
+    // 一键切换在退出途中被误拒回滚。等待只持 sysproxy_op_lock（串行化系统代理操作），
+    // 读偏好用短锁、helper 调用不嵌套 state 长锁，状态查询不受阻。
+    if on {
+        use hapfq_core::tray::{sysproxy_tun_guard, SysproxyTunGuard, SYSPROXY_TUN_STOP_POLL_MS, SYSPROXY_TUN_STOP_TIMEOUT_MS};
+        let started = std::time::Instant::now();
+        let mut waited = false;
+        loop {
+            let helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+            let tun_pref_on = app.state.lock().await.tun_enabled;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match sysproxy_tun_guard(tun_pref_on, helper_running, elapsed_ms, SYSPROXY_TUN_STOP_TIMEOUT_MS) {
+                SysproxyTunGuard::Proceed => {
+                    if waited {
+                        log(app, format!("开系统代理：TUN 已停止（等了 {elapsed_ms}ms），继续开启")).await;
+                    }
+                    break;
+                }
+                SysproxyTunGuard::Wait => {
+                    if !waited {
+                        waited = true;
+                        log(app, "开系统代理：TUN 偏好已关但进程仍在退出，等待其真停".into()).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(SYSPROXY_TUN_STOP_POLL_MS)).await;
+                }
+                SysproxyTunGuard::RefuseActive => {
+                    return Err("TUN 运行中，无需开系统代理（全机流量已由 TUN 捕获）；如需用系统代理，先关闭 TUN".into());
+                }
+                SysproxyTunGuard::RefuseTimeout => {
+                    log(app, format!("开系统代理：等待 TUN 停止超时（{elapsed_ms}ms 后 TUN 仍在运行），拒绝开启")).await;
+                    return Err("TUN 停止超时（等待 10 秒后 TUN 仍在运行），系统代理未开启；请稍后重试，或在页面检查 TUN 状态".into());
+                }
+            }
+        }
     }
     let mode = if mode == "rule" { "rule" } else { "global" };
     let ports = app.state.lock().await.ports.clone();
@@ -9676,7 +11970,7 @@ async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
                 let mut st = app.state.lock().await;
                 st.sys_proxy_on = false;
                 let _ = save_state(&st);
-                return fail("开启期间核心已停止，系统代理已回滚关闭");
+                return Err("开启期间核心已停止，系统代理已回滚关闭".into());
             }
             {
                 let mut st = app.state.lock().await;
@@ -9689,8 +11983,15 @@ async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
             // 用户手动改系统代理：待恢复证据作废，以本次操作为准
             *app.sysproxy_restore_mode.lock().await = None;
             log(app, format!("system proxy {} ({mode})", if on { "enabled" } else { "disabled" })).await;
-            ok(system_proxy_status(app).await)
+            Ok(system_proxy_status(app).await)
         }
+        Err(e) => Err(e),
+    }
+}
+
+async fn apply_system_proxy(app: &Shared, on: bool, mode: &str) -> Response {
+    match apply_system_proxy_inner(app, on, mode).await {
+        Ok(v) => ok(v),
         Err(e) => fail(e),
     }
 }
@@ -9710,15 +12011,545 @@ async fn put_sysproxy(AxState(app): AxState<Shared>, Json(b): Json<SysproxyBody>
     post_sysproxy(AxState(app), Json(b)).await
 }
 
+// ---------- 托盘快捷控制（2.6.0） ----------
+// 守护按设置开关看护托盘子进程（同二进制 `hapfq tray`）；托盘经 /api/tray/*
+// 专用接口操作（回环 + tray-token 双门，与网页登录会话独立，注销全部会话不踢托盘）。
+
+fn tray_supported() -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows"))
+}
+
+fn tray_token_path() -> PathBuf {
+    data_dir().join("tray-token")
+}
+
+fn tray_pid_path() -> PathBuf {
+    data_dir().join("tray.pid")
+}
+
+/// 生成托盘 token 并落盘（600）：守护每次启动轮换，托盘进程读文件取 token，
+/// 401 时重读文件自适应轮换。守护内存只存 SHA-256。
+async fn ensure_tray_token(app: &Shared) {
+    if !app.tray_token_hash.lock().await.is_empty() && tray_token_path().exists() {
+        return;
+    }
+    let token = random_hex(32);
+    let path = tray_token_path();
+    if std::fs::write(&path, &token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        *app.tray_token_hash.lock().await = sha256_hex(&token);
+    }
+}
+
+/// 进程是否存活（托盘单实例/陈旧进程清理用）：unix 用 kill(pid,0) 等价命令，
+/// Windows 用 tasklist 按 PID 过滤。查不到一律按已死处理。
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill").args(["-0", &pid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+/// 清理陈旧托盘进程：pidfile 里的 pid 还活着但不是本守护的孩子（上个守护崩溃
+/// 留下的孤儿），先终止它再拉自己的，保证桌面只有一个托盘图标且 token 不串。
+async fn kill_stale_tray(app: &Shared) {
+    let Ok(text) = std::fs::read_to_string(tray_pid_path()) else { return };
+    let Ok(pid) = text.trim().parse::<u32>() else { return };
+    let own = app.tray_child.lock().await.as_ref().and_then(|c| c.id());
+    if Some(pid) != own && pid_alive(pid) {
+        log(app, format!("清理陈旧托盘进程 pid={pid}（上个守护遗留）")).await;
+        kill_pid(pid);
+    }
+}
+
+async fn spawn_tray(app: &Shared) -> std::io::Result<tokio::process::Child> {
+    ensure_tray_token(app).await;
+    let exe = std::env::current_exe()?;
+    let port = app.bind_addr.rsplit(':').next().unwrap_or("2017").to_string();
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.arg("tray")
+        .env("HAPFQ_TRAY_ADDR", format!("127.0.0.1:{port}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // 隐藏控制台窗口：托盘进程不该在桌面留黑框
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.spawn()
+}
+
+async fn kill_tray(app: &Shared) {
+    if let Some(mut child) = app.tray_child.lock().await.take() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// 托盘看护循环：设置开→确保子进程在跑（异常退出退避重拉），关→终止；
+/// 守护停机标志立起后终止并退出（停机路径另有显式 kill_tray 兜底）。
+async fn tray_supervisor_loop(app: Shared) {
+    if !tray_supported() {
+        return;
+    }
+    kill_stale_tray(&app).await;
+    let mut failures: u32 = 0;
+    let mut stable_since: Option<std::time::Instant> = None;
+    loop {
+        if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            kill_tray(&app).await;
+            return;
+        }
+        let enabled = app.state.lock().await.setting.tray_enabled;
+        if !enabled {
+            kill_tray(&app).await;
+            failures = 0;
+            stable_since = None;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        // 子进程存活检查
+        let exited = {
+            let mut g = app.tray_child.lock().await;
+            match g.as_mut() {
+                None => true,
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        log(&app, format!("托盘进程退出（{status}），将按退避重拉")).await;
+                        *g = None;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => {
+                        *g = None;
+                        true
+                    }
+                },
+            }
+        };
+        if exited {
+            if stable_since.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(false) {
+                failures = 0;
+            }
+            let delay = hapfq_core::tray::tray_respawn_delay_secs(failures);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                    kill_tray(&app).await;
+                    return;
+                }
+                if !app.state.lock().await.setting.tray_enabled {
+                    continue;
+                }
+            }
+            match spawn_tray(&app).await {
+                Ok(child) => {
+                    log(&app, "托盘进程已启动（菜单栏/系统托盘快捷控制）".into()).await;
+                    *app.tray_child.lock().await = Some(child);
+                    failures += 1;
+                    stable_since = Some(std::time::Instant::now());
+                }
+                Err(e) => {
+                    log(&app, format!("托盘进程启动失败: {e}")).await;
+                    failures += 1;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// 当前出口信息（托盘状态行用）：自动组走出口推断，单节点即自身；延迟取已存测速。
+async fn tray_exit_info(app: &Shared, st: &State, running: bool) -> Option<hapfq_core::tray::TrayExit> {
+    if !running {
+        return None;
+    }
+    let loc = st.connected.as_deref()?;
+    let delay_of = |st: &State, l: &str| {
+        hapfq_core::tray::parse_latency_ms(
+            st.http_latencies.get(l).map(|v| v.as_str()).unwrap_or(""),
+            st.latencies.get(l).map(|v| v.as_str()).unwrap_or(""),
+        )
+    };
+    if loc.starts_with("auto:") {
+        let exit_id = auto_current_identity(app, st).await?;
+        for l in st.all_locators() {
+            if st.identity_at(&l).as_deref() == Some(exit_id.as_str()) {
+                let node = st.resolve(&l).ok()?;
+                return Some(hapfq_core::tray::TrayExit { name: node.name, delay_ms: delay_of(st, &l) });
+            }
+        }
+        None
+    } else {
+        let node = st.resolve(loc).ok()?;
+        Some(hapfq_core::tray::TrayExit { name: node.name, delay_ms: delay_of(st, loc) })
+    }
+}
+
+async fn tray_status_value(app: &Shared) -> Value {
+    // TUN 运行证据与页面 get_tun 同源同判据：原生与链式两种模式都问
+    // helper status（链式下 sing-box TUN 在 helper、Xray 核心在守护，
+    // 双查缺一不可）。2.6.2 真机缺陷：链式分支未查 helper、helper_running
+    // 恒 false，托盘 TUN 永远判未运行并误显示「恢复中」，页面却早已
+    // 「TUN 运行中」。helper status 只调一次且带 3 秒超时（无超时时
+    // helper 卡住可拖 40 秒，托盘 5 秒读超时必脱节）：
+    // - 观测到运行值：更新观测缓存，按观测落定；
+    // - 调用失败（helper 无响应/未安装）：清缓存，installed=false；
+    // - 观测超时：用窗内最近一次成功观测落定 + busy=true，不误报已停。
+    let native = *app.tun_native.lock().await;
+    let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false);
+    let (helper_running, helper_unknown, helper_installed) = match helper_call_timeout(helper::status, 3).await {
+        Some(Some(b)) => {
+            *app.tun_helper_cache.lock().await = Some((b, now_secs()));
+            (b, false, true)
+        }
+        Some(None) => {
+            *app.tun_helper_cache.lock().await = None;
+            (false, false, false)
+        }
+        None => {
+            let last = *app.tun_helper_cache.lock().await;
+            (helper_running_effective(None, last, now_secs()), true, true)
+        }
+    };
+    // 核心判定与页面同源：原生模式核心在 helper（观测值即核心运行证据），
+    // 链式/纯核心看 CoreManager
+    let running = if native { helper_running } else { core_alive };
+    let tun_running = tun_display_running(helper_running, native, core_alive);
+    let (tun_enabled, state_sys_on, state_sys_mode, connected) = {
+        let st = app.state.lock().await;
+        let connected = st.connected.as_ref().map(|l| {
+            let label = st.auto_label(l).unwrap_or_else(|| st.resolve(l).map(|n| n.name).unwrap_or_else(|_| l.clone()));
+            hapfq_core::tray::TrayConnected { locator: l.clone(), label }
+        });
+        (st.tun_enabled, st.sys_proxy_on, if st.sys_proxy_mode.is_empty() { "global".to_string() } else { st.sys_proxy_mode.clone() }, connected)
+    };
+    // 系统代理改 OS 实读（2.6.4，与页面 /api/sysproxy 同源）：外部改动
+    // （系统设置里手动关、别家软件改写）托盘与页面一致反映；OS 读不到
+    // 时降级回状态记录并留痕。5 秒缓存防 2 秒轮询起子进程风暴。
+    let (sys_on, sys_mode) = {
+        let now = now_secs();
+        let cached = app.tray_sysproxy_cache.lock().await.clone();
+        match cached {
+            Some((ts, on, mode, _)) if now - ts < 5 => (on, mode),
+            _ => {
+                let sp = system_proxy_status(app).await;
+                let supported = sp.get("supported").and_then(|v| v.as_bool()).unwrap_or(false);
+                // macOS 无网络服务列表 = OS 读不到（system_proxy_status 已回退状态记录）
+                let no_services = sp.get("services").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(false);
+                let os = if supported && !no_services {
+                    let on = sp.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mode = sp.get("mode").and_then(|v| v.as_str()).unwrap_or("global");
+                    Some((on, mode))
+                } else {
+                    None
+                };
+                let (on, mode, from_os) = hapfq_core::tray::sysproxy_pick(os, state_sys_on, &state_sys_mode);
+                let was_from_os = cached.map(|(_, _, _, f)| f).unwrap_or(true);
+                if !from_os && was_from_os {
+                    log(app, "托盘快照系统代理 OS 实读失败，降级回状态记录".into()).await;
+                }
+                *app.tray_sysproxy_cache.lock().await = Some((now, on, mode.clone(), from_os));
+                (on, mode)
+            }
+        }
+    };
+    let exit = {
+        let st = app.state.lock().await;
+        tray_exit_info(app, &st, running).await
+    };
+    let (up_rate, down_rate) = {
+        let t = app.traffic.lock().await;
+        (t.up_rate, t.down_rate)
+    };
+    let installing = app.selfupdate.lock().await.phase == UpdatePhase::Installing;
+    let busy = installing || *app.starting.lock().await > 0 || helper_unknown || app.mode_switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+    // TUN 归类与页面 displayState 同判据（TunState::classify 与
+    // tun_display_state 逐项对齐，单测锁定）：运行证据优先落定运行中，
+    // 恢复中只在恢复动作真实进行中出现，恢复完成/证据齐备即落定
+    let tun_suppressed = tun_suppressed_display(auto_restore_suppressed(), tun_running);
+    let tun_recovering = {
+        let rt = app.tun_retry.lock().await;
+        tun_recovering_display(tun_enabled, tun_running, rt.attempts, tun_suppressed)
+    };
+    let restoring_disp = restoring_display(app).await.is_some();
+    let status = hapfq_core::tray::TrayStatus {
+        version: VERSION.to_string(),
+        core_running: running,
+        tun_state: hapfq_core::tray::TunState::classify(helper_installed, tun_running, tun_enabled, restoring_disp, tun_recovering, tun_suppressed),
+        tun_enabled,
+        sys_proxy_on: sys_on,
+        sys_proxy_mode: sys_mode,
+        connected,
+        exit,
+        up_rate,
+        down_rate,
+        busy,
+        restoring: restoring_disp,
+    };
+    serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
+}
+
+async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
+    ok(tray_status_value(&app).await)
+}
+
+#[derive(Deserialize)]
+struct TrayToggleBody {
+    on: bool,
+}
+
+async fn post_tray_core(AxState(app): AxState<Shared>, Json(b): Json<TrayToggleBody>) -> Response {
+    let r = if b.on { core_start(&app).await } else { core_stop(&app).await };
+    match r {
+        Ok(()) => ok(tray_status_value(&app).await),
+        Err(e) => fail(e),
+    }
+}
+
+async fn post_tray_tun(AxState(app): AxState<Shared>, Json(b): Json<TrayToggleBody>) -> Response {
+    match tun_set(&app, b.on).await {
+        Ok(()) => ok(tray_status_value(&app).await),
+        Err(e) => fail(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TraySysproxyBody {
+    on: bool,
+    #[serde(default)]
+    mode: String,
+}
+
+async fn post_tray_sysproxy(AxState(app): AxState<Shared>, Json(b): Json<TraySysproxyBody>) -> Response {
+    let mode = if b.mode.is_empty() {
+        let m = app.state.lock().await.sys_proxy_mode.clone();
+        if m.is_empty() { "global".to_string() } else { m }
+    } else {
+        b.mode.clone()
+    };
+    match apply_system_proxy_inner(&app, b.on, &mode).await {
+        Ok(_) => ok(tray_status_value(&app).await),
+        Err(e) => fail(e),
+    }
+}
+
+/// 托盘模式一键切换（2.6.5）：TUN 与系统代理单选，点另一项即切换，
+/// 守护内部按步序停旧模式、启新模式；新模式启动失败回滚原模式，
+/// 回滚也失败则明确报降级（核心直连）并经 core_notice 通知页面，
+/// 不许两边都关了还显示正常。点当前模式无动作。
+async fn tray_mode_switch(app: &Shared, target: hapfq_core::tray::TrayMode) -> Result<(), String> {
+    use hapfq_core::tray::{current_mode, mode_switch_rollback_steps, mode_switch_steps, SwitchStep, TrayMode, TrayStatus};
+    if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
+        return Err("在线更新安装中，请等新守护起来后再操作".into());
+    }
+    let _op = app.mode_op_lock.lock().await;
+    app.mode_switch_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+    struct BusyReset<'a>(&'a Shared);
+    impl Drop for BusyReset<'_> {
+        fn drop(&mut self) {
+            self.0.mode_switch_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _busy = BusyReset(app);
+    // 当前模式与托盘勾选同源：直接用托盘快照判定（OS 实读 + TUN 双查）
+    let st: TrayStatus = serde_json::from_value(tray_status_value(app).await).map_err(|e| e.to_string())?;
+    if !st.core_running {
+        return Err("核心未运行，先开核心再切换模式".into());
+    }
+    let current = current_mode(&st);
+    let steps = mode_switch_steps(current, target);
+    if steps.is_empty() {
+        return Ok(()); // 点当前已生效模式：无动作
+    }
+    // 切 TUN 前预检 helper：未安装直接拒绝，不先关系统代理留直连窗口
+    if target == TrayMode::Tun && !helper_call(helper::installed).await.unwrap_or(false) {
+        return Err("TUN 辅助服务未安装：先在页面点「安装 TUN 辅助服务」".into());
+    }
+    let sys_mode = {
+        let m = app.state.lock().await.sys_proxy_mode.clone();
+        if m.is_empty() { "global".to_string() } else { m }
+    };
+    let run_step = |step: SwitchStep| {
+        let app = app.clone();
+        let sys_mode = sys_mode.clone();
+        async move {
+            match step {
+                SwitchStep::StopTun => tun_set(&app, false).await,
+                SwitchStep::StartTun => tun_set(&app, true).await,
+                SwitchStep::StopSysProxy => apply_system_proxy_inner(&app, false, &sys_mode).await.map(|_| ()),
+                SwitchStep::StartSysProxy => apply_system_proxy_inner(&app, true, &sys_mode).await.map(|_| ()),
+            }
+        }
+    };
+    let from_label = current.map(|m| m.label()).unwrap_or("直连");
+    let mut failure: Option<String> = None;
+    for step in &steps {
+        if let Err(e) = run_step(*step).await {
+            failure = Some(e);
+            break;
+        }
+    }
+    // 快照系统代理缓存失效：切换后托盘下一轮立即读新实况
+    *app.tray_sysproxy_cache.lock().await = None;
+    match failure {
+        None => {
+            log(app, format!("托盘模式切换：{from_label} → {}", target.label())).await;
+            Ok(())
+        }
+        Some(e) => {
+            let rollback = mode_switch_rollback_steps(current, target);
+            let mut rollback_err: Option<String> = None;
+            for step in &rollback {
+                if let Err(re) = run_step(*step).await {
+                    rollback_err = Some(re);
+                    break;
+                }
+            }
+            *app.tray_sysproxy_cache.lock().await = None;
+            match rollback_err {
+                None if !rollback.is_empty() => {
+                    log(app, format!("托盘模式切换失败已回滚：{from_label} → {} 失败（{e}），已恢复{from_label}", target.label())).await;
+                    set_core_notice(app, &format!("切换到{}失败，已恢复{from_label}", target.label()), "err").await;
+                    Err(format!("切换到{}失败，已恢复{from_label}：{e}", target.label()))
+                }
+                None => {
+                    log(app, format!("托盘模式切换失败：{from_label} → {}（{e}）", target.label())).await;
+                    Err(format!("切换到{}失败：{e}", target.label()))
+                }
+                Some(re) => {
+                    log(app, format!("托盘模式切换失败且回滚失败：{from_label} → {}（{e}）；恢复{from_label}失败（{re}），核心直连运行", target.label())).await;
+                    set_core_notice(app, &format!("模式切换失败，核心直连运行，请在页面检查 TUN/系统代理"), "err").await;
+                    Err(format!("切换到{}失败且恢复{from_label}失败，核心直连运行，请在页面检查：{e}；{re}", target.label()))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TrayModeBody {
+    mode: hapfq_core::tray::TrayMode,
+}
+
+async fn post_tray_mode(AxState(app): AxState<Shared>, Json(b): Json<TrayModeBody>) -> Response {
+    match tray_mode_switch(&app, b.mode).await {
+        Ok(()) => ok(tray_status_value(&app).await),
+        Err(e) => fail(e),
+    }
+}
+
+async fn get_tray_nodes(AxState(app): AxState<Shared>) -> Response {
+    let st = app.state.lock().await.clone();
+    let exit_id = auto_current_identity(&app, &st).await;
+    let list = st.tray_node_list(exit_id.as_deref(), 10);
+    ok(serde_json::to_value(&list).unwrap_or_else(|_| json!({"autos": [], "nodes": []})))
+}
+
+async fn post_tray_connect(AxState(app): AxState<Shared>, Json(w): Json<LocatorBody>) -> Response {
+    match connect_locator(&app, &w.locator).await {
+        Ok(()) => ok(tray_status_value(&app).await),
+        Err(e) => fail(e),
+    }
+}
+
+async fn post_tray_restart(AxState(app): AxState<Shared>) -> Response {
+    match daemon_restart(&app).await {
+        Ok(()) => ok(json!({"restarting": true})),
+        Err(e) => fail(e),
+    }
+}
+
+/// 退出托盘 = 关设置开关（守护看护循环随即终止托盘进程；托盘自身也会退出）。
+async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        st.setting.tray_enabled = false;
+        let _ = save_state(&st);
+    }
+    log(&app, "托盘已退出（设置开关已关，可在设置页重新打开）".into()).await;
+    ok(json!({"trayEnabled": false}))
+}
+
+/// 图标静态响应（2.6.6）：免登录（登录页也要有图标），ETag 按内容哈希，
+/// 版本变更换图后浏览器凭 ETag 重新校验即刷新，不靠清缓存。
+fn favicon_response(headers: &axum::http::HeaderMap, bytes: &'static [u8], content_type: &'static str) -> Response {
+    let etag = format!("\"{}\"", sha256_hex_bytes(bytes));
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+        return ([(header::ETAG, etag), (header::CACHE_CONTROL, "public, max-age=3600".to_string())], StatusCode::NOT_MODIFIED).into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn get_favicon_ico(headers: axum::http::HeaderMap) -> Response {
+    favicon_response(&headers, FAVICON_ICO, "image/x-icon")
+}
+
+async fn get_favicon_png(headers: axum::http::HeaderMap) -> Response {
+    favicon_response(&headers, FAVICON_PNG, "image/png")
+}
+
+async fn get_apple_touch_icon(headers: axum::http::HeaderMap) -> Response {
+    favicon_response(&headers, APPLE_TOUCH_ICON_PNG, "image/png")
+}
+
 fn router(app: Shared) -> Router {
     Router::new()
         .route("/", get(|| async { ([(axum::http::header::CACHE_CONTROL, "no-store")], Html(UI)) }))
+        .route("/favicon.ico", get(get_favicon_ico))
+        .route("/favicon.png", get(get_favicon_png))
+        .route("/apple-touch-icon.png", get(get_apple_touch_icon))
+        .route("/apple-touch-icon-precomposed.png", get(get_apple_touch_icon))
         .route("/api/version", get(get_version))
         .route("/api/account", get(get_account).post(post_account))
         .route("/api/login", post(post_login))
         .route("/api/logout-all", post(post_logout_all))
+        .route("/api/sessions", get(get_sessions))
+        .route("/api/sessions/revoke", post(post_revoke_session))
         .route("/api/state", get(get_state))
         .route("/api/nodes", axum::routing::delete(delete_nodes))
+        .route("/api/nodes/cleanup-timeout", post(post_cleanup_timeout))
+        .route("/api/unlock/check", post(post_unlock_check))
         .route("/api/rename", axum::routing::put(put_rename))
         .route("/api/groups", axum::routing::post(post_groups))
         .route("/api/nodes/import", post(post_import))
@@ -9731,6 +12562,10 @@ fn router(app: Shared) -> Router {
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/rules", get(get_rules).put(put_rules))
+        .route("/api/rulesets", get(get_rulesets).post(post_ruleset).put(put_ruleset).delete(delete_ruleset))
+        .route("/api/rulesets/update", post(post_ruleset_update))
+        .route("/api/processes", get(get_processes))
+        .route("/api/nodes/dialer", axum::routing::put(put_node_dialer))
         .route("/api/rules/preset", axum::routing::put(put_rules_preset))
         .route("/api/rules/gfwlist/update", post(post_gfwlist_update))
         .route("/api/geo/update", post(post_geo_update))
@@ -9770,6 +12605,16 @@ fn router(app: Shared) -> Router {
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/rescue/entry", get(get_rescue_entry))
         .route("/api/daemon/restart", post(post_daemon_restart))
+        // 托盘专用接口（2.6.0）：鉴权在 auth_mw 的 tray 分支（回环 + tray-token）
+        .route("/api/tray/status", get(get_tray_status))
+        .route("/api/tray/nodes", get(get_tray_nodes))
+        .route("/api/tray/core", post(post_tray_core))
+        .route("/api/tray/tun", post(post_tray_tun))
+        .route("/api/tray/sysproxy", post(post_tray_sysproxy))
+        .route("/api/tray/mode", post(post_tray_mode))
+        .route("/api/tray/connect", post(post_tray_connect))
+        .route("/api/tray/daemon/restart", post(post_tray_restart))
+        .route("/api/tray/quit", post(post_tray_quit))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
         // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
         .with_state(app)
@@ -9802,7 +12647,7 @@ fn rescue_win() {
     }
     println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
     // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
-    suppress_auto_restore("rescue 紧急恢复");
+    suppress_auto_restore_in(&data_dir(), "rescue 紧急恢复");
     println!("✓ 已写自动恢复抑制标记（守护重启后不自动恢复核心/TUN，手动启动核心后自动清除）");
     // 1) TUN：helper stop（写停止标志 + 结束任务 + 终止 sing-box），复查进程
     let _ = helper::stop();
@@ -9876,100 +12721,326 @@ fn rescue_win() {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn rescue_unix() {
-    fn pgrep(pat: &str) -> bool {
-        std::process::Command::new("pgrep").args(["-f", pat]).stdout(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+/// rescue 用数据目录：sudo 运行时 HOME 漂移（root 的 HOME 是 /var/root），
+/// 抑制标记必须写进真实用户的 ~/.hapfq，否则守护读不到标记会把 TUN 带回来。
+/// euid=0 且 SUDO_USER 为普通用户时取 /Users/<SUDO_USER>/.hapfq（macOS）。
+fn rescue_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let euid = std::process::Command::new("/usr/bin/id").arg("-u").output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if euid == "0" {
+            if let Ok(u) = std::env::var("SUDO_USER") {
+                if !u.is_empty() && u != "root" {
+                    return PathBuf::from(format!("/Users/{u}/.hapfq"));
+                }
+            }
+        }
     }
-    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
+    data_dir()
+}
+
+/// 解析 `scutil --proxy` 输出：HTTP/HTTPS/SOCKS 三个 Enable 是否全关。
+/// 返回 Some(true)=全关，Some(false)=仍有开启，None=解析不出（无 Enable 行）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_scutil_proxy_all_off(out: &str) -> Option<bool> {
+    let mut seen = false;
+    let mut all_off = true;
+    for line in out.lines() {
+        let t = line.trim();
+        for key in ["HTTPEnable", "HTTPSEnable", "SOCKSEnable"] {
+            if t.starts_with(key) {
+                seen = true;
+                if t.ends_with(": 1") || t.ends_with(":1") {
+                    all_off = false;
+                }
+            }
+        }
+    }
+    if seen { Some(all_off) } else { None }
+}
+
+/// 解析 `netstat -rn -f inet` 输出里的 TUN 路由残留：utun 接口上的
+/// 0.0.0.0/1、128.0.0.0/1（sing-box auto_route 的两条半网路由）与
+/// 172.19.0.0/30（TUN 接口段）。返回残留的 (目的网段, 接口) 列表。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_route_residue(out: &str) -> Vec<(String, String)> {
+    let mut residue = Vec::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let dest = cols[0];
+        let iface = cols[cols.len() - 1];
+        if !iface.starts_with("utun") {
+            continue;
+        }
+        let normalized = match dest {
+            "0/1" | "0.0.0.0/1" => Some("0.0.0.0/1"),
+            "128.0.0.0/1" => Some("128.0.0.0/1"),
+            "172.19.0/30" | "172.19.0.0/30" => Some("172.19.0.0/30"),
+            _ => None,
+        };
+        if let Some(net) = normalized {
+            residue.push((net.to_string(), iface.to_string()));
+        }
+    }
+    residue
+}
+
+/// 从 /api/version 响应里取版本号（rescue 打印用）。
+fn parse_version_field(resp: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(resp).ok()?;
+    v.get("data")?.get("version")?.as_str().map(|s| s.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn rescue_unix() {
+    // macOS 用绝对路径调系统命令：rescue 不依赖 PATH（终端 PATH 被改坏/
+    // 极简环境下也能跑）；Linux 保持裸名（VM e2e 与开发环境）。
+    fn bin(name: &str) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            match name {
+                "pgrep" | "pkill" => format!("/usr/bin/{name}"),
+                "sudo" | "curl" | "open" | "id" => format!("/usr/bin/{name}"),
+                "networksetup" | "scutil" | "netstat" => format!("/usr/sbin/{name}"),
+                "launchctl" => "/bin/launchctl".to_string(),
+                "route" => "/sbin/route".to_string(),
+                _ => name.to_string(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            name.to_string()
+        }
+    }
+    fn run(bin_name: &str, args: &[&str]) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Command::new(bin(bin_name)).args(args).output().unwrap_or_else(|_| std::process::Output { status: std::process::ExitStatus::from_raw(1), stdout: Vec::new(), stderr: Vec::new() })
+    }
+    fn pgrep(pat: &str) -> bool {
+        std::process::Command::new(bin("pgrep")).args(["-f", pat]).stdout(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
+    /// 杀进程并复查真退出：TERM → 等 2 秒 → KILL 升级 → 复查。
+    /// sudo=true 时经 sudo 执行（root 的 TUN sing-box）。返回是否已干净。
+    fn kill_and_verify(pat: &str, sudo: bool) -> bool {
+        let kill = |sig: &str| {
+            if sudo {
+                let _ = std::process::Command::new(bin("sudo")).args([bin("pkill").as_str(), sig, "-f", pat]).status();
+            } else {
+                let _ = std::process::Command::new(bin("pkill")).args([sig, "-f", pat]).status();
+            }
+        };
+        if !pgrep(pat) {
+            return true;
+        }
+        kill("-TERM");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !pgrep(pat) {
+                return true;
+            }
+        }
+        kill("-KILL");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !pgrep(pat) {
+                return true;
+            }
+        }
+        !pgrep(pat)
+    }
+    let dir = rescue_data_dir();
+    println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理 / 拉起守护");
     // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
-    suppress_auto_restore("rescue 紧急恢复");
+    suppress_auto_restore_in(&dir, "rescue 紧急恢复");
     println!("✓ 已写自动恢复抑制标记（守护重启后不自动恢复核心/TUN，手动启动核心后自动清除）");
-    // 1) TUN：先经 helper 正规停；复查 root 的 sing-box 还在则 sudo 终止
-    let _ = helper::stop();
+    // 1) TUN：先经 helper 正规停（分报结果）；进程还在则 sudo 终止并复查；
+    // 进程干净后再查路由残留（sing-box 被强杀时路由可能没恢复）
+    match helper::stop() {
+        Ok(()) => println!("· helper 已应答 TUN 停止"),
+        Err(e) => println!("· helper 停止 TUN 未成功（{e}），走进程终止兜底"),
+    }
     std::thread::sleep(std::time::Duration::from_millis(500));
     if pgrep("hapfq-sing-box") {
         println!("· TUN sing-box 仍在运行（helper 可能已死），用 sudo 终止…");
-        let _ = std::process::Command::new("sudo").args(["pkill", "-f", "hapfq-sing-box"]).status();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    if pgrep("hapfq-sing-box") {
-        println!("✗ TUN sing-box 仍在：请手动执行 sudo pkill -9 -f hapfq-sing-box");
+        if kill_and_verify("hapfq-sing-box", true) {
+            println!("✓ TUN 已停（进程复查通过）");
+        } else {
+            println!("✗ TUN sing-box 仍在：请手动执行 sudo pkill -9 -f hapfq-sing-box");
+        }
     } else {
         println!("✓ TUN 已停（进程复查通过）");
     }
-    // 2) 核心进程
-    for pat in [".hapfq/xray", ".hapfq/sing-box"] {
-        let _ = std::process::Command::new("pkill").args(["-f", pat]).status();
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    if pgrep(".hapfq/xray") || pgrep(".hapfq/sing-box") {
-        println!("✗ 核心进程仍在：请手动 pkill -9 -f .hapfq/xray");
-    } else {
-        println!("✓ 核心进程已清理（复查通过）");
-    }
-    // 3) 系统代理：关完读回确认
-    let services = std::process::Command::new("networksetup").arg("-listallnetworkservices").output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().skip(1).map(|l| l.trim().trim_start_matches('*').trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let ports = Ports::default();
-    for cmd in sysproxy_commands(&services, &ports, false, "rule") {
-        let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
-    }
-    let still_on = services.iter().any(|svc| {
-        std::process::Command::new("networksetup").args(["-getsocksfirewallproxy", svc]).output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Enabled: Yes")).unwrap_or(false)
-    });
-    if still_on {
-        println!("✗ 系统代理仍开启（可能需要管理员权限）：请在系统设置里手动关闭，或 sudo 运行本命令");
-    } else {
-        println!("✓ 系统代理已关（读回确认，{} 个网络服务）", services.len());
-    }
-    // 4) 连通自检（等守护看门狗对账后再测）
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let code = std::process::Command::new("curl").args(["-s", "--max-time", "5", "https://www.baidu.com", "-o", "/dev/null", "-w", "%{http_code}"]).output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    if code == "200" {
-        println!("✓ 直连自检：百度 200，网络已恢复");
-    } else {
-        println!("✗ 直连自检未通（百度返回 {code}）：检查 Wi-Fi/网线，或重启 Mac 后再试");
-    }
-    // 5) 确守护在跑：页面打不开多半是守护没起来，rescue 一并拉起并打开页面
-    let ver = | | std::process::Command::new("curl").args(["-s", "--max-time", "2", "http://127.0.0.1:2017/api/version"]).output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    if !ver().contains("\"version\"") {
-        let uid = std::process::Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let out = std::process::Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}"), "/Library/LaunchAgents/com.hapfq.plist"]).output();
-        if let Ok(o) = &out {
-            if !o.status.success() {
-                // 任务还挂在 launchd 里但进程没监听时 bootstrap 会失败：kickstart 强制重启兜底
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                println!("· bootstrap 未成功（{err}），改用 kickstart 强制重启守护…");
-                let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]).status();
+    #[cfg(target_os = "macos")]
+    {
+        let out = run("netstat", &["-rn", "-f", "inet"]);
+        let residue = parse_route_residue(&String::from_utf8_lossy(&out.stdout));
+        if residue.is_empty() {
+            println!("✓ TUN 路由无残留（netstat 复查通过）");
+        } else {
+            println!("· 发现 TUN 路由残留：{}，尝试删除…", residue.iter().map(|(n, i)| format!("{n} via {i}")).collect::<Vec<_>>().join("、"));
+            for (net, _iface) in &residue {
+                let _ = std::process::Command::new(bin("sudo")).args([bin("route").as_str(), "-n", "delete", "-net", net]).status();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let out2 = run("netstat", &["-rn", "-f", "inet"]);
+            let residue2 = parse_route_residue(&String::from_utf8_lossy(&out2.stdout));
+            if residue2.is_empty() {
+                println!("✓ TUN 路由残留已清除（复查通过）");
+            } else {
+                println!("✗ TUN 路由仍有残留（{}）：请手动执行 sudo route -n delete -net <网段>，或重启 Mac", residue2.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join("、"));
             }
         }
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            if ver().contains("\"version\"") { break; }
+    }
+    // 2) 核心进程：xray / sing-box / juicity-client / 跨家族 provider 核心
+    //（provider 与主核心同为 .hapfq 下的 xray/sing-box 二进制，路径模式覆盖）
+    let mut cores_clean = true;
+    for pat in [".hapfq/xray", ".hapfq/sing-box", "juicity-client"] {
+        if !kill_and_verify(pat, false) {
+            cores_clean = false;
+            println!("✗ 核心进程仍在（{pat}）：请手动 pkill -9 -f {pat}");
         }
-        if !ver().contains("\"version\"") {
-            let _ = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]).status();
-            for _ in 0..10 {
+    }
+    if cores_clean {
+        println!("✓ 核心进程已清理（复查通过）");
+    }
+    // 3) 系统代理：写后 scutil 读回确认（HTTP/HTTPS/SOCKS 全关）；仍开重试一次
+    #[cfg(target_os = "macos")]
+    {
+        let services: Vec<String> = {
+            let out = run("networksetup", &["-listallnetworkservices"]);
+            String::from_utf8_lossy(&out.stdout).lines().skip(1).map(|l| l.trim().trim_start_matches('*').trim().to_string()).filter(|l| !l.is_empty()).collect()
+        };
+        let ports = Ports::default();
+        let close_all = |services: &[String]| {
+            for cmd in sysproxy_commands(services, &ports, false, "rule") {
+                let _ = std::process::Command::new(bin("networksetup")).args(&cmd[1..]).status();
+            }
+        };
+        close_all(&services);
+        let readback = || -> Option<bool> {
+            let out = run("scutil", &["--proxy"]);
+            parse_scutil_proxy_all_off(&String::from_utf8_lossy(&out.stdout))
+        };
+        match readback() {
+            Some(true) => println!("✓ 系统代理已关（scutil 读回确认，{} 个网络服务）", services.len()),
+            _ => {
+                close_all(&services);
+                match readback() {
+                    Some(true) => println!("✓ 系统代理已关（重试后 scutil 读回确认）"),
+                    _ => println!("✗ 系统代理仍开启（可能需要管理员权限）：请在系统设置「网络 → 代理」手动关闭，或 sudo 运行本命令"),
+                }
+            }
+        }
+    }
+    // 4) 确守护在跑：探活带 --noproxy '*'（环境代理变量不污染本机探测）；
+    // plist 缺失先明说；bootstrap 报错打印真实 stderr 再 kickstart 兜底
+    let ver = || -> String {
+        let out = run("curl", &["-s", "--noproxy", "*", "--max-time", "2", "http://127.0.0.1:2017/api/version"]);
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    #[cfg(target_os = "macos")]
+    if parse_version_field(&ver()).is_none() {
+        let plist = "/Library/LaunchAgents/com.hapfq.plist";
+        let uid = String::from_utf8_lossy(&run("id", &["-u"]).stdout).trim().to_string();
+        if !std::path::Path::new(plist).exists() {
+            println!("✗ 守护启动项不存在（{plist}）：请重新运行 HapFQ 安装包");
+        } else {
+            let out = run("launchctl", &["bootstrap", &format!("gui/{uid}"), plist]);
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                println!("· bootstrap 未成功（{err}），改用 kickstart 强制重启守护…");
+                let kout = run("launchctl", &["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]);
+                if !kout.status.success() {
+                    let kerr = String::from_utf8_lossy(&kout.stderr).trim().to_string();
+                    println!("· kickstart 也未成功（{kerr}）");
+                }
+            }
+            for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                if ver().contains("\"version\"") { break; }
+                if parse_version_field(&ver()).is_some() {
+                    break;
+                }
+            }
+            if parse_version_field(&ver()).is_none() {
+                let kout = run("launchctl", &["kickstart", "-k", &format!("gui/{uid}/com.hapfq")]);
+                if !kout.status.success() {
+                    let kerr = String::from_utf8_lossy(&kout.stderr).trim().to_string();
+                    println!("· kickstart 未成功（{kerr}）");
+                }
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if parse_version_field(&ver()).is_some() {
+                        break;
+                    }
+                }
             }
         }
     }
     let v = ver();
-    if v.contains("\"version\"") {
-        println!("✓ 守护已运行，正在打开页面…");
-        let _ = std::process::Command::new("open").arg("http://127.0.0.1:2017").status();
-    } else {
-        println!("✗ 守护仍未起来：请执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist，或重装安装包");
+    match parse_version_field(&v) {
+        Some(version) => {
+            println!("✓ 守护已运行（v{version}），正在打开页面…");
+            #[cfg(target_os = "macos")]
+            {
+                let out = run("open", &["http://127.0.0.1:2017"]);
+                if !out.status.success() {
+                    println!("· 页面自动打开失败，请手动在浏览器打开 http://127.0.0.1:2017");
+                }
+            }
+        }
+        None => {
+            println!("✗ 守护仍未起来：请执行 launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist 后再试；守护日志在 ~/.hapfq/daemon.log；仍不行请重装安装包");
+        }
     }
+    // 5) 最终复查：守护拉起后核心/TUN 不得被带回（抑制标记在，正常不会；
+    // 万一被带回当场再杀并明说）
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut brought_back = false;
+    for pat in ["hapfq-sing-box", ".hapfq/xray", ".hapfq/sing-box", "juicity-client"] {
+        if pgrep(pat) {
+            brought_back = true;
+            println!("· 复查发现 {pat} 又在运行，再次终止…");
+            let sudo = pat == "hapfq-sing-box";
+            let _ = kill_and_verify(pat, sudo);
+        }
+    }
+    if !brought_back {
+        println!("✓ 最终复查通过（核心/TUN 未被带回）");
+    }
+    // 6) 连通自检（只报告不阻断：TUN 断网状态下恢复本身不依赖外网）
+    let baidu = || -> String {
+        let out = run("curl", &["-s", "--noproxy", "*", "--max-time", "5", "https://www.baidu.com", "-o", "/dev/null", "-w", "%{http_code}"]);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mut code = baidu();
+    if code != "200" {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        code = baidu();
+    }
+    if code == "200" {
+        println!("✓ 直连自检：百度 200，网络已恢复");
+    } else {
+        println!("✗ 直连自检未通（百度返回 {code}）：恢复动作已完成但外网仍不通，检查 Wi-Fi/网线，或重启 Mac 后再试");
+    }
+    println!("恢复完成。需要代理时打开页面手动启动核心（TUN 不会自动回来）。");
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // panic 先落盘再走默认输出：崩溃证据进 ~/.hapfq/daemon.log，不只活在 /tmp
+    install_panic_hook();
+    // 托盘子命令走同步事件循环（tao 要求主线程跑事件循环），不进 tokio runtime
+    if std::env::args().nth(1).as_deref() == Some("tray") {
+        tray_client::run();
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(daemon_main());
+}
+
+async fn daemon_main() {
     if std::env::args().nth(1).as_deref() == Some("rescue") {
         rescue();
         return;
@@ -10015,6 +13086,8 @@ async fn main() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("hapfq 守护监听 {addr} 失败: {e}。请先停掉占用该端口的程序后重试（守护未做任何改动，已退出）");
+            // bind 失败证据同步落盘：只进 /tmp 的话重启即失，装包失败无据可查
+            append_daemon_log(&format!("[{}] hapfq 守护监听 {addr} 失败: {e}（未做任何改动，已退出）", chrono_like()));
             std::process::exit(1);
         }
     };
@@ -10067,11 +13140,16 @@ async fn main() {
         tun_native: Mutex::new(false),
         tun_retry: Mutex::new(TunRetryState::default()),
         sysproxy_restore_mode: Mutex::new(None),
+        core_notice: Mutex::new(CoreNotice::default()),
         install_step: Mutex::new(String::new()),
         starting: Mutex::new(0),
         restoring: Mutex::new(None),
+        tun_helper_cache: Mutex::new(None),
+        tray_sysproxy_cache: Mutex::new(None),
         core_op_lock: Mutex::new(()),
         sysproxy_op_lock: Mutex::new(()),
+        mode_op_lock: Mutex::new(()),
+        mode_switch_busy: std::sync::atomic::AtomicBool::new(false),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
         core_update_busy: std::sync::atomic::AtomicBool::new(false),
         sub_inflight: Mutex::new(std::collections::HashSet::new()),
@@ -10088,7 +13166,10 @@ async fn main() {
         env_override,
         singbox_lock: Mutex::new(()),
         login_attempts: Mutex::new(HashMap::new()),
+        tray_token_hash: Mutex::new(String::new()),
+        tray_child: Mutex::new(None),
         speedtest: Mutex::new(SpeedtestStatus::from_meta()),
+        unlock_busy: std::sync::atomic::AtomicBool::new(false),
         update_check: Mutex::new({
             let meta = read_meta("update-check.json");
             // 兼容旧 meta（只有 checkedAt）：成功时间回退到 checkedAt，尝试时间回退到成功时间
@@ -10114,6 +13195,8 @@ async fn main() {
         selfupdate: Mutex::new(SelfUpdateState::from_meta()),
         geo_update: Mutex::new(GeoUpdateStatus::default()),
         rescue_entry: Mutex::new(RescueEntryState::default()),
+        chain_providers: Mutex::new(Vec::new()),
+        rulesets_cache: Mutex::new((String::new(), std::sync::Arc::new(Vec::new()))),
         mirror_probe: Mutex::new(MirrorProbeCache::default()),
         selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
@@ -10123,20 +13206,34 @@ async fn main() {
     }
     log(&app, format!("hapfq {VERSION} listening on {local_addr}, data {}", data_dir().display())).await;
     println!("hapfq {VERSION} listening on http://{local_addr}  data={}", data_dir().display());
-    startup_reconcile(&app).await;
-    // 桌面紧急恢复入口自检：在线更新时 root installer 写桌面会被 TCC 拒绝，守护（用户会话）补写
-    let re = rescue_entry_status(&app).await;
-    log(&app, format!("桌面紧急恢复入口自检: {}", re["status"].as_str().unwrap_or("?"))).await;
     spawn_supervised("订阅自动更新", app.clone(), subscription_auto_update_loop);
+    spawn_supervised("规则集自动更新", app.clone(), ruleset_auto_update_loop);
     spawn_supervised("GFWList 自动更新", app.clone(), gfwlist_auto_update_loop);
     spawn_supervised("核心看门狗", app.clone(), core_watchdog_loop);
     spawn_supervised("流量统计", app.clone(), traffic_loop);
     spawn_supervised("定时测速", app.clone(), auto_speedtest_loop);
     spawn_supervised("版本检查", app.clone(), app_update_loop);
-    // 守护重启恢复：bind 成功且对账完成后按重启前快照自动恢复（后台执行，不堵页面打开）
+    // 托盘 token 先落盘（接口鉴权与平台无关；看护循环在 Linux 不拉进程，但接口仍须可用）
+    ensure_tray_token(&app).await;
+    // 托盘看护（2.6.0）：按设置开关拉起/终止托盘子进程（Linux 内部直接返回）
+    spawn_supervised("托盘看护", app.clone(), tray_supervisor_loop);
+    // serve 先行、对账后台化（安装链硬化）：旧顺序对账在 serve 之前同步跑，
+    // 对账慢（helper stop/pkill 数十秒量级）时端口连得上、HTTP 不应答，
+    // 安装校验与用户看到的都是假死。对账持 core_op_lock 执行：对账的 pkill
+    // 按配置路径清孤儿核心，持锁期间手动启停核心排队等待，不会误杀新起的核心；
+    // 恢复入口自检与重启恢复在对账之后同一后台任务里顺序执行，语义不变。
     tokio::spawn({
         let app2 = app.clone();
-        async move { restore_after_restart(&app2).await; }
+        async move {
+            {
+                let _op = app2.core_op_lock.lock().await;
+                startup_reconcile(&app2).await;
+            }
+            // 桌面紧急恢复入口自检：在线更新时 root installer 写桌面会被 TCC 拒绝，守护（用户会话）补写
+            let re = rescue_entry_status(&app2).await;
+            log(&app2, format!("桌面紧急恢复入口自检: {}", re["status"].as_str().unwrap_or("?"))).await;
+            restore_after_restart(&app2).await;
+        }
     });
     tokio::select! {
         r = axum::serve(listener, router(app.clone()).into_make_service_with_connect_info::<SocketAddr>()) => {
@@ -10160,6 +13257,8 @@ async fn main() {
             }
             stop_core(&app, false).await;
             turn_off_sysproxy_now(&app).await;
+            // 托盘随守护停机终止（看护循环见停机标志也会退，这里显式杀兜底）
+            kill_tray(&app).await;
             log(&app, "hapfq 已停机".into()).await;
         }
     }
@@ -10168,7 +13267,133 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::is_subscription_url;
-    use super::{balancer_has_live_exit, intent_expired, rotate_daemon_log, should_cleanup_dead_core, sysproxy_needs_rollback, tun_display_running, tun_retry_due, tun_retry_escalate, tun_retry_interval, tun_watchdog_should_retry};
+    use super::{balancer_has_live_exit, helper_running_effective, intent_expired, restoring_display_within_cap, rotate_daemon_log, should_cleanup_dead_core, sysproxy_needs_rollback, sysproxy_restore_decision, tun_display_running, tun_display_state, tun_recovering_display, tun_retry_due, tun_retry_escalate, tun_retry_interval, tun_suppressed_display, tun_watchdog_should_retry, SysproxyRestore, TunDisplayState};
+
+    /// 2.6.6 favicon：源图圆角外全透明（深色标签栏不露白角），
+    /// ICO 含 16/32/48 多尺寸且每尺寸四角 alpha=0；apple-touch 按苹果规范
+    /// 不透明底（图标底色铺满，不露白角）。
+    #[test]
+    fn favicon_assets_transparent_corners() {
+        fn png_corners_alpha(bytes: &[u8]) -> (u32, u32, [u8; 4]) {
+            let img = image::load_from_memory(bytes).expect("PNG 应可解码").to_rgba8();
+            let (w, h) = img.dimensions();
+            (w, h, [img.get_pixel(0, 0)[3], img.get_pixel(w - 1, 0)[3], img.get_pixel(0, h - 1)[3], img.get_pixel(w - 1, h - 1)[3]])
+        }
+        let (w, h, corners) = png_corners_alpha(super::FAVICON_PNG);
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(corners, [0, 0, 0, 0], "favicon.png 四角必须全透明");
+        // ICO：解析目录，每条 PNG 尺寸四角 alpha=0，且含 16/32/48
+        let ico = super::FAVICON_ICO;
+        assert_eq!(&ico[0..4], &[0, 0, 1, 0], "ICO 魔数");
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let mut sizes = Vec::new();
+        for i in 0..count {
+            let e = 6 + i * 16;
+            let size = u32::from_le_bytes([ico[e + 8], ico[e + 9], ico[e + 10], ico[e + 11]]) as usize;
+            let off = u32::from_le_bytes([ico[e + 12], ico[e + 13], ico[e + 14], ico[e + 15]]) as usize;
+            let (w, _h, corners) = png_corners_alpha(&ico[off..off + size]);
+            assert_eq!(corners, [0, 0, 0, 0], "ICO {w}px 四角必须全透明");
+            sizes.push(w);
+        }
+        for need in [16, 32, 48] {
+            assert!(sizes.contains(&need), "ICO 应含 {need}px，实际 {sizes:?}");
+        }
+        // apple-touch：180 不透明，角部为图标底色（深蓝，非白）
+        let img = image::load_from_memory(super::APPLE_TOUCH_ICON_PNG).expect("apple PNG 应可解码").to_rgba8();
+        assert_eq!(img.dimensions(), (180, 180));
+        for (x, y) in [(0, 0), (179, 0), (0, 179), (179, 179)] {
+            let px = img.get_pixel(x, y);
+            assert_eq!(px[3], 255, "apple-touch 角部须不透明");
+            assert!(px[0] < 80 && px[1] < 80 && px[2] < 160, "apple-touch 角部应为图标底色而非白底：{px:?}");
+        }
+    }
+
+    /// 2.6.6 favicon：静态路由免登录、响应头正确、ETag 命中回 304；
+    /// 页面 link 指向静态路由且不再内嵌 data-URI 图标（Safari 兼容）。
+    #[test]
+    fn favicon_public_and_response_headers() {
+        for p in ["/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"] {
+            assert!(super::is_public_path(p), "{p} 应免登录");
+        }
+        assert!(!super::is_public_path("/api/state"));
+        let empty = axum::http::HeaderMap::new();
+        let resp = super::favicon_response(&empty, super::FAVICON_PNG, "image/png");
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(resp.headers().get(axum::http::header::CONTENT_TYPE).unwrap(), "image/png");
+        let etag = resp.headers().get(axum::http::header::ETAG).unwrap().to_str().unwrap().to_string();
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(axum::http::header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp304 = super::favicon_response(&h, super::FAVICON_PNG, "image/png");
+        assert_eq!(resp304.status(), axum::http::StatusCode::NOT_MODIFIED);
+        let resp_ico = super::favicon_response(&empty, super::FAVICON_ICO, "image/x-icon");
+        assert_eq!(resp_ico.headers().get(axum::http::header::CONTENT_TYPE).unwrap(), "image/x-icon");
+        assert!(super::UI.contains("href=\"/favicon.ico\""), "页面应链接 /favicon.ico");
+        assert!(super::UI.contains("rel=\"apple-touch-icon\""), "页面应链接 apple-touch-icon");
+        assert!(!super::UI.contains("data:image"), "页面不应再内嵌 data-URI 图标");
+    }
+
+    /// 审计 M2 回归：执行时按当下出口重算保护集——dryRun 后出口切换到
+    /// 某个 http-timeout 候选，执行也不误删它；推断出口陈旧（不在候选集）
+    /// 时保护排名第一，候选不被删空（审计 L4）。
+    #[test]
+    fn cleanup_protected_set_recomputes_exit() {
+        use hapfq_core::node::{Node, Protocol};
+        use hapfq_core::state::{State, Subscription};
+        let mk = |name: &str, addr: &str| Node { name: name.into(), protocol: Protocol::Vless, address: addr.into(), port: 443, credential: "u1".into(), network: "ws".into(), ..Default::default() };
+        let mut st = State::new();
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("死A", "a.com"), mk("出口B", "b.com"), mk("活C", "c.com")],
+            ..Default::default()
+        });
+        // A、B 真测速超时（清理候选），B 的 TCP 还通（仍是自动组候选）；C 活
+        st.http_latencies.insert("sub:1:1".into(), "timeout".into());
+        st.http_latencies.insert("sub:1:2".into(), "timeout".into());
+        st.latencies.insert("sub:1:2".into(), "50ms".into());
+        st.http_latencies.insert("sub:1:3".into(), "10ms".into());
+        st.connected = Some("auto:sub:1".into());
+        let id_b = st.subscriptions[0].servers[1].identity_key();
+        // 窗口内出口切换到 B：执行时以 B 为出口重算保护集
+        let protected = super::cleanup_protected_set(&st, Some(&id_b), None);
+        assert!(protected.contains(&id_b), "切换后的出口 B 必须受保护");
+        let (removed, prot) = st.apply_timeout_cleanup(&protected);
+        assert_eq!(removed, 1, "只删 A");
+        assert_eq!(prot, 1);
+        let names: Vec<&str> = st.subscriptions[0].servers.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["出口B", "活C"], "出口 B 保留");
+        // 推断出口陈旧（身份不在候选集）：保护候选排名第一，不删空
+        let mut st2 = State::new();
+        st2.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("死A", "a.com"), mk("死B", "b.com")],
+            ..Default::default()
+        });
+        st2.http_latencies.insert("sub:1:1".into(), "timeout".into());
+        st2.http_latencies.insert("sub:1:2".into(), "timeout".into());
+        st2.latencies.insert("sub:1:1".into(), "30ms".into());
+        st2.latencies.insert("sub:1:2".into(), "40ms".into());
+        st2.connected = Some("auto:sub:1".into());
+        let protected = super::cleanup_protected_set(&st2, Some("stale-identity"), None);
+        let first_id = st2.auto_candidates("auto:sub:1")[0].1.identity_key();
+        assert!(protected.contains(&first_id), "出口陈旧时保护排名第一");
+        let (removed, _) = st2.apply_timeout_cleanup(&protected);
+        assert_eq!(removed, 1);
+        assert_eq!(st2.subscriptions[0].servers.len(), 1, "候选不被删空");
+        // 单节点连接在窗口内切到待删节点：identity_at 当下判定保护
+        let mut st3 = State::new();
+        st3.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("死A", "a.com"), mk("连接B", "b.com")],
+            ..Default::default()
+        });
+        st3.http_latencies.insert("sub:1:1".into(), "timeout".into());
+        st3.http_latencies.insert("sub:1:2".into(), "timeout".into());
+        st3.connected = Some("sub:1:2".into());
+        let protected = super::cleanup_protected_set(&st3, None, None);
+        let (removed, _) = st3.apply_timeout_cleanup(&protected);
+        assert_eq!(removed, 1);
+        assert_eq!(st3.connected.as_deref(), Some("sub:1:1"), "连接节点保留并重映射，不置空");
+    }
 
     #[test]
     fn rescue_entry_classify_and_content() {
@@ -10205,6 +13430,26 @@ mod tests {
         std::fs::remove_file(&desktop).unwrap();
         assert_eq!(super::check_rescue_entry_at(&desktop).0, "healed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescue_parsers() {
+        // scutil --proxy：全关 / 有开启 / 无 Enable 行
+        let off = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}";
+        assert_eq!(super::parse_scutil_proxy_all_off(off), Some(true));
+        let on = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n}";
+        assert_eq!(super::parse_scutil_proxy_all_off(on), Some(false));
+        assert_eq!(super::parse_scutil_proxy_all_off(""), None);
+        // netstat 路由残留：utun 上的半网路由与 TUN 段；en0 上的不算
+        let routes = "Routing tables\nInternet:\nDestination        Gateway            Flags        Netif Expire\ndefault            192.168.1.1        UGScg          en0\n0/1                172.19.0.1         UGSc           utun4\n128.0.0.0/1        172.19.0.1         UGSc           utun4\n172.19.0/30        link#20            UCS            utun4\n10/8               192.168.1.1        UGSc           en0\n";
+        let r = super::parse_route_residue(routes);
+        assert_eq!(r, vec![("0.0.0.0/1".to_string(), "utun4".to_string()), ("128.0.0.0/1".to_string(), "utun4".to_string()), ("172.19.0.0/30".to_string(), "utun4".to_string())]);
+        let clean = "default            192.168.1.1        UGScg          en0\n";
+        assert!(super::parse_route_residue(clean).is_empty());
+        // 版本字段
+        assert_eq!(super::parse_version_field("{\"ok\":true,\"data\":{\"version\":\"2.5.0\"}}").as_deref(), Some("2.5.0"));
+        assert_eq!(super::parse_version_field(""), None);
+        assert_eq!(super::parse_version_field("not json"), None);
     }
 
     #[test]
@@ -10340,6 +13585,25 @@ mod tests {
         assert!(sysproxy_needs_rollback(true, false));
         assert!(!sysproxy_needs_rollback(true, true));
         assert!(!sysproxy_needs_rollback(false, false));
+        // 系统代理待恢复处置：无证据等待；TUN 接管或 TUN 偏好开作废证据（实际恢复
+        // 模式是 TUN）；核心在跑且未抑制立即恢复；核心未跑或被抑制（rescue 后）等待
+        assert_eq!(sysproxy_restore_decision(false, true, false, false, false), SysproxyRestore::Wait);
+        assert_eq!(sysproxy_restore_decision(true, true, true, false, false), SysproxyRestore::ClearPending);
+        assert_eq!(sysproxy_restore_decision(true, false, true, false, false), SysproxyRestore::ClearPending, "TUN 接管优先于核心状态");
+        assert_eq!(sysproxy_restore_decision(true, true, false, true, false), SysproxyRestore::ClearPending, "TUN 偏好开：实际恢复 TUN，系统代理证据作废");
+        assert_eq!(sysproxy_restore_decision(true, false, false, true, false), SysproxyRestore::ClearPending, "TUN 偏好开且未运行：证据同样作废，不误报将恢复系统代理");
+        assert_eq!(sysproxy_restore_decision(true, true, false, false, false), SysproxyRestore::Restore);
+        assert_eq!(sysproxy_restore_decision(true, false, false, false, false), SysproxyRestore::Wait);
+        assert_eq!(sysproxy_restore_decision(true, true, false, false, true), SysproxyRestore::Wait, "抑制期间不擅自恢复");
+        // 待恢复证据生成门：TUN 偏好开或抑制态不生成；纯系统代理模式正常生成
+        assert!(!super::sysproxy_pending_should_preserve(true, false), "TUN 偏好开不生成系统代理证据");
+        assert!(!super::sysproxy_pending_should_preserve(false, true), "rescue 抑制态不生成将恢复证据");
+        assert!(super::sysproxy_pending_should_preserve(false, false));
+        // 页面提示门：提示必须与实际将恢复的模式一致
+        assert!(super::sysproxy_pending_display(true, false, false), "纯系统代理待恢复：提示将恢复");
+        assert!(!super::sysproxy_pending_display(true, true, false), "TUN 模式：不提示系统代理将恢复");
+        assert!(!super::sysproxy_pending_display(true, false, true), "rescue 抑制态：不提示将开启");
+        assert!(!super::sysproxy_pending_display(false, false, false));
         // TUN 显示运行中：helper 在跑且（原生或核心活着）
         assert!(tun_display_running(true, true, false));
         assert!(tun_display_running(true, false, true));
@@ -10350,6 +13614,11 @@ mod tests {
         assert!(super::helper_outdated(true, Some("1.4.0"), "1.5.0"));
         assert!(super::helper_outdated(true, None, "1.5.0"));
         assert!(!super::helper_outdated(false, None, "1.5.0"));
+        // 开 TUN 系统代理互斥门：未开直接放行；已开且关成功放行；已开且关失败中止并报可操作文案
+        assert!(super::tun_on_sysproxy_gate(false, None).is_ok());
+        assert!(super::tun_on_sysproxy_gate(true, None).is_ok());
+        let err = super::tun_on_sysproxy_gate(true, Some("networksetup 失败")).unwrap_err();
+        assert_eq!(err, "开 TUN 前关系统代理失败：networksetup 失败；TUN 未开启，请检查系统代理设置后重试");
     }
 
     #[test]
@@ -10373,6 +13642,90 @@ mod tests {
         assert!(!tun_retry_escalate(4));
         assert!(tun_retry_escalate(6));
         assert!(tun_retry_escalate(9));
+    }
+
+    #[test]
+    fn tun_suppressed_display_classification() {
+        // suppressed 判定：标记存在且未运行
+        assert!(tun_suppressed_display(true, false), "rescue 后：标记在、未运行 → suppressed");
+        assert!(!tun_suppressed_display(true, true), "运行中不算 suppressed");
+        assert!(!tun_suppressed_display(false, false), "无标记不算 suppressed");
+        // recovering：抑制时恒 false（看门狗被标记拦住，不会重试）
+        assert!(tun_recovering_display(true, false, 2, false));
+        assert!(!tun_recovering_display(true, false, 2, true), "抑制时不显示恢复重试中");
+        assert!(!tun_recovering_display(true, false, 0, false));
+        assert!(!tun_recovering_display(false, false, 2, false));
+        assert!(!tun_recovering_display(true, true, 2, false));
+        // 显示归类：rescue 后（偏好开、未运行、抑制）→ 已停（救援后），不再是待启动
+        assert_eq!(tun_display_state(true, false, true, false, false, true), TunDisplayState::Suppressed);
+        assert_eq!(tun_display_state(true, false, true, false, false, false), TunDisplayState::PendingStart);
+        assert_eq!(tun_display_state(true, true, true, false, false, true), TunDisplayState::Running, "运行中优先于抑制");
+        assert_eq!(tun_display_state(true, false, true, true, false, true), TunDisplayState::Suppressed, "抑制优先于恢复中");
+        assert_eq!(tun_display_state(true, false, true, true, false, false), TunDisplayState::Restoring);
+        assert_eq!(tun_display_state(true, false, true, false, true, false), TunDisplayState::Recovering);
+        assert_eq!(tun_display_state(true, false, false, false, false, true), TunDisplayState::Off, "手动停核心清偏好后显示已关闭");
+        assert_eq!(tun_display_state(false, false, true, false, false, true), TunDisplayState::NotInstalled);
+        // 手动开 TUN 清标记后：suppressed=false，回到待启动/运行中正常显示
+        assert_eq!(tun_display_state(true, false, true, false, false, tun_suppressed_display(false, false)), TunDisplayState::PendingStart);
+        // 接口字符串与页面映射同口径
+        assert_eq!(super::tun_display_state_name(TunDisplayState::Suppressed), "suppressed");
+        assert_eq!(super::tun_display_state_name(TunDisplayState::PendingStart), "pendingStart");
+        assert_eq!(super::tun_display_state_name(TunDisplayState::Running), "running");
+    }
+
+    #[test]
+    fn tray_tun_classify_matches_page_display() {
+        // 托盘 TUN 归类与页面 displayState 全组合对齐（2.6.2 真机缺陷：
+        // 页面 TUN 运行中、托盘久停恢复中）。任一组合两边不一致即失败。
+        use hapfq_core::tray::TunState;
+        for installed in [false, true] {
+            for running in [false, true] {
+                for enabled in [false, true] {
+                    for restoring in [false, true] {
+                        for recovering in [false, true] {
+                            for suppressed in [false, true] {
+                                let page = tun_display_state(installed, running, enabled, restoring, recovering, suppressed);
+                                let tray = TunState::classify(installed, running, enabled, restoring, recovering, suppressed);
+                                let expect = match page {
+                                    TunDisplayState::NotInstalled | TunDisplayState::Off => TunState::Off,
+                                    TunDisplayState::Running => TunState::Running,
+                                    TunDisplayState::Suppressed => TunState::Suppressed,
+                                    TunDisplayState::Restoring => TunState::Restoring,
+                                    TunDisplayState::Recovering => TunState::Recovering,
+                                    TunDisplayState::PendingStart => TunState::PendingStart,
+                                };
+                                assert_eq!(tray, expect, "组合 installed={installed} running={running} enabled={enabled} restoring={restoring} recovering={recovering} suppressed={suppressed}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 真机场景复现：链式模式 TUN 已真运行（helper 在跑+核心活）、偏好开、
+        // 无恢复动作——托盘必须运行中，不得恢复中
+        assert!(tun_display_running(true, false, true), "链式双查：helper 在跑且核心活");
+        assert_eq!(TunState::classify(true, tun_display_running(true, false, true), true, false, false, false), TunState::Running);
+        assert!(!tun_display_running(true, false, false), "链式核心死了不算运行中");
+        assert!(tun_display_running(true, true, false), "原生模式 helper 在跑即运行中");
+    }
+
+    #[test]
+    fn helper_observe_settles_without_false_restoring() {
+        // 本轮观测到即用观测值（真值优先于缓存）
+        assert!(helper_running_effective(Some(true), Some((false, 100)), 100));
+        assert!(!helper_running_effective(Some(false), Some((true, 100)), 100));
+        // 观测超时：窗内最近成功观测兜底，不把运行中抖成待启动
+        assert!(helper_running_effective(None, Some((true, 100)), 110));
+        assert!(!helper_running_effective(None, Some((false, 100)), 110));
+        // 超窗/从未观测到：按未运行（归类落待启动，不误判恢复中——
+        // 恢复中需 restoring/recovering 证据，见 classify 单测）
+        assert!(!helper_running_effective(None, Some((true, 100)), 100 + 16));
+        assert!(!helper_running_effective(None, None, 100));
+        // 恢复中显示兜底上限：上限内显示恢复中，超限落定不再显示
+        assert!(restoring_display_within_cap(0));
+        assert!(restoring_display_within_cap(599));
+        assert!(!restoring_display_within_cap(600));
+        assert!(!restoring_display_within_cap(3600));
     }
 
     #[test]
@@ -10454,8 +13807,10 @@ mod tests {
         assert_eq!(v["gatewayEnabled"], false);
         assert_eq!(v["sysProxyOn"], true);
         assert_eq!(v["sysProxyMode"], "rule");
-        // 两者都开：全带回；空模式归一 global
+        // 两者都开：TUN 优先归一（意图不带系统代理，实际恢复模式是 TUN）；空模式归一 global
         let v = super::implicit_restart_intent(true, false, true, "", 779).unwrap();
+        assert_eq!(v["tunEnabled"], true);
+        assert_eq!(v["sysProxyOn"], false, "TUN 与系统代理互斥：TUN 开时意图不带系统代理");
         assert_eq!(v["sysProxyMode"], "global");
         // 两者都关：无隐式意图
         assert!(super::implicit_restart_intent(false, false, false, "global", 780).is_none());
@@ -10598,6 +13953,27 @@ mod tests {
     }
 
     #[test]
+    fn rescue_sysproxy_hint_matches_actual_restore_mode() {
+        // 组合 1：TUN 开 + 系统代理关，rescue（抑制标记在、TUN 未运行）：
+        // 不生成系统代理待恢复证据、不提示将恢复；TUN 显示已停（救援后）
+        assert!(!super::sysproxy_pending_should_preserve(true, true));
+        assert!(!super::sysproxy_pending_display(true, true, true), "TUN 模式 rescue 后不得提示系统代理将开启");
+        assert!(tun_suppressed_display(true, false), "TUN 显示已停（救援后）");
+        assert_eq!(sysproxy_restore_decision(true, true, false, true, true), SysproxyRestore::ClearPending, "残留证据在 TUN 偏好下作废");
+        // 组合 2：系统代理开 + TUN 关，rescue：抑制态不提示将开启，恢复判定等待
+        assert!(!super::sysproxy_pending_should_preserve(false, true));
+        assert!(!super::sysproxy_pending_display(true, false, true), "rescue 抑制态不提示将开启");
+        assert_eq!(sysproxy_restore_decision(true, true, false, false, true), SysproxyRestore::Wait);
+        // 组合 3：两者都关 rescue：无快照、无证据、无提示
+        assert!(super::manual_stop_restore_prefs(false, false, false, "global").is_none());
+        assert!(!super::sysproxy_pending_display(false, false, true));
+        // 对照：纯系统代理模式核心异常退出（非 rescue）：证据生成、提示将恢复、核心恢复后立即恢复
+        assert!(super::sysproxy_pending_should_preserve(false, false));
+        assert!(super::sysproxy_pending_display(true, false, false));
+        assert_eq!(sysproxy_restore_decision(true, true, false, false, false), SysproxyRestore::Restore);
+    }
+
+    #[test]
     fn manual_stop_snapshot_and_marker_roundtrip() {
         // 快照判定：TUN 或系统代理开着才留；网关只随 TUN；空模式归一 global
         let snap = super::manual_stop_restore_prefs(true, true, false, "").unwrap();
@@ -10606,6 +13982,9 @@ mod tests {
         let snap = super::manual_stop_restore_prefs(false, true, true, "rule").unwrap();
         assert!(!snap.tun_enabled && !snap.gateway_enabled && snap.sys_proxy_on);
         assert_eq!(snap.sys_proxy_mode, "rule");
+        // TUN 与系统代理同开（陈旧状态）：快照 TUN 优先，不带系统代理
+        let snap = super::manual_stop_restore_prefs(true, false, true, "rule").unwrap();
+        assert!(snap.tun_enabled && !snap.sys_proxy_on, "TUN 开时快照不带系统代理，手动启动不误报将开启系统代理");
         assert!(super::manual_stop_restore_prefs(false, false, false, "global").is_none());
         assert!(super::manual_stop_restore_prefs(false, true, false, "global").is_none());
 
@@ -10660,6 +14039,27 @@ mod tests {
         assert!(!balancer_has_live_exit(r#"{"balancer":{"tag":"proxy","selected":[]}}"#));
         assert!(!balancer_has_live_exit("not json"));
         assert!(!balancer_has_live_exit(""));
+    }
+
+    #[test]
+    fn panic_log_line_format_and_truncation() {
+        // 载荷与位置都进落盘行
+        let line = super::panic_log_line("boom", Some("main.rs:1:2"), "frame0\nframe1");
+        assert!(line.contains("PANIC: boom"));
+        assert!(line.contains("main.rs:1:2"));
+        assert!(line.contains("frame0 | frame1"));
+        // 无位置时不留空括号
+        let line2 = super::panic_log_line("x", None, "f");
+        assert!(!line2.contains("（）"));
+        // backtrace 超 24 行截断（短行时行数封顶先触发）
+        let many_bt = (0..100).map(|i| format!("frame{i}")).collect::<Vec<_>>().join("\n");
+        let line3 = super::panic_log_line("z", None, &many_bt);
+        assert!(line3.contains("frame23"));
+        assert!(!line3.contains("frame24"));
+        // 单行超长时总长封顶（长行不撑爆 daemon.log）
+        let line4 = super::panic_log_line("z", None, &"y".repeat(10000));
+        assert!(line4.chars().count() < 3200);
+        assert!(line4.ends_with('…'));
     }
 
     #[test]

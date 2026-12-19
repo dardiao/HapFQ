@@ -7,24 +7,30 @@
 //!
 //! 协议握手不自研，拉起外部 Xray / sing-box 子进程。
 
+pub mod chain;
 pub mod core_mgr;
 pub mod gateway;
 pub mod juicity;
 pub mod link;
 pub mod netroute;
 pub mod node;
+pub mod process;
 pub mod rules;
+pub mod ruleset;
 pub mod selfupdate;
+pub mod session;
 pub mod setting;
 pub mod singbox_gen;
 pub mod speedtest;
 pub mod state;
 pub mod subscription;
 pub mod traffic;
+pub mod tray;
+pub mod unlock;
 pub mod xray_gen;
 
 pub use link::{node_to_link, parse_link, to_link};
 pub use node::{Node, Protocol};
-pub use rules::{pac_is_custom, pac_uses_rules_text, parse_ext_outbounds, parse_rules, preset_rules, rules_to_xray_rules, ExtOutbound, Rule, RuleKind, Rules, DEFAULT_RULES};
+pub use rules::{pac_is_custom, pac_uses_rules_text, parse_ext_outbounds, parse_rules, preset_rules, rules_to_xray_rules, xray_ruleset_warnings, ExtOutbound, Rule, RuleKind, Rules, DEFAULT_RULES};
 pub use setting::{Ports, Setting};
 pub use state::State;

@@ -117,6 +117,17 @@ pub struct ClashConn {
     pub dest_ip: String,
     /// metadata.destinationPort
     pub dest_port: Option<u16>,
+    /// metadata.network：tcp | udp
+    pub network: String,
+    /// metadata.type：入站形态，如 "socks/socks"、"http/rule-http"、"tun/tun-in"
+    pub inbound_type: String,
+    /// metadata.process / processPath 的进程名（TUN 下有值，其余为空）
+    pub process: String,
+    /// clash rule 字段（sing-box 1.14 实测形态："final" /
+    /// "inbound=rule-http domain_suffix=x => route(direct)"），可能为空
+    pub rule: String,
+    /// clash rulePayload 字段（sing-box 实测恒为空，保留透传）
+    pub rule_payload: String,
     /// 出站链，尾巴是实际出口 tag（如 proxy-2 / direct）
     pub chains: Vec<String>,
     pub up: u64,
@@ -149,6 +160,16 @@ pub fn parse_clash_connection_list(v: &Value) -> Vec<ClashConn> {
             .and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        // processPath 可能是全路径，取文件名作进程名（TUN 排除进程规则按名匹配）
+        let process = {
+            let p = get("process");
+            if !p.is_empty() {
+                p.to_string()
+            } else {
+                let pp = get("processPath");
+                pp.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+            }
+        };
         out.push(ClashConn {
             id,
             source,
@@ -156,6 +177,11 @@ pub fn parse_clash_connection_list(v: &Value) -> Vec<ClashConn> {
             host: host.to_string(),
             dest_ip: get("destinationIP").to_string(),
             dest_port: dest_port.parse().ok(),
+            network: get("network").to_string(),
+            inbound_type: get("type").to_string(),
+            process,
+            rule: c.get("rule").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            rule_payload: c.get("rulePayload").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             chains,
             up: c.get("upload").and_then(|x| x.as_u64()).unwrap_or(0),
             down: c.get("download").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -210,19 +236,41 @@ pub fn parse_xray_access_line(line: &str) -> Option<AccessEntry> {
     } else {
         return None;
     };
-    // tcp:host:port 或 udp:host:port，后跟 " [inbound -> outbound]"
+    // tcp:host:port 或 udp:host:port，后跟 " [inbound -> outbound]"；
+    // http 入站的普通 HTTP 请求记绝对 URI（http://host:port/path）、CONNECT 请求
+    // 记 authority 形式（//host:port），都归一成 tcp:host:port，
+    // 否则这类连接在连接页整行缺失（系统代理模式下 HTTPS 连接全丢）
     let (target_part, route_part) = rest.split_once(" [")?;
-    let (network, target) = target_part.split_once(':')?;
-    if network != "tcp" && network != "udp" {
-        return None;
-    }
+    let (network, target) = if let Some(u) = target_part.strip_prefix("http://").or_else(|| target_part.strip_prefix("https://")) {
+        let default_port = if target_part.starts_with("https://") { 443 } else { 80 };
+        let hostport = u.split('/').next().unwrap_or("");
+        let (host, port) = split_host_port(hostport);
+        if host.is_empty() {
+            return None;
+        }
+        ("tcp", format!("{}:{}", host, port.unwrap_or(default_port)))
+    } else if let Some(authority) = target_part.strip_prefix("//") {
+        // CONNECT authority 形式 //host:port（IPv6 为 //[..]:port，split_host_port 已处理）
+        let hostport = authority.split('/').next().unwrap_or("");
+        let (host, port) = split_host_port(hostport);
+        if host.is_empty() {
+            return None;
+        }
+        ("tcp", format!("{}:{}", host, port.unwrap_or(443)))
+    } else {
+        let (network, target) = target_part.split_once(':')?;
+        if network != "tcp" && network != "udp" {
+            return None;
+        }
+        (network, target.to_string())
+    };
     let route = route_part.strip_suffix(']')?;
     let (inbound, outbound) = route.split_once(" -> ")?;
     Some(AccessEntry {
         time,
         source,
         network: network.to_string(),
-        target: target.to_string(),
+        target,
         inbound: inbound.trim().to_string(),
         outbound: outbound.trim().to_string(),
         status: status.to_string(),
@@ -405,6 +453,17 @@ pub struct TunConnBytes {
     pub start_ts: Option<i64>,
     pub up: u64,
     pub down: u64,
+    /// TUN 层识别的进程名（clash metadata.process/processPath，连接页进程列与
+    /// Xray 链式模式进程规则求值用；非 TUN 连接为空）
+    pub process: String,
+}
+
+/// TUN 字节匹配结果：字节 + TUN 层进程名（进程名供连接页显示与进程规则求值）
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunConnMatch {
+    pub up: u64,
+    pub down: u64,
+    pub process: String,
 }
 
 impl TunConnBytes {
@@ -422,6 +481,7 @@ impl TunConnBytes {
             start_ts: parse_rfc3339_epoch(&c.start),
             up: c.up,
             down: c.down,
+            process: c.process.clone(),
         }
     }
 }
@@ -468,8 +528,8 @@ pub struct TunMatchStats {
 /// 硬窗只会把时间基准的小误差放大成整表零匹配。
 /// access 按开始升序处理，每条 TUN 连接至多配一条 access（不串字节）。
 /// 返回与 access 等长的 Vec（None=未匹配，字节未知不编造）与匹配统计。
-pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes]) -> (Vec<Option<(u64, u64)>>, TunMatchStats) {
-    let mut out: Vec<Option<(u64, u64)>> = vec![None; access.len()];
+pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes]) -> (Vec<Option<TunConnMatch>>, TunMatchStats) {
+    let mut out: Vec<Option<TunConnMatch>> = vec![None; access.len()];
     let mut used = vec![false; tun.len()];
     let tun_hosts: Vec<Vec<String>> = tun
         .iter()
@@ -513,7 +573,7 @@ pub fn match_tun_bytes(access: &[AccessConnRef], tun: &[TunConnBytes]) -> (Vec<O
         }
         if let Some((_, ti)) = best {
             used[ti] = true;
-            out[ai] = Some((tun[ti].up, tun[ti].down));
+            out[ai] = Some(TunConnMatch { up: tun[ti].up, down: tun[ti].down, process: tun[ti].process.clone() });
             stats.matched += 1;
         }
     }
@@ -555,6 +615,9 @@ impl TunBytesCache {
                 t.down = t.down.max(old.down);
                 if t.start_ts.is_none() {
                     t.start_ts = old.start_ts;
+                }
+                if t.process.is_empty() {
+                    t.process = old.process.clone();
                 }
             }
             self.map.insert(c.id.clone(), (t, now));
@@ -682,7 +745,12 @@ mod tests {
             start_ts: Some(start),
             up,
             down,
+            process: String::new(),
         }
+    }
+
+    fn mbytes(m: &Option<TunConnMatch>) -> Option<(u64, u64)> {
+        m.as_ref().map(|x| (x.up, x.down))
     }
 
     #[test]
@@ -694,8 +762,8 @@ mod tests {
         ];
         let tun = vec![tunb("t2", &["example.com"], 443, 1011, 20, 200), tunb("t1", &["example.com"], 443, 1001, 10, 100)];
         let (m, stats) = match_tun_bytes(&access, &tun);
-        assert_eq!(m[0], Some((10, 100)));
-        assert_eq!(m[1], Some((20, 200)));
+        assert_eq!(mbytes(&m[0]), Some((10, 100)));
+        assert_eq!(mbytes(&m[1]), Some((20, 200)));
         assert_eq!(stats.matched, 2);
         assert_eq!(stats.key_miss, 0);
     }
@@ -716,8 +784,8 @@ mod tests {
             tunb("t3", &["b.com"], 443, 1000, 5, 6),
         ];
         let (m, stats) = match_tun_bytes(&access, &tun);
-        assert_eq!(m[0], Some((1, 2)));
-        assert_eq!(m[1], Some((3, 4))); // 差 1000 秒仍配（缓存场景），不再硬窗否决
+        assert_eq!(mbytes(&m[0]), Some((1, 2)));
+        assert_eq!(mbytes(&m[1]), Some((3, 4))); // 差 1000 秒仍配（缓存场景），不再硬窗否决
         assert_eq!(m[2], None); // 端口 80 vs 443
         assert_eq!(m[3], None); // 无此目标
         assert_eq!(stats.matched, 2);
@@ -734,7 +802,7 @@ mod tests {
                 {"id": "c1", "upload": 700, "download": 1878, "start": "2026-12-17T16:29:14.513642507Z",
                  "chains": ["socks-out"],
                  "metadata": {"network": "tcp", "type": "tun/tun-in", "sourceIP": "172.19.0.1", "sourcePort": "43274",
-                              "destinationIP": "140.82.114.6", "destinationPort": "443", "host": "api.github.com"}},
+                              "destinationIP": "140.82.114.6", "destinationPort": "443", "host": "api.github.com", "processPath": "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking"}},
                 {"id": "c2", "upload": 60, "download": 120, "start": "2026-12-18T00:29:15+08:00",
                  "chains": ["socks-out"],
                  "metadata": {"network": "udp", "type": "tun/tun-in", "sourceIP": "172.19.0.1", "sourcePort": "53000",
@@ -766,10 +834,12 @@ mod tests {
             AccessConnRef { hosts: vec!["2001:4860:4829:0400:0000:0000:0000:0000".into()], port: Some(443), start_ts: Some(t0 + 2) },
         ];
         let (m, stats) = match_tun_bytes(&access, &tun);
-        assert_eq!(m[0], Some((700, 1878)));
+        assert_eq!(mbytes(&m[0]), Some((700, 1878)));
+        // TUN 层进程名随匹配带出（processPath 取文件名）：连接页进程列与进程规则求值靠它
+        assert_eq!(m[0].as_ref().unwrap().process, "com.apple.WebKit.Networking");
         assert_eq!(m[1], None); // c1 已被 access[0] 占用，不串字节
-        assert_eq!(m[2], Some((60, 120)));
-        assert_eq!(m[3], Some((10, 20)));
+        assert_eq!(mbytes(&m[2]), Some((60, 120)));
+        assert_eq!(mbytes(&m[3]), Some((10, 20)));
         assert_eq!(stats.matched, 3);
     }
 
@@ -782,6 +852,11 @@ mod tests {
             host: "api.github.com".into(),
             dest_ip: "140.82.114.6".into(),
             dest_port: Some(443),
+            network: "tcp".into(),
+            inbound_type: "tun/tun-in".into(),
+            process: String::new(),
+            rule: String::new(),
+            rule_payload: String::new(),
             chains: vec![],
             up,
             down,
@@ -860,8 +935,8 @@ mod tests {
             "downloadTotal": 5000, "uploadTotal": 1000,
             "connections": [
                 {"id": "a1", "upload": 10, "download": 20, "start": "2026-12-17T07:00:00+08:00",
-                 "chains": ["proxy", "proxy-2"],
-                 "metadata": {"sourceIP": "127.0.0.1", "sourcePort": "52341", "host": "example.com", "destinationIP": "93.184.216.34", "destinationPort": "443"}},
+                 "chains": ["proxy", "proxy-2"], "rule": "inbound=rule-http domain_suffix=example.com => route(proxy)", "rulePayload": "",
+                 "metadata": {"network": "tcp", "type": "http/rule-http", "sourceIP": "127.0.0.1", "sourcePort": "52341", "host": "example.com", "destinationIP": "93.184.216.34", "destinationPort": "443", "processPath": "/Applications/Safari.app/Contents/MacOS/Safari"}},
                 {"id": "a2", "upload": 1, "download": 2, "start": "",
                  "chains": ["direct"],
                  "metadata": {"sourceIP": "192.168.1.9", "sourcePort": "1000", "host": "", "destinationIP": "1.2.3.4", "destinationPort": "53"}},
@@ -873,6 +948,12 @@ mod tests {
         assert_eq!(list[0].source, "127.0.0.1:52341");
         assert_eq!(list[0].target, "example.com:443");
         assert_eq!(list[0].chains.last().map(|s| s.as_str()), Some("proxy-2"));
+        // rule / 入站类型 / 进程名（processPath 取文件名）
+        assert_eq!(list[0].rule, "inbound=rule-http domain_suffix=example.com => route(proxy)");
+        assert_eq!(list[0].inbound_type, "http/rule-http");
+        assert_eq!(list[0].network, "tcp");
+        assert_eq!(list[0].process, "Safari");
+        assert_eq!(list[1].rule, "");
         // host 为空用 destinationIP
         assert_eq!(list[1].target, "1.2.3.4:53");
         assert!(parse_clash_connection_list(&json!({})).is_empty());
@@ -888,6 +969,28 @@ mod tests {
         assert_eq!(e.inbound, "socks");
         assert_eq!(e.outbound, "proxy");
         assert_eq!(e.status, "accepted");
+        // http 入站普通 HTTP 请求的绝对 URI 形态（实测 Xray access 日志）
+        let e = parse_xray_access_line("2026/12/18 00:59:03.243462 from 127.0.0.1:44232 accepted http://ads.example.com:18080/ [rule-http -> block]").unwrap();
+        assert_eq!(e.network, "tcp");
+        assert_eq!(e.target, "ads.example.com:18080");
+        assert_eq!(e.inbound, "rule-http");
+        assert_eq!(e.outbound, "block");
+        let e = parse_xray_access_line("2026/12/18 00:59:03 accepted http://example.com/path?q=1 [rule-http -> direct]").unwrap();
+        assert_eq!(e.target, "example.com:80");
+        // http 入站 CONNECT 请求的 authority 形态（实测 Xray access 日志）：//host:port
+        let e = parse_xray_access_line("2026/12/19 12:03:13.332564 from 127.0.0.1:53468 accepted //www.baidu.com:443 [rule-http -> direct]").unwrap();
+        assert_eq!(e.network, "tcp");
+        assert_eq!(e.target, "www.baidu.com:443");
+        assert_eq!(e.inbound, "rule-http");
+        assert_eq!(e.outbound, "direct");
+        let e = parse_xray_access_line("2026/12/19 12:03:14.1 from 127.0.0.1:53470 accepted //www.google.com:443 [rule-http -> proxy-1]").unwrap();
+        assert_eq!(e.target, "www.google.com:443");
+        assert_eq!(e.outbound, "proxy-1");
+        // CONNECT IPv6 authority 形式 //[..]:port
+        let e = parse_xray_access_line("2026/12/19 12:03:15 from 127.0.0.1:53471 accepted //[2409:8c20::1]:443 [http-in -> direct]").unwrap();
+        assert_eq!(e.network, "tcp");
+        assert_eq!(e.target, "2409:8c20::1:443");
+        assert_eq!(e.inbound, "http-in");
         // 无 from 段、无小数秒
         let e = parse_xray_access_line("2026/12/17 07:10:02 accepted udp:8.8.8.8:53 [tun-in -> direct]").unwrap();
         assert_eq!(e.source, "");

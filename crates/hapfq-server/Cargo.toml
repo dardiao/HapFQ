@@ -27,5 +27,10 @@ rqrr.workspace = true
 image.workspace = true
 argon2 = "0.5"
 
+# 托盘快捷控制（2.6.0）：只在 macOS/Windows 目标引入，Linux 构建不拉 GUI 依赖
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = "0.28"
+tao = "0.38"
+
 [build-dependencies]
 winresource = "0.1"

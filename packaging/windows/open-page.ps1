@@ -1,9 +1,27 @@
-﻿# HapFQ 安装后打开页面：先等守护监听 2017（启动对账要几秒），直接开 URL 会撞上连接被拒绝
+﻿# HapFQ 安装后打开页面：先等守护按 VERSION 应答（启动对账要几秒），
+# 直接开 URL 会撞上连接被拒绝；等不到也照开（页面自愈探活），但结果写日志留证。
 $ErrorActionPreference = 'SilentlyContinue'
+$app = Split-Path -Parent $MyInvocation.MyCommand.Path
+$logFile = Join-Path (Join-Path $env:ProgramData 'HapFQ') 'install-launch.log'
+$expected = ''
+try { $expected = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim() } catch {}
+$up = $false
 for ($i = 0; $i -lt 60; $i++) {
-  try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:2017/' -UseBasicParsing -TimeoutSec 2
-    if ($r.StatusCode -eq 200) { break }
-  } catch { Start-Sleep -Milliseconds 500 }
+  $resp = $null
+  $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+  if ($curl) {
+    $out = & curl.exe --noproxy '*' -s --max-time 2 'http://127.0.0.1:2017/api/version' 2>$null
+    if ($out) { $resp = ($out -join '') }
+  } else {
+    try {
+      $r = Invoke-WebRequest -Uri 'http://127.0.0.1:2017/api/version' -UseBasicParsing -TimeoutSec 2
+      $resp = $r.Content
+    } catch {}
+  }
+  if ($resp -and ($expected -eq '' -or $resp.Contains('"version":"' + $expected + '"'))) { $up = $true; break }
+  Start-Sleep -Seconds 1
 }
+try {
+  Add-Content -Path $logFile -Value ("{0} open-page: daemon up={1} expected={2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $up, $expected) -Encoding UTF8
+} catch {}
 Start-Process 'http://127.0.0.1:2017'

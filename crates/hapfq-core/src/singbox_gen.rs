@@ -13,12 +13,14 @@
 //! 国内域名走本地、其余走远程，避免污染；route.default_domain_resolver=dns-local
 //! 保证代理服务器域名本身能直连解析（引导不回环）。
 
+use crate::chain::{ChainContext, Family, GenCtx};
 use crate::node::{normalize_network, Node, Protocol};
-use crate::rules::{pac_uses_rules_text, parse_rules, preset_rules, ExtOutbound, RuleKind, Rules};
+use crate::rules::{effective_rules_from, process_name_variants, process_rules, referenced_rulesets, GeoAvailability, ExtOutbound, RuleKind, Rules};
 use crate::setting::{Ports, Setting};
 use crate::xray_gen::listen_addr;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// sing-box log.level 只认固定枚举；Setting 里是自由串（Xray 侧取值不同），非法值回退 info，
@@ -282,9 +284,13 @@ fn ext_outbounds_json(ext_outbounds: &[ExtOutbound]) -> Vec<Value> {
 /// geosite/geoip 只引用随附且可用的规则集（geosite-cn / geosite-gfw / geoip-cn），
 /// 未随附的规则集名跳过该条规则——引用不存在的 rule_set 会让 sing-box 拒收整份配置；
 /// geoip:private 用 sing-box 原生 ip_is_private 表达。
-fn rules_to_singbox(rules: &Rules, rs: &RuleSets, inbound: Option<&str>) -> (Vec<Value>, String) {
+fn rules_to_singbox(rules: &Rules, rs: &RuleSets, inbound: Option<&str>, ctx: &GenCtx) -> (Vec<Value>, String) {
     let mut out: Vec<Value> = Vec::new();
     for r in &rules.rules {
+        // 进程规则不进普通 route 翻译：只在 TUN 生成里单独前置（优先级高于域名/IP）
+        if r.kind == RuleKind::Process {
+            continue;
+        }
         let mut v = json!({"action": "route", "outbound": r.outbound});
         if let Some(tag) = inbound {
             v["inbound"] = json!([tag]);
@@ -318,18 +324,56 @@ fn rules_to_singbox(rules: &Rules, rs: &RuleSets, inbound: Option<&str>) -> (Vec
                     v["port"] = json!([r.value.parse::<u16>().unwrap_or(0)]);
                 }
             }
+            RuleKind::Ruleset => {
+                // 规则集订阅：有本地文件才引用（无文件跳过，守护另行警告）
+                match ctx.rulesets.iter().find(|x| x.name == r.value) {
+                    Some(rs2) if rs2.file.is_some() => v["rule_set"] = json!(rs2.tag),
+                    _ => continue,
+                }
+            }
+            RuleKind::Process => unreachable!(),
         }
         out.push(v);
     }
     (out, rules.default_outbound.clone())
 }
 
-/// 生成规则是否取 rules_text 解析结果：自定义与 GFWList（下载清单写在 rules_text 里）。
-/// GFWList 模式下 rules_text 无任何规则条目时回退预设（旧状态未下载过清单时
-/// rules_text 可能为空，生成空规则会让全部流量落到 final 出口）。
-fn use_rules_text(setting: &Setting, custom_rules: &Rules) -> bool {
-    pac_uses_rules_text(&setting.pac_mode)
-        && !(setting.pac_mode == "gfwlist" && custom_rules.rules.is_empty())
+/// 被生效规则引用且有本地文件的用户规则集的 rule_set 条目（本地文件引用）。
+fn user_ruleset_entries(eff: &Rules, ctx: &GenCtx) -> Vec<Value> {
+    let mut out = Vec::new();
+    for name in referenced_rulesets(eff) {
+        if let Some(rs) = ctx.rulesets.iter().find(|x| x.name == name) {
+            if let Some(entry) = rs.singbox_entry() {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+/// TUN 进程规则翻译：生效规则里的 process 规则 → process_name 规则
+/// （大小写/.exe 变体展开）。TUN 生成器把它们排在核心进程防回环排除之后、
+/// 域名/IP 规则之前——进程规则优先级高于域名/IP 规则，但核心进程的
+/// 防回环排除不被用户规则覆盖。
+fn tun_process_rules(setting: &Setting, custom_rules: &Rules) -> Vec<Value> {
+    let eff = effective_rules_from(&setting.pac_mode, custom_rules);
+    process_rules(&eff)
+        .iter()
+        .map(|r| {
+            json!({
+                "inbound": ["tun-in"],
+                "process_name": process_name_variants(&r.value),
+                "action": "route",
+                "outbound": r.outbound
+            })
+        })
+        .collect()
+}
+
+/// 规则集可用性（供连接页规则求值与生成器共用同一探针结果）。
+pub fn geo_availability(rules_dir: &Path) -> GeoAvailability {
+    let rs = probe_rulesets(rules_dir);
+    GeoAvailability { geosite_cn: rs.geosite_cn, geosite_gfw: rs.geosite_gfw, geoip_cn: rs.geoip_cn }
 }
 
 /// 规则里是否含靠 geosite-gfw 规则集表达的境外识别规则（gfw / geolocation-!cn）。
@@ -358,26 +402,18 @@ fn apply_gfw_degrade(pac_mode: &str, parsed: &Rules, rs: &RuleSets, inbound: Opt
     }
 }
 
-/// 非自定义模式的预设规则：与 rules::preset_rules 文本同语义，经 rules_to_singbox 翻译
-/// （geolocation-!cn 已映射到 geosite-gfw 规则集）。blacklist/gfwlist 缺 geosite-gfw 时
-/// 无法识别境外域名，降级为「国内直连 + 其余代理」，宁可多代理不可把境外流量误直连。
-fn preset_singbox_rules(setting: &Setting, rs: &RuleSets, inbound: Option<&str>) -> (Vec<Value>, String) {
-    let text = preset_rules(&setting.pac_mode).unwrap_or_else(|| preset_rules("whitelist").unwrap());
-    let parsed = parse_rules(&text).unwrap_or_default();
-    let (mut rules, mut fin) = rules_to_singbox(&parsed, rs, inbound);
-    apply_gfw_degrade(&setting.pac_mode, &parsed, rs, inbound, &mut rules, &mut fin);
+/// 生效规则的 sing-box 翻译：规则来源判定与连接页规则求值共用
+/// rules::effective_rules_from（rules_text 适用取其解析结果，否则取预设），
+/// 再经 rules_to_singbox 翻译（geolocation-!cn 已映射到 geosite-gfw 规则集）；
+/// blacklist/gfwlist 缺 geosite-gfw 时降级为「国内直连 + 其余代理」。
+fn effective_singbox_rules(setting: &Setting, rs: &RuleSets, custom_rules: &Rules, inbound: Option<&str>, ctx: &GenCtx) -> (Vec<Value>, String) {
+    let eff = effective_rules_from(&setting.pac_mode, custom_rules);
+    let (mut rules, mut fin) = rules_to_singbox(&eff, rs, inbound, ctx);
+    apply_gfw_degrade(&setting.pac_mode, &eff, rs, inbound, &mut rules, &mut fin);
     (rules, fin)
 }
 
-/// rules_text 路径的规则：自定义/GFWList 文本经 rules_to_singbox 翻译，
-/// GFWList 文本含 geosite:gfw 且缺规则集时同样走降级。
-fn text_singbox_rules(setting: &Setting, rs: &RuleSets, custom_rules: &Rules, inbound: Option<&str>) -> (Vec<Value>, String) {
-    let (mut rules, mut fin) = rules_to_singbox(custom_rules, rs, inbound);
-    apply_gfw_degrade(&setting.pac_mode, custom_rules, rs, inbound, &mut rules, &mut fin);
-    (rules, fin)
-}
-
-fn route_block(setting: &Setting, rs: &RuleSets, rules_dir: &Path, custom_rules: &Rules) -> Value {
+fn route_block(setting: &Setting, rs: &RuleSets, rules_dir: &Path, custom_rules: &Rules, ctx: &GenCtx) -> Value {
     // 全局口（socks/http）直达 proxy；规则口按 pac_mode 分流
     let mut rules: Vec<Value> = Vec::new();
     // 入站嗅探：sing-box 1.13 起入站 sniff 字段已移除（写了 check 直接拒收），
@@ -387,18 +423,13 @@ fn route_block(setting: &Setting, rs: &RuleSets, rules_dir: &Path, custom_rules:
         rules.push(json!({"inbound": ["socks", "http", "rule-http"], "action": "sniff"}));
     }
     rules.push(json!({"inbound": ["socks", "http"], "action": "route", "outbound": "proxy"}));
-    let final_out = if use_rules_text(setting, custom_rules) {
-        let (custom, fin) = text_singbox_rules(setting, rs, custom_rules, Some("rule-http"));
-        rules.extend(custom);
-        fin
-    } else {
-        let (preset, fin) = preset_singbox_rules(setting, rs, Some("rule-http"));
-        rules.extend(preset);
-        fin
-    };
+    let (eff_rules, final_out) = effective_singbox_rules(setting, rs, custom_rules, Some("rule-http"), ctx);
+    rules.extend(eff_rules);
+    let mut entries = ruleset_entries(rules_dir, rs);
+    entries.extend(user_ruleset_entries(&effective_rules_from(&setting.pac_mode, custom_rules), ctx));
     json!({
         "rules": rules,
-        "rule_set": ruleset_entries(rules_dir, rs),
+        "rule_set": entries,
         "final": final_out,
         "default_domain_resolver": "dns-local",
         // TUN 下 direct 出口必须绑物理网卡，否则直连流量（含 dns-local 的 UDP 查询）
@@ -604,42 +635,174 @@ pub fn endpoint_json(node: &Node, tag: &str) -> Result<Value> {
     Ok(ep)
 }
 
-pub fn generate_singbox(node: &Node, setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
-    let rs = probe_rulesets(rules_dir);
-    // WireGuard 单节点：proxy 是 endpoint 不是 outbound，route 按 tag 指向它
-    if node.protocol == Protocol::Wireguard {
-        let mut outbounds = vec![
-            json!({"type": "direct", "tag": "direct"}),
-            json!({"type": "block", "tag": "block"}),
-        ];
-        outbounds.extend(ext_outbounds_json(ext_outbounds));
-        return Ok(json!({
-            "log": {"level": sb_log_level(setting)},
-            "dns": dns_block(setting, &rs),
-            "inbounds": inbounds_json(setting, ports),
-            "endpoints": [endpoint_json(node, "proxy")?],
-            "outbounds": outbounds,
-            "route": route_block(setting, &rs, rules_dir, custom_rules),
-            // clash_api 与其他 sing-box 配置一致：流量统计与连接查看靠它（WG 分支曾漏带）
-            "experimental": experimental_block()
-        }));
+/// 链式实体构建器（sing-box）：递归把实体图生成 outbounds/endpoints。
+/// 同家族前置用 detour 内联（WG endpoint 同样带 detour，真核心 check 已验），
+/// 跨家族前置生成指向 provider 本地 SOCKS 的 socks outbound。
+struct SbBuild<'a> {
+    ctx: &'a ChainContext,
+    setting: &'a Setting,
+    rr_index: usize,
+    memo: HashMap<String, String>,
+    counter: usize,
+}
+
+impl<'a> SbBuild<'a> {
+    fn fresh_tag(&mut self) -> String {
+        self.counter += 1;
+        format!("chain{}", self.counter)
     }
-    let mut proxy_ob = outbound_json(node, "proxy")?;
-    apply_tfo(&mut proxy_ob, node, setting);
-    let mut outbounds = vec![
-        proxy_ob,
-        json!({"type": "direct", "tag": "direct"}),
-        json!({"type": "block", "tag": "block"}),
-    ];
+
+    /// 建实体出口，返回 (outbounds, endpoints)：本实体在前、前置实体在后，
+    /// 保证主出口仍是 outbounds[0]（与旧版产出同序）。已建实体返回空集
+    /// （tag 已在 memo，调用方直接引用）。
+    fn build_entity(&mut self, key: &str, tag: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+        if self.memo.contains_key(key) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if let Some(port) = self.ctx.provider_port(key, Family::Singbox) {
+            self.memo.insert(key.to_string(), tag.to_string());
+            return Ok((vec![json!({"type": "socks", "tag": tag, "server": "127.0.0.1", "server_port": port, "version": "5"})], Vec::new()));
+        }
+        let entity = self.ctx.graph.entities.get(key).cloned().ok_or_else(|| anyhow!("链式实体不存在: {key}"))?;
+        let (obs, eps) = if entity.is_auto {
+            let prefix = if tag == "proxy" { "proxy-".to_string() } else { format!("{tag}p") };
+            let mut cand_tags: Vec<String> = Vec::new();
+            let mut cand_obs: Vec<Value> = Vec::new();
+            let mut cand_eps: Vec<Value> = Vec::new();
+            for (i, (node, dialer)) in entity.nodes.iter().zip(entity.node_dialers.iter()).enumerate() {
+                let ct = format!("{prefix}{}", i + 1);
+                cand_tags.push(ct.clone());
+                let (o, e) = self.build_node(node, &ct, dialer.as_deref())?;
+                cand_obs.extend(o);
+                cand_eps.extend(e);
+            }
+            // 组在前、候选在后（与旧版 auto 产出同序）
+            let mut obs = vec![auto_group_json(&cand_tags, self.setting, self.rr_index, tag)];
+            obs.extend(cand_obs);
+            (obs, cand_eps)
+        } else {
+            self.build_node(&entity.nodes[0], tag, entity.dialer.as_deref())?
+        };
+        self.memo.insert(key.to_string(), tag.to_string());
+        Ok((obs, eps))
+    }
+
+    /// 建单个节点出口：本节点在前，其前置实体递归追加在后。
+    fn build_node(&mut self, node: &Node, tag: &str, dialer: Option<&str>) -> Result<(Vec<Value>, Vec<Value>)> {
+        let dialer_tag = dialer.map(|dk| self.memo.get(dk).cloned().unwrap_or_else(|| self.fresh_tag()));
+        let mut obs: Vec<Value> = Vec::new();
+        let mut eps: Vec<Value> = Vec::new();
+        if node.protocol == Protocol::Wireguard {
+            let mut ep = endpoint_json(node, tag)?;
+            if let Some(dt) = &dialer_tag {
+                ep["detour"] = json!(dt);
+            }
+            eps.push(ep);
+        } else {
+            let mut ob = outbound_json(node, tag)?;
+            apply_tfo(&mut ob, node, self.setting);
+            if let Some(dt) = &dialer_tag {
+                ob["detour"] = json!(dt);
+            }
+            obs.push(ob);
+        }
+        if let (Some(dk), Some(dt)) = (dialer, dialer_tag) {
+            let (o, e) = self.build_entity(dk, &dt)?;
+            obs.extend(o);
+            eps.extend(e);
+        }
+        Ok((obs, eps))
+    }
+}
+
+pub fn generate_singbox(node: &Node, setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
+    generate_singbox_inner(std::slice::from_ref(node), false, setting, ports, rules_dir, custom_rules, ext_outbounds, &GenCtx::default(), 0)
+}
+
+/// 带生成上下文版（规则集引用 + 链式代理）：守护启动核心走这条。
+pub fn generate_singbox_ctx(node: &Node, setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx) -> Result<Value> {
+    generate_singbox_inner(std::slice::from_ref(node), false, setting, ports, rules_dir, custom_rules, ext_outbounds, ctx, 0)
+}
+
+fn generate_singbox_inner(nodes: &[Node], is_auto: bool, setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx, rr_index: usize) -> Result<Value> {
+    let rs = probe_rulesets(rules_dir);
+    let (mut outbounds, endpoints) = match ctx.chain {
+        Some(chain) => {
+            let mut b = SbBuild {
+                ctx: chain,
+                setting,
+                rr_index,
+                memo: HashMap::new(),
+                counter: 0,
+            };
+            b.build_entity(&chain.graph.main_key.clone(), "proxy")?
+        }
+        None => {
+            if is_auto {
+                let tags: Vec<String> = (0..nodes.len()).map(|i| format!("proxy-{}", i + 1)).collect();
+                let mut obs: Vec<Value> = vec![auto_group_json(&tags, setting, rr_index, "proxy")];
+                for (i, n) in nodes.iter().enumerate() {
+                    let mut ob = outbound_json(n, &format!("proxy-{}", i + 1))?;
+                    apply_tfo(&mut ob, n, setting);
+                    obs.push(ob);
+                }
+                (obs, Vec::new())
+            } else if nodes[0].protocol == Protocol::Wireguard {
+                // WireGuard 单节点：proxy 是 endpoint 不是 outbound，route 按 tag 指向它
+                (Vec::new(), vec![endpoint_json(&nodes[0], "proxy")?])
+            } else {
+                let mut proxy_ob = outbound_json(&nodes[0], "proxy")?;
+                apply_tfo(&mut proxy_ob, &nodes[0], setting);
+                (vec![proxy_ob], Vec::new())
+            }
+        }
+    };
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    outbounds.push(json!({"type": "block", "tag": "block"}));
     outbounds.extend(ext_outbounds_json(ext_outbounds));
-    Ok(json!({
+    let mut cfg = json!({
         "log": {"level": sb_log_level(setting)},
         "dns": dns_block(setting, &rs),
         "inbounds": inbounds_json(setting, ports),
         "outbounds": outbounds,
-        "route": route_block(setting, &rs, rules_dir, custom_rules),
+        "route": route_block(setting, &rs, rules_dir, custom_rules, ctx),
+        // clash_api 与其他 sing-box 配置一致：流量统计与连接查看靠它
         "experimental": experimental_block()
-    }))
+    });
+    if !endpoints.is_empty() {
+        cfg["endpoints"] = json!(endpoints);
+    }
+    Ok(cfg)
+}
+
+/// 链式临时测速配置（sing-box）：本地 SOCKS → 主实体整链出口。
+pub fn build_singbox_temp_chain(ctx: &ChainContext, port: u16, setting: &Setting) -> Result<Value> {
+    build_singbox_provider(ctx, &ctx.graph.main_key.clone(), port, setting)
+}
+
+/// 跨家族 provider 的 sing-box 配置：本地 SOCKS 入站 → 前置实体出口。
+pub fn build_singbox_provider(ctx: &ChainContext, entity_key: &str, port: u16, setting: &Setting) -> Result<Value> {
+    let mut b = SbBuild {
+        ctx,
+        setting,
+        rr_index: 0,
+        memo: HashMap::new(),
+        counter: 0,
+    };
+    let (mut outbounds, endpoints) = b.build_entity(entity_key, "proxy")?;
+    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    outbounds.push(json!({"type": "block", "tag": "block"}));
+    let mut cfg = json!({
+        "log": {"level": sb_log_level(setting)},
+        "dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "223.5.5.5"}], "final": "dns-local"},
+        "inbounds": [{"type": "socks", "tag": "socks", "listen": "127.0.0.1", "listen_port": port}],
+        "outbounds": outbounds,
+        "route": {"final": "proxy", "default_domain_resolver": "dns-local", "auto_detect_interface": true}
+    });
+    if !endpoints.is_empty() {
+        cfg["endpoints"] = json!(endpoints);
+    }
+    Ok(cfg)
 }
 
 /// roundRobin 轮换计数（进程内内存计数）：每次生成 auto 配置（即每次启动/重启核心）
@@ -650,7 +813,7 @@ static RR_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 /// - leastPing/leastLoad → urltest（sing-box 无连接数感知，leastLoad 近似为 urltest 最快）
 /// - random → selector，生成时随机选一个候选作 default
 /// - roundRobin → selector，按内存计数轮换 default（rr_index 由调用方给出便于测试）
-fn auto_group_json(tags: &[String], setting: &Setting, rr_index: usize) -> Value {
+fn auto_group_json(tags: &[String], setting: &Setting, rr_index: usize, tag: &str) -> Value {
     match setting.normalized_auto_strategy() {
         "random" => {
             let n = tags.len().max(1);
@@ -660,54 +823,46 @@ fn auto_group_json(tags: &[String], setting: &Setting, rr_index: usize) -> Value
                 .unwrap_or(0);
             let pick = (nanos ^ (nanos >> 16)) % n;
             json!({
-                "type": "selector", "tag": "proxy", "outbounds": tags,
+                "type": "selector", "tag": tag, "outbounds": tags,
                 "default": tags[pick], "interrupt_exist_connections": false
             })
         }
         "roundRobin" => {
             let pick = if tags.is_empty() { 0 } else { rr_index % tags.len() };
             json!({
-                "type": "selector", "tag": "proxy", "outbounds": tags,
+                "type": "selector", "tag": tag, "outbounds": tags,
                 "default": tags[pick], "interrupt_exist_connections": false
             })
         }
         _ => json!({
-            "type": "urltest", "tag": "proxy", "outbounds": tags,
+            "type": "urltest", "tag": tag, "outbounds": tags,
             "url": setting.node_probe_url, "interval": "3m", "tolerance": 50, "idle_timeout": "30m"
         }),
     }
 }
 
 /// urltest/selector 自动组：按负载策略在候选出口间选路（见 auto_group_json）。
+/// roundRobin 轮转计数（守护调用 ctx 入口时取下一个）。
+pub fn next_rr_index() -> usize {
+    RR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn generate_singbox_auto(nodes: &[Node], setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
-    let rr = RR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rr = next_rr_index();
     generate_singbox_auto_with_index(nodes, setting, ports, rules_dir, custom_rules, ext_outbounds, rr)
 }
 
 /// 同 generate_singbox_auto，但 roundRobin 的轮换索引由调用方传入（测试可复现）。
 pub fn generate_singbox_auto_with_index(nodes: &[Node], setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], rr_index: usize) -> Result<Value> {
-    if nodes.is_empty() {
+    generate_singbox_auto_ctx(nodes, setting, ports, rules_dir, custom_rules, ext_outbounds, &GenCtx::default(), rr_index)
+}
+
+/// 带生成上下文版自动组（规则集引用 + 链式代理）。
+pub fn generate_singbox_auto_ctx(nodes: &[Node], setting: &Setting, ports: &Ports, rules_dir: &Path, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx, rr_index: usize) -> Result<Value> {
+    if nodes.is_empty() && ctx.chain.is_none() {
         anyhow::bail!("自动组没有候选节点");
     }
-    let tags: Vec<String> = (0..nodes.len()).map(|i| format!("proxy-{}", i + 1)).collect();
-    let mut outbounds: Vec<Value> = vec![auto_group_json(&tags, setting, rr_index)];
-    for (i, n) in nodes.iter().enumerate() {
-        let mut ob = outbound_json(n, &format!("proxy-{}", i + 1))?;
-        apply_tfo(&mut ob, n, setting);
-        outbounds.push(ob);
-    }
-    outbounds.push(json!({"type": "direct", "tag": "direct"}));
-    outbounds.push(json!({"type": "block", "tag": "block"}));
-    outbounds.extend(ext_outbounds_json(ext_outbounds));
-    let rs = probe_rulesets(rules_dir);
-    Ok(json!({
-        "log": {"level": sb_log_level(setting)},
-        "dns": dns_block(setting, &rs),
-        "inbounds": inbounds_json(setting, ports),
-        "outbounds": outbounds,
-        "route": route_block(setting, &rs, rules_dir, custom_rules),
-        "experimental": experimental_block()
-    }))
+    generate_singbox_inner(nodes, true, setting, ports, rules_dir, custom_rules, ext_outbounds, ctx, rr_index)
 }
 
 /// TUN 入站（macOS 需 root 运行核心，由守护进程的特权 helper 拉起）。
@@ -739,7 +894,15 @@ pub fn tun_inbound_excluding(exclude_cidrs: &[String]) -> Value {
 
 /// 给 sing-box 原生配置（anytls/hysteria2/tuic 节点或 sing-box 自动组）加 TUN 入站与分流规则。
 /// 分流语义与规则口一致：whitelist=私有+国内直连其余代理；gfwlist=名单内代理其余直连；global=全代理。
-pub fn add_tun_inbound(mut cfg: Value, setting: &Setting, rules_dir: &Path, custom_rules: &Rules) -> Value {
+pub fn add_tun_inbound(cfg: Value, setting: &Setting, rules_dir: &Path, custom_rules: &Rules) -> Value {
+    add_tun_inbound_ctx(cfg, setting, rules_dir, custom_rules, &GenCtx::default())
+}
+
+/// 带生成上下文版（规则集引用 + 进程规则）：守护启动 TUN 走这条。
+/// TUN 规则顺序：sniff → DNS → 核心进程防回环排除 → 用户进程规则 →
+/// 生效域名/IP 规则 → final。进程规则优先于域名/IP 规则，
+/// 但核心进程防回环排除在最前，不被用户规则覆盖。
+pub fn add_tun_inbound_ctx(mut cfg: Value, setting: &Setting, rules_dir: &Path, custom_rules: &Rules, ctx: &GenCtx) -> Value {
     let rs = probe_rulesets(rules_dir);
     if let Some(inb) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
         inb.push(tun_inbound());
@@ -768,20 +931,20 @@ pub fn add_tun_inbound(mut cfg: Value, setting: &Setting, rules_dir: &Path, cust
     // juicity 链式节点：juicity-client 拨节点服务器的流量直连（防 TUN 捕获成环），
     // 与链式模式的 process_name 防线一致；无 juicity 时此规则无命中、无副作用
     tun_rules.push(json!({"process_name": ["juicity-client", "juicity-client.exe"], "action": "route", "outbound": "direct"}));
-    if use_rules_text(setting, custom_rules) {
-        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, Some("tun-in"));
-        tun_rules.extend(custom);
-        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
-    } else {
-        let (preset, fin) = preset_singbox_rules(setting, &rs, Some("tun-in"));
-        tun_rules.extend(preset);
-        tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
-    }
+    // 用户进程规则（2.5.0）：防回环排除之后、域名/IP 规则之前，优先级高于域名/IP
+    tun_rules.extend(tun_process_rules(setting, custom_rules));
+    let (eff_rules, fin) = effective_singbox_rules(setting, &rs, custom_rules, Some("tun-in"), ctx);
+    tun_rules.extend(eff_rules);
+    tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
     if let Some(rules) = cfg.get_mut("route").and_then(|r| r.get_mut("rules")).and_then(|v| v.as_array_mut()) {
         // TUN 规则放最前（DNS 劫持必须先于其他匹配）
         let mut merged = tun_rules;
         merged.append(rules);
         *rules = merged;
+    }
+    // 显式开启进程识别（与链式 TUN 同口径）：进程规则与连接页进程列靠它
+    if let Some(route) = cfg.get_mut("route").and_then(|r| r.as_object_mut()) {
+        route.insert("find_process".into(), json!(true));
     }
     cfg
 }
@@ -799,6 +962,24 @@ pub fn generate_singbox_tun_chain(
     rules_dir: &Path,
     custom_rules: &Rules,
     ext_outbounds: &[ExtOutbound],
+) -> Value {
+    generate_singbox_tun_chain_ctx(setting, socks_port, exclude_cidrs, exclude_domains, node_hosts, rules_dir, custom_rules, ext_outbounds, &GenCtx::default())
+}
+
+/// 带生成上下文版链式 TUN（规则集引用 + 进程规则）。
+/// TUN 规则顺序：sniff → DNS → 核心进程防回环排除 → 用户进程规则 →
+/// 节点 IP/域名排除 → 生效域名/IP 规则 → final。
+#[allow(clippy::too_many_arguments)]
+pub fn generate_singbox_tun_chain_ctx(
+    setting: &Setting,
+    socks_port: u16,
+    exclude_cidrs: &[String],
+    exclude_domains: &[String],
+    node_hosts: &[(String, Vec<String>)],
+    rules_dir: &Path,
+    custom_rules: &Rules,
+    ext_outbounds: &[ExtOutbound],
+    ctx: &GenCtx,
 ) -> Value {
     let rs = probe_rulesets(rules_dir);
     let mut dns_rules: Vec<Value> = Vec::new();
@@ -850,21 +1031,17 @@ pub fn generate_singbox_tun_chain(
         rules.push(json!({"protocol": "dns", "action": "hijack-dns"}));
     }
     rules.push(json!({"process_name": process_names, "action": "route", "outbound": "direct"}));
+    // 用户进程规则（2.5.0）：防回环排除之后、节点排除与域名/IP 规则之前；
+    // 进程→代理进链式 socks 出口，进程→直连在 TUN 层直出
+    rules.extend(tun_process_rules(setting, custom_rules));
     if !exclude_cidrs.is_empty() {
         rules.push(json!({"ip_cidr": exclude_cidrs, "action": "route", "outbound": "direct"}));
     }
     if !exclude_domains.is_empty() {
         rules.push(json!({"domain": exclude_domains, "action": "route", "outbound": "direct"}));
     }
-    let final_out = if use_rules_text(setting, custom_rules) {
-        let (custom, fin) = text_singbox_rules(setting, &rs, custom_rules, None);
-        rules.extend(custom);
-        fin
-    } else {
-        let (preset, fin) = preset_singbox_rules(setting, &rs, None);
-        rules.extend(preset);
-        fin
-    };
+    let (eff_rules, final_out) = effective_singbox_rules(setting, &rs, custom_rules, None, ctx);
+    rules.extend(eff_rules);
     let mut dns_servers: Vec<Value> = Vec::new();
     if !node_hosts.is_empty() || !user_hosts.is_empty() {
         let mut predefined = serde_json::Map::new();
@@ -885,6 +1062,8 @@ pub fn generate_singbox_tun_chain(
         json!({"type": "block", "tag": "block"}),
     ];
     chain_outbounds.extend(ext_outbounds_json(ext_outbounds));
+    let mut route_entries = ruleset_entries(rules_dir, &rs);
+    route_entries.extend(user_ruleset_entries(&effective_rules_from(&setting.pac_mode, custom_rules), ctx));
     json!({
         "log": {"level": sb_log_level(setting)},
         "dns": {
@@ -900,10 +1079,13 @@ pub fn generate_singbox_tun_chain(
         "experimental": experimental_block(),
         "route": {
             "rules": rules,
-            "rule_set": ruleset_entries(rules_dir, &rs),
+            "rule_set": route_entries,
             "final": final_out,
             "default_domain_resolver": "dns-local",
-            "auto_detect_interface": true
+            "auto_detect_interface": true,
+            // 显式开启进程识别：process_name 规则（防回环排除+用户进程规则）与
+            // 连接页进程列都靠它，不依赖 sing-box 按规则自动推断开关
+            "find_process": true
         }
     })
 }
@@ -1503,5 +1685,140 @@ mod tests {
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], dir, &Rules::default(), &[]);
         let pnames: Vec<&str> = v["route"]["rules"][2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe"]);
+    }
+
+    fn hy2_named(name: &str, addr: &str) -> Node {
+        Node { name: name.into(), protocol: Protocol::Hysteria2, address: addr.into(), port: 443, credential: format!("pw-{name}"), tls: true, sni: addr.into(), ..Default::default() }
+    }
+
+    fn sb_chain_ctx(st: &crate::state::State, locator: &str) -> crate::chain::ChainContext {
+        let graph = crate::chain::build_chain_graph(st, locator).unwrap();
+        let providers = crate::chain::plan_providers(&graph);
+        let mut ports = HashMap::new();
+        for (i, k) in providers.iter().enumerate() {
+            ports.insert(k.clone(), 21000 + i as u16);
+        }
+        crate::chain::ChainContext { graph, provider_ports: ports }
+    }
+
+    #[test]
+    fn chain_detour_same_family() {
+        let mut a = hy2_named("主", "a.example.com");
+        let b = hy2_named("前置", "b.example.com");
+        a.dialer = crate::chain::node_entity_key(&b);
+        let mut st = crate::state::State::default();
+        st.servers = vec![a.clone(), b];
+        let ctx = sb_chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let dir = std::path::Path::new("/nonexistent-rules");
+        let v = generate_singbox_ctx(&a, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        assert_eq!(obs[0]["tag"], "proxy");
+        assert_eq!(obs[0]["detour"], "chain1");
+        assert_eq!(obs[1]["tag"], "chain1");
+        assert_eq!(obs[1]["type"], "hysteria2");
+    }
+
+    #[test]
+    fn chain_auto_dialer_urltest_and_cross_family() {
+        // 主 hy2 前置为 Xray 家族自动组 → provider SOCKS（urltest 在 provider 内）
+        let mut a = hy2_named("主", "a.example.com");
+        a.dialer = "auto:sub:1".into();
+        let mut st = crate::state::State::default();
+        st.servers = vec![a.clone()];
+        st.subscriptions.push(crate::state::Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![
+                Node { name: "候选1".into(), protocol: Protocol::Vless, address: "c1.example.com".into(), port: 443, credential: "u1".into(), tls: true, sni: "c1.example.com".into(), ..Default::default() },
+                Node { name: "候选2".into(), protocol: Protocol::Vless, address: "c2.example.com".into(), port: 443, credential: "u2".into(), tls: true, sni: "c2.example.com".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        let ctx = sb_chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let dir = std::path::Path::new("/nonexistent-rules");
+        let v = generate_singbox_ctx(&a, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        assert_eq!(obs[0]["detour"], "chain1");
+        assert_eq!(obs[1]["type"], "socks");
+        assert_eq!(obs[1]["server_port"], 21000);
+        // Xray provider 内含 balancer
+        let pv = crate::xray_gen::build_xray_provider(&ctx, "auto:sub:1", 21000, &Setting::default()).unwrap();
+        assert_eq!(pv["routing"]["balancers"][0]["tag"], "proxy");
+        assert_eq!(pv["outbounds"][0]["tag"], "proxy-1");
+        // 同家族自动组前置（sing-box 候选）：urltest tag chain1，候选 chain1pN
+        let mut st2 = crate::state::State::default();
+        let mut a2 = hy2_named("主", "a.example.com");
+        a2.dialer = "auto:sub:1".into();
+        st2.servers = vec![a2.clone()];
+        st2.subscriptions.push(crate::state::Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![hy2_named("候选1", "c1.example.com"), hy2_named("候选2", "c2.example.com")],
+            ..Default::default()
+        });
+        let ctx2 = sb_chain_ctx(&st2, "server:1");
+        let gctx2 = GenCtx { rulesets: &[], chain: Some(&ctx2) };
+        let v = generate_singbox_ctx(&a2, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx2).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        assert_eq!(obs[0]["detour"], "chain1");
+        assert_eq!(obs[1]["type"], "urltest");
+        assert_eq!(obs[1]["tag"], "chain1");
+        assert_eq!(obs[1]["outbounds"][0], "chain1p1");
+        assert_eq!(obs[2]["tag"], "chain1p1");
+    }
+
+    #[test]
+    fn ruleset_entries_source_and_binary() {
+        use crate::ruleset::{ResolvedRuleset, RulesetFile};
+        let sets = vec![
+            ResolvedRuleset { name: "textset".into(), tag: "user-textset".into(), file: Some(RulesetFile { path: "/data/rulesets/textset.json".into(), binary: false }), entries: Some(vec![]), matcher: None, entries_error: String::new(), unsupported: 0, xray_dropped: 0, warning: String::new() },
+            // 部分展开的 .srs 集：sing-box 原生引用不受影响（binary 引用整集，含正则条目）
+            ResolvedRuleset { name: "srsset".into(), tag: "user-srsset".into(), file: Some(RulesetFile { path: "/data/rulesets/srsset.srs".into(), binary: true }), entries: Some(vec![]), matcher: None, entries_error: String::new(), unsupported: 25, xray_dropped: 0, warning: crate::ruleset::partial_expand_warning(25) },
+            ResolvedRuleset::missing("gone"),
+        ];
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
+        let rules = crate::rules::parse_rules("ruleset:textset -> direct\nruleset:srsset -> proxy\nruleset:gone -> direct\ndefault -> proxy\n").unwrap();
+        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let dir = std::path::Path::new("/nonexistent-rules");
+        let v = generate_singbox_ctx(&hy2_named("主", "a.example.com"), &setting, &Ports::default(), dir, &rules, &[], &gctx).unwrap();
+        let entries = v["route"]["rule_set"].as_array().unwrap();
+        let by_tag = |t: &str| entries.iter().find(|e| e["tag"] == t);
+        assert_eq!(by_tag("user-textset").unwrap()["format"], "source");
+        assert_eq!(by_tag("user-srsset").unwrap()["format"], "binary");
+        assert!(by_tag("user-gone").is_none(), "未下载规则集不引用");
+        let rules_json = v["route"]["rules"].as_array().unwrap();
+        assert!(rules_json.iter().any(|r| r["rule_set"] == "user-textset"));
+        assert!(rules_json.iter().any(|r| r["rule_set"] == "user-srsset"));
+        assert!(!rules_json.iter().any(|r| r["rule_set"] == "user-gone"));
+    }
+
+    #[test]
+    fn tun_process_rules_order() {
+        // 顺序：核心进程防回环 → 用户进程规则 → 域名规则（进程优先于域名）
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
+        let rules = crate::rules::parse_rules("suffix:example.com -> proxy\nprocess:WeChat -> direct\ndefault -> proxy\n").unwrap();
+        let dir = std::path::Path::new("/nonexistent-rules");
+        // 链式 TUN
+        let v = generate_singbox_tun_chain_ctx(&setting, 20170, &[], &[], &[], dir, &rules, &[], &GenCtx::default());
+        let rs = v["route"]["rules"].as_array().unwrap();
+        let idx_core = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "xray")).unwrap_or(false)).unwrap();
+        let idx_user = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "WeChat")).unwrap_or(false)).unwrap();
+        let idx_suffix = rs.iter().position(|r| r.get("domain_suffix").is_some()).unwrap();
+        assert!(idx_core < idx_user && idx_user < idx_suffix, "core={idx_core} user={idx_user} suffix={idx_suffix}");
+        // 变体展开：WeChat 与 WeChat.exe 都在
+        let names: Vec<&str> = rs[idx_user]["process_name"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert!(names.contains(&"WeChat") && names.contains(&"WeChat.exe"), "{names:?}");
+        assert_eq!(rs[idx_user]["outbound"], "direct");
+        // 进程识别显式开启（进程规则与连接页进程列靠它）
+        assert_eq!(v["route"]["find_process"], true);
+        // 原生 TUN 同序
+        let base = generate_singbox(&hy2_named("主", "a.example.com"), &setting, &Ports::default(), dir, &rules, &[]).unwrap();
+        let v = add_tun_inbound_ctx(base, &setting, dir, &rules, &GenCtx::default());
+        let rs = v["route"]["rules"].as_array().unwrap();
+        let idx_core = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "xray")).unwrap_or(false)).unwrap();
+        let idx_user = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "WeChat")).unwrap_or(false)).unwrap();
+        let idx_suffix = rs.iter().position(|r| r.get("domain_suffix").is_some()).unwrap();
+        assert!(idx_core < idx_user && idx_user < idx_suffix, "native core={idx_core} user={idx_user} suffix={idx_suffix}");
+        assert_eq!(v["route"]["find_process"], true);
     }
 }

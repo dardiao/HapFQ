@@ -142,6 +142,11 @@ pub struct Node {
     /// WireGuard 预共享密钥（base64），空表示无
     #[serde(default)]
     pub wg_preshared_key: String,
+    /// 前置节点（链式代理，2.5.0）：本节点拨号经前置节点出口。
+    /// 编码：""=无前置；"node:<identity_key>"=前置为某节点（按身份解析，
+    /// 订阅更新后同身份节点自动续上）；"auto:sub:N"/"auto:grp:N"=前置为自动组。
+    #[serde(default)]
+    pub dialer: String,
 }
 
 impl Default for Node {
@@ -183,6 +188,7 @@ impl Default for Node {
             wg_mtu: 0,
             wg_reserved: String::new(),
             wg_preshared_key: String::new(),
+            dialer: String::new(),
         }
     }
 }

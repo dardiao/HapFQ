@@ -214,14 +214,101 @@ pub async fn tcping_all(nodes: &[Node], timeout: Duration) -> Vec<(String, Optio
     out
 }
 
-fn free_port() -> Result<u16> {
+pub fn free_port() -> Result<u16> {
     let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     Ok(l.local_addr()?.port())
 }
 
-/// sing-box 版真测速：临时 socks 入站 + sing-box 出站（anytls/hysteria2/tuic 节点走这条）。
-/// skip-cert-verify 由 sing-box 的 tls.insecure 原生处理，不需要 cert_pin。
-pub async fn http_ping_singbox(node: &Node, core_path: &Path, test_url: &str, timeout: Duration) -> Result<Duration> {
+/// 临时核心守卫：拉起单节点出口的临时 SOCKS（真测速与解锁检测共用）。
+/// stop() 杀进程并清临时文件；句柄被 drop 时子进程 kill_on_drop 兜底。
+pub struct TempSocks {
+    pub port: u16,
+    child: tokio::process::Child,
+    /// 附加子进程（juicity-client / 跨家族 provider 核心），stop 时一并杀
+    extra: Vec<tokio::process::Child>,
+    files: Vec<std::path::PathBuf>,
+    log_path: std::path::PathBuf,
+}
+
+impl TempSocks {
+    /// 核心日志尾部（出错时拼进错误信息帮定位）
+    pub fn log_tail(&self) -> String {
+        let tail = std::fs::read_to_string(&self.log_path).unwrap_or_default();
+        let lines: Vec<&str> = tail.lines().rev().take(5).collect();
+        lines.into_iter().rev().collect::<Vec<_>>().join(" / ")
+    }
+    pub async fn stop(mut self) {
+        let _ = self.child.kill().await;
+        for extra in &mut self.extra {
+            let _ = extra.kill().await;
+        }
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// 等临时核心的 socks 端口监听就绪（5s 上限）；核心提前退出立即报错。
+async fn wait_listen(child: &mut tokio::process::Child, port: u16, what: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(anyhow!("{what}提前退出: {status}"));
+        }
+        if Instant::now() > deadline {
+            return Err(anyhow!("{what} 5s 未就绪"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// 拉起临时核心（xray 与 sing-box 都是 `run -c`）并等 socks 就绪。
+async fn spawn_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16) -> Result<TempSocks> {
+    // 临时文件名带随机后缀：free_port 释放后可能被并发任务复用同端口，
+    // 只按端口命名会让两个临时核心互相覆盖配置/日志
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let uniq = format!("{}-{}-{}", std::process::id(), nanos, seq);
+    let cfg_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.json"));
+    let log_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.log"));
+    std::fs::write(&cfg_path, cfg.to_string())?;
+    let log_file = std::fs::File::create(&log_path)?;
+    let child = tokio::process::Command::new(core_path)
+        .args(["run", "-c"])
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(log_file)
+        // 任务被取消时临时核心随句柄一起死，不留孤儿占端口
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut ts = TempSocks { port, child, extra: Vec::new(), files: vec![cfg_path, log_path.clone()], log_path };
+    if let Err(e) = wait_listen(&mut ts.child, port, "临时核心").await {
+        let tail = ts.log_tail();
+        ts.stop().await;
+        return Err(anyhow!("{e} | core: {tail}"));
+    }
+    Ok(ts)
+}
+
+/// Xray 临时出口：node 应已完成 cert_pin 钉扎（skip-cert-verify 节点由调用方处理）。
+pub async fn start_temp_socks_xray(node: &Node, core_path: &Path) -> Result<TempSocks> {
+    let port = free_port()?;
+    let cfg = serde_json::json!({
+        "log": {"loglevel": "info"},
+        "inbounds": [{"tag": "socks", "port": port, "listen": "127.0.0.1", "protocol": "socks", "settings": {"auth": "noauth", "udp": false}}],
+        "outbounds": [outbound_json(node, "proxy")?, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+        "routing": {"domainStrategy": "AsIs", "rules": []}
+    });
+    spawn_temp_core(cfg, core_path, port).await
+}
+
+/// sing-box 临时出口（anytls/hysteria2/tuic 节点走这条；skip-cert-verify 由
+/// sing-box 的 tls.insecure 原生处理，不需要 cert_pin）。
+pub async fn start_temp_socks_singbox(node: &Node, core_path: &Path) -> Result<TempSocks> {
     let port = free_port()?;
     let cfg = serde_json::json!({
         "log": {"level": "warning"},
@@ -233,25 +320,12 @@ pub async fn http_ping_singbox(node: &Node, core_path: &Path, test_url: &str, ti
         "outbounds": [crate::singbox_gen::outbound_json(node, "proxy")?, {"type": "direct", "tag": "direct"}, {"type": "block", "tag": "block"}],
         "route": {"final": "proxy", "default_domain_resolver": "dns-local"}
     });
-    run_temp_core(cfg, core_path, port, test_url, timeout).await
+    spawn_temp_core(cfg, core_path, port).await
 }
 
-/// 经节点发一次 HTTP 请求并计时。需要外部核心二进制（xray）。
-/// node 应已完成 cert_pin 钉扎（skip-cert-verify 节点由调用方处理）。
-pub async fn http_ping(node: &Node, core_path: &Path, test_url: &str, timeout: Duration) -> Result<Duration> {
-    let port = free_port()?;
-    let cfg = serde_json::json!({
-        "log": {"loglevel": "info"},
-        "inbounds": [{"tag": "socks", "port": port, "listen": "127.0.0.1", "protocol": "socks", "settings": {"auth": "noauth", "udp": false}}],
-        "outbounds": [outbound_json(node, "proxy")?, {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
-        "routing": {"domainStrategy": "AsIs", "rules": []}
-    });
-    run_temp_core(cfg, core_path, port, test_url, timeout).await
-}
-
-/// Juicity 真测速：先拉临时 juicity-client（本地 socks），再经链式 socks 节点
-/// 用临时 Xray 测完整链路。server_addr 由调用方预解析（域名解析失败时传原域名）。
-pub async fn http_ping_juicity(node: &Node, juicity_path: &Path, xray_path: &Path, server_addr: &str, test_url: &str, timeout: Duration) -> Result<Duration> {
+/// Juicity 临时出口：juicity-client 本地 socks + 链式 Xray socks。
+/// server_addr 由调用方预解析（域名解析失败时传原域名）。
+pub async fn start_temp_socks_juicity(node: &Node, juicity_path: &Path, xray_path: &Path, server_addr: &str) -> Result<TempSocks> {
     let chain_port = free_port()?;
     let cfg = crate::juicity::juicity_client_config(node, chain_port, server_addr);
     let cfg_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.json"));
@@ -263,95 +337,287 @@ pub async fn http_ping_juicity(node: &Node, juicity_path: &Path, xray_path: &Pat
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
+        .kill_on_drop(true)
         .spawn()?;
     // 等 juicity 本地 socks 就绪（QUIC 握手在首个连接时才发生，这里只等监听）
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut ready = false;
-    loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", chain_port)).await.is_ok() {
-            ready = true;
-            break;
+    if let Err(e) = wait_listen(&mut client, chain_port, "juicity-client").await {
+        let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = client.kill().await;
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&log_path);
+        return Err(anyhow!("{e} | {tail}"));
+    }
+    let chained = Node {
+        name: node.name.clone(),
+        protocol: crate::node::Protocol::Socks,
+        address: "127.0.0.1".into(),
+        port: chain_port,
+        ..Default::default()
+    };
+    match start_temp_socks_xray(&chained, xray_path).await {
+        Ok(mut ts) => {
+            ts.extra.push(client);
+            ts.files.push(cfg_path);
+            ts.files.push(log_path);
+            Ok(ts)
         }
-        if let Ok(Some(status)) = client.try_wait() {
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        Err(e) => {
+            let _ = client.kill().await;
             let _ = std::fs::remove_file(&cfg_path);
             let _ = std::fs::remove_file(&log_path);
-            return Err(anyhow!("juicity-client 提前退出: {status} | {tail}"));
+            Err(e)
         }
-        if Instant::now() > deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let result = if ready {
-        let chained = Node {
-            name: node.name.clone(),
-            protocol: crate::node::Protocol::Socks,
-            address: "127.0.0.1".into(),
-            port: chain_port,
-            ..Default::default()
-        };
-        http_ping(&chained, xray_path, test_url, timeout).await
-    } else {
-        Err(anyhow!("juicity-client 本地 socks 5s 未就绪"))
-    };
-    let _ = client.kill().await;
-    let _ = std::fs::remove_file(&cfg_path);
-    let _ = std::fs::remove_file(&log_path);
-    result
 }
 
-/// 拉起临时核心（xray 与 sing-box 都是 `run -c`）测一次延迟，测完杀掉并清临时文件
-async fn run_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16, test_url: &str, timeout: Duration) -> Result<Duration> {
-    // 临时文件名带随机后缀：free_port 释放后可能被并发测速复用同端口，
-    // 只按端口命名会让两个临时核心互相覆盖配置/日志
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let uniq = format!("{}-{}-{}", std::process::id(), nanos, seq);
-    let cfg_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.json"));
-    let log_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.log"));
+/// 链式临时核心所需的核心二进制（按链路实际用到的家族提供，缺失时报错明说）。
+pub struct ChainTempCores<'a> {
+    pub xray: Option<&'a Path>,
+    pub singbox: Option<&'a Path>,
+    pub juicity: Option<&'a Path>,
+}
+
+/// 拉起一个 juicity-client 临时进程并等其本地 SOCKS 就绪（链式测速共用）。
+async fn spawn_juicity_client(node: &Node, juicity_path: &Path, port: u16, server_addr: &str) -> Result<(tokio::process::Child, Vec<std::path::PathBuf>)> {
+    let cfg = crate::juicity::juicity_client_config(node, port, server_addr);
+    let cfg_path = std::env::temp_dir().join(format!("hapfq-juicity-chain-{port}.json"));
+    let log_path = std::env::temp_dir().join(format!("hapfq-juicity-chain-{port}.log"));
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
-    let mut child = tokio::process::Command::new(core_path)
+    let mut client = tokio::process::Command::new(juicity_path)
         .args(["run", "-c"])
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
-        // 测速任务被取消时临时核心随句柄一起死，不留孤儿占端口
         .kill_on_drop(true)
         .spawn()?;
-    let result = http_ping_inner(&mut child, port, test_url, timeout).await;
-    let _ = child.kill().await;
-    let result = match result {
-        Ok(d) => Ok(d),
-        Err(e) => {
-            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            let tail: Vec<&str> = tail.lines().rev().take(5).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            Err(anyhow!("{e} | core: {}", tail.join(" / ")))
+    if let Err(e) = wait_listen(&mut client, port, "juicity-client").await {
+        let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = client.kill().await;
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&log_path);
+        return Err(anyhow!("{e} | {tail}"));
+    }
+    Ok((client, vec![cfg_path, log_path]))
+}
+
+/// 链式临时出口（2.5.0）：按实体图拉起 juicity-client（juicity_pairs:
+/// 原节点/链式口/预解析地址）+ 跨家族 provider 核心 + 主临时核心，
+/// 返回主 SOCKS 口。真测速与 TCPing 整链、解锁检测共用。
+/// ctx.graph 须已做 juicity 变换（juicity 节点已替换为 socks 节点）。
+pub async fn start_temp_socks_chain(
+    ctx: &crate::chain::ChainContext,
+    setting: &crate::setting::Setting,
+    cores: &ChainTempCores<'_>,
+    juicity_pairs: &[(Node, u16, String)],
+) -> Result<TempSocks> {
+    use crate::chain::Family;
+    let mut extras: Vec<tokio::process::Child> = Vec::new();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let cleanup = |extras: &mut Vec<tokio::process::Child>, files: &Vec<std::path::PathBuf>| {
+        for c in extras.iter_mut() {
+            let _ = c.start_kill();
+        }
+        for f in files {
+            let _ = std::fs::remove_file(f);
         }
     };
-    let _ = std::fs::remove_file(&cfg_path);
-    let _ = std::fs::remove_file(&log_path);
+    // 1) juicity-client（链路含 juicity 节点时）
+    if !juicity_pairs.is_empty() {
+        let Some(jpath) = cores.juicity else {
+            return Err(anyhow!("链路含 Juicity 节点但 juicity-client 未就绪"));
+        };
+        for (node, port, addr) in juicity_pairs {
+            match spawn_juicity_client(node, jpath, *port, addr).await {
+                Ok((child, fs)) => {
+                    extras.push(child);
+                    files.extend(fs);
+                }
+                Err(e) => {
+                    cleanup(&mut extras, &files);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // 2) 跨家族 provider 核心
+    for (key, port) in &ctx.provider_ports {
+        let Some(entity) = ctx.graph.entities.get(key) else { continue };
+        let spawned = match entity.family {
+            Family::Xray => match cores.xray {
+                Some(p) => crate::xray_gen::build_xray_provider(ctx, key, *port, setting).map(|cfg| (cfg, p.to_path_buf(), *port)),
+                None => Err(anyhow!("链路需要 Xray provider 但 xray 核心未就绪")),
+            },
+            Family::Singbox => match cores.singbox {
+                Some(p) => crate::singbox_gen::build_singbox_provider(ctx, key, *port, setting).map(|cfg| (cfg, p.to_path_buf(), *port)),
+                None => Err(anyhow!("链路需要 sing-box provider 但 sing-box 未就绪")),
+            },
+            Family::Juicity => continue,
+        };
+        let (cfg, path, port) = match spawned {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup(&mut extras, &files);
+                return Err(e);
+            }
+        };
+        match spawn_temp_core(cfg, &path, port).await {
+            Ok(mut ts) => {
+                extras.push(ts.child);
+                extras.extend(ts.extra.drain(..));
+                files.extend(ts.files.drain(..));
+            }
+            Err(e) => {
+                cleanup(&mut extras, &files);
+                return Err(e);
+            }
+        }
+    }
+    // 3) 主临时核心
+    let port = free_port()?;
+    let main = match crate::chain::main_family(&ctx.graph) {
+        Family::Singbox => match cores.singbox {
+            Some(p) => crate::singbox_gen::build_singbox_temp_chain(ctx, port, setting).map(|cfg| (cfg, p.to_path_buf())),
+            None => Err(anyhow!("sing-box 未就绪，无法测速该链路")),
+        },
+        _ => match cores.xray {
+            Some(p) => crate::xray_gen::build_xray_temp_chain(ctx, port, setting).map(|cfg| (cfg, p.to_path_buf())),
+            None => Err(anyhow!("xray 核心未就绪，无法测速该链路")),
+        },
+    };
+    let (cfg, path) = match main {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup(&mut extras, &files);
+            return Err(e);
+        }
+    };
+    match spawn_temp_core(cfg, &path, port).await {
+        Ok(mut ts) => {
+            ts.extra.extend(extras);
+            ts.files.extend(files);
+            Ok(ts)
+        }
+        Err(e) => {
+            cleanup(&mut extras, &files);
+            Err(e)
+        }
+    }
+}
+
+/// 链式真测速：整链 HTTP 延迟。
+pub async fn http_ping_chain(
+    ctx: &crate::chain::ChainContext,
+    setting: &crate::setting::Setting,
+    cores: &ChainTempCores<'_>,
+    juicity_pairs: &[(Node, u16, String)],
+    test_url: &str,
+    timeout: Duration,
+) -> Result<Duration> {
+    let ts = start_temp_socks_chain(ctx, setting, cores, juicity_pairs).await?;
+    let result = http_ping_via(ts.port, test_url, timeout).await;
+    finish_temp(ts, result).await
+}
+
+/// 经本地 SOCKS5 口 CONNECT 到 host:port 并计时（链式 TCPing 整链：
+/// socks 口是前置链临时出口，测的是「前置链 + 到本节点服务器的 TCP 握手」）。
+pub async fn tcping_via_socks(socks_port: u16, host: &str, port: u16, timeout: Duration) -> Result<Duration> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let start = Instant::now();
+    let run = async {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", socks_port)).await?;
+        s.write_all(&[5u8, 1, 0]).await?;
+        let mut greet = [0u8; 2];
+        s.read_exact(&mut greet).await?;
+        if greet != [5, 0] {
+            return Err(anyhow!("SOCKS5 握手失败"));
+        }
+        let mut req: Vec<u8> = vec![5, 1, 0];
+        match host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(a)) => {
+                req.push(1);
+                req.extend_from_slice(&a.octets());
+            }
+            Ok(std::net::IpAddr::V6(a)) => {
+                req.push(4);
+                req.extend_from_slice(&a.octets());
+            }
+            Err(_) => {
+                let hb = host.as_bytes();
+                if hb.is_empty() || hb.len() > 255 {
+                    return Err(anyhow!("目标主机名非法"));
+                }
+                req.push(3);
+                req.push(hb.len() as u8);
+                req.extend_from_slice(hb);
+            }
+        }
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).await?;
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await?;
+        if head[0] != 5 || head[1] != 0 {
+            return Err(anyhow!("SOCKS5 CONNECT 被拒（rep={}）", head[1]));
+        }
+        // 读完绑定地址（ATYP 决定长度）后即视为连接建立
+        match head[3] {
+            1 => {
+                let mut rest = [0u8; 6];
+                s.read_exact(&mut rest).await?;
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                s.read_exact(&mut len).await?;
+                let mut rest = vec![0u8; len[0] as usize + 2];
+                s.read_exact(&mut rest).await?;
+            }
+            4 => {
+                let mut rest = [0u8; 18];
+                s.read_exact(&mut rest).await?;
+            }
+            other => return Err(anyhow!("SOCKS5 应答 ATYP 非法: {other}")),
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::time::timeout(timeout, run).await??;
+    Ok(start.elapsed())
+}
+
+/// sing-box 版真测速。
+pub async fn http_ping_singbox(node: &Node, core_path: &Path, test_url: &str, timeout: Duration) -> Result<Duration> {
+    let ts = start_temp_socks_singbox(node, core_path).await?;
+    let result = http_ping_via(ts.port, test_url, timeout).await;
+    finish_temp(ts, result).await
+}
+
+/// 经节点发一次 HTTP 请求并计时。需要外部核心二进制（xray）。
+/// node 应已完成 cert_pin 钉扎（skip-cert-verify 节点由调用方处理）。
+pub async fn http_ping(node: &Node, core_path: &Path, test_url: &str, timeout: Duration) -> Result<Duration> {
+    let ts = start_temp_socks_xray(node, core_path).await?;
+    let result = http_ping_via(ts.port, test_url, timeout).await;
+    finish_temp(ts, result).await
+}
+
+/// 测速收尾：失败时把核心日志尾部拼进错误，停掉临时核心。
+async fn finish_temp(ts: TempSocks, result: Result<Duration>) -> Result<Duration> {
+    let result = match result {
+        Ok(d) => Ok(d),
+        Err(e) => Err(anyhow!("{e} | core: {}", ts.log_tail())),
+    };
+    ts.stop().await;
     result
 }
 
-async fn http_ping_inner(child: &mut tokio::process::Child, port: u16, test_url: &str, timeout: Duration) -> Result<Duration> {
-    // 等临时核心监听就绪
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            break;
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(anyhow!("临时核心提前退出: {status}"));
-        }
-        if Instant::now() > deadline {
-            return Err(anyhow!("临时核心 5s 未就绪"));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// Juicity 真测速：临时 juicity-client + 链式 Xray 测完整链路。
+/// server_addr 由调用方预解析（域名解析失败时传原域名）。
+pub async fn http_ping_juicity(node: &Node, juicity_path: &Path, xray_path: &Path, server_addr: &str, test_url: &str, timeout: Duration) -> Result<Duration> {
+    let ts = start_temp_socks_juicity(node, juicity_path, xray_path, server_addr).await?;
+    let result = http_ping_via(ts.port, test_url, timeout).await;
+    finish_temp(ts, result).await
+}
+
+/// 经临时 socks 口发一次测速请求并计时。
+async fn http_ping_via(port: u16, test_url: &str, timeout: Duration) -> Result<Duration> {
     let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))?;
     let client = reqwest::Client::builder().no_proxy().proxy(proxy).timeout(timeout).build()?; // no_proxy: 禁用环境变量代理，测速必须只经节点
     let start = Instant::now();

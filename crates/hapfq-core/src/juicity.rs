@@ -61,6 +61,20 @@ pub fn juicity_client_config(node: &Node, listen_port: u16, server_addr: &str) -
     cfg
 }
 
+/// 单个 juicity 节点的链式形态：指向本地 juicity-client 的 socks 节点
+/// （链式代理的实体图变换与 chain_transform 共用，保证形状一致）。
+pub fn chained_socks_node(node: &Node, port: u16) -> Node {
+    Node {
+        name: node.name.clone(),
+        mgroup: node.mgroup.clone(),
+        protocol: Protocol::Socks,
+        address: "127.0.0.1".into(),
+        port,
+        group: node.group.clone(),
+        ..Default::default()
+    }
+}
+
 /// 链式转换：juicity 节点替换为指向本地 juicity-client 的 socks 节点，
 /// 其余节点原样。返回（转换后节点列表，与原列表同序同长；
 /// juicity 原节点与其链式端口的配对，供守护拉起客户端）。
@@ -79,15 +93,7 @@ pub fn chain_transform(nodes: &[Node], ports: &Ports) -> (Vec<Node>, Vec<(Node, 
             let port = chain_ports[idx];
             idx += 1;
             pairs.push((n.clone(), port));
-            out.push(Node {
-                name: n.name.clone(),
-                mgroup: n.mgroup.clone(),
-                protocol: Protocol::Socks,
-                address: "127.0.0.1".into(),
-                port,
-                group: n.group.clone(),
-                ..Default::default()
-            });
+            out.push(chained_socks_node(n, port));
         } else {
             out.push(n.clone());
         }

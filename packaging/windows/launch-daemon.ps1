@@ -3,32 +3,60 @@
 # 同为 SYSTEM 身份：USERPROFILE 指向系统账户 profile，数据目录与 HKCU 系统代理
 # 全错位（页面像数据丢失）。所以 SYSTEM 身份时必须经 HapFQLaunch 任务
 # （交互用户、最低权限）在用户会话拉起；普通用户/管理员身份则直接拉起。
+# 安装链硬化（2.6.0）：拉起后按 VERSION 校验新守护真起来（60s 窗口、最多 3 次
+# 触发重试），每轮结果写 %ProgramData%\HapFQ\install-launch.log；
+# 最终未起来以退出码 1 明示失败，不再触发完就报成功。
 $ErrorActionPreference = 'SilentlyContinue'
 $app = Split-Path -Parent $MyInvocation.MyCommand.Path
 $vbs = Join-Path $app 'run-hidden.vbs'
-$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$isSystem = ($me.User.Value -eq 'S-1-5-18')
-if (-not $isSystem) {
-  Start-Process wscript.exe -ArgumentList ('"' + $vbs + '"')
-  exit 0
+$logDir = Join-Path $env:ProgramData 'HapFQ'
+$logFile = Join-Path $logDir 'install-launch.log'
+
+function Write-LaunchLog($msg) {
+  try {
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    Add-Content -Path $logFile -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg) -Encoding UTF8
+  } catch {}
 }
-# SYSTEM：触发用户会话任务；任务缺失或触发失败时现场建任务再触发
-schtasks /Run /TN HapFQLaunch | Out-Null
-if ($LASTEXITCODE -eq 0) { exit 0 }
-$owner = $null
-$exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
-if ($exp) {
-  $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner
-  if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
+
+function Get-DaemonVersion {
+  # curl.exe 优先并绕系统代理（安装期系统代理可能指向死端口）；无 curl 回退 Invoke-WebRequest
+  $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+  if ($curl) {
+    $out = & curl.exe --noproxy '*' -s --max-time 2 'http://127.0.0.1:2017/api/version' 2>$null
+    if ($out) { return ($out -join '') }
+    return $null
+  }
+  try {
+    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:2017/api/version' -UseBasicParsing -TimeoutSec 2
+    return $r.Content
+  } catch { return $null }
 }
-if (-not $owner) { exit 1 }
-$dir = Join-Path $env:ProgramData 'HapFQ'
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-$wEsc = [System.Security.SecurityElement]::Escape($wscript)
-$vEsc = [System.Security.SecurityElement]::Escape($vbs)
-$uEsc = [System.Security.SecurityElement]::Escape($owner)
-$xml = @"
+
+function Invoke-DaemonTrigger {
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+  $isSystem = ($me.User.Value -eq 'S-1-5-18')
+  if (-not $isSystem) {
+    Start-Process wscript.exe -ArgumentList ('"' + $vbs + '"')
+    return $true
+  }
+  # SYSTEM：触发用户会话任务；任务缺失或触发失败时现场建任务再触发
+  schtasks /Run /TN HapFQLaunch | Out-Null
+  if ($LASTEXITCODE -eq 0) { return $true }
+  $owner = $null
+  $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+  if ($exp) {
+    $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner
+    if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
+  }
+  if (-not $owner) { return $false }
+  $dir = Join-Path $env:ProgramData 'HapFQ'
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+  $wEsc = [System.Security.SecurityElement]::Escape($wscript)
+  $vEsc = [System.Security.SecurityElement]::Escape($vbs)
+  $uEsc = [System.Security.SecurityElement]::Escape($owner)
+  $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>
@@ -38,9 +66,34 @@ $xml = @"
 <Actions Context="Author"><Exec><Command>$wEsc</Command><Arguments>"$vEsc"</Arguments></Exec></Actions>
 </Task>
 "@
-Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $xml -Encoding Unicode
-schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null
-if ($LASTEXITCODE -ne 0) { exit 1 }
-schtasks /Run /TN HapFQLaunch | Out-Null
-if ($LASTEXITCODE -eq 0) { exit 0 }
+  Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $xml -Encoding Unicode
+  schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null
+  if ($LASTEXITCODE -ne 0) { return $false }
+  schtasks /Run /TN HapFQLaunch | Out-Null
+  return ($LASTEXITCODE -eq 0)
+}
+
+$expected = ''
+try { $expected = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim() } catch {}
+Write-LaunchLog "launch-daemon start (expected version: $expected)"
+$triggers = 0
+$deadline = (Get-Date).AddSeconds(60)
+$nextTrigger = Get-Date
+while ((Get-Date) -lt $deadline) {
+  if ((Get-Date) -ge $nextTrigger -and $triggers -lt 3) {
+    $triggers++
+    $ok = Invoke-DaemonTrigger
+    Write-LaunchLog "trigger $triggers result: $ok"
+    $nextTrigger = (Get-Date).AddSeconds(20)
+  }
+  $resp = Get-DaemonVersion
+  if ($resp) {
+    if ($expected -eq '' -or $resp.Contains('"version":"' + $expected + '"')) {
+      Write-LaunchLog "daemon $expected up (triggers: $triggers)"
+      exit 0
+    }
+  }
+  Start-Sleep -Seconds 1
+}
+Write-LaunchLog "FAIL: daemon $expected not up after 60s (triggers: $triggers)"
 exit 1

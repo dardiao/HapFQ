@@ -33,6 +33,15 @@ pub struct Subscription {
     pub status: String,
     #[serde(default)]
     pub info: String,
+    /// subscription-userinfo 解析结果（2.4.0 起；旧数据为全 None）
+    #[serde(default)]
+    pub userinfo: crate::subscription::SubUserInfo,
+    /// profile-title 头（已解码；订阅显示名在用户未改名时优先用它）
+    #[serde(default)]
+    pub profile_title: String,
+    /// profile-web-page-url 头（机场官网，http/https 才存）
+    #[serde(default)]
+    pub profile_url: String,
     #[serde(default)]
     pub auto_select: bool,
     /// 上次成功更新时间（unix 秒），0 = 从未更新
@@ -96,6 +105,9 @@ pub struct State {
     /// locator -> "123ms" / "timeout"（真测速：经节点 HTTP 请求延迟）
     #[serde(default)]
     pub http_latencies: HashMap<String, String>,
+    /// 流媒体解锁检测缓存：节点 identity_key -> 结果（2.4.0 起）
+    #[serde(default)]
+    pub unlock_results: HashMap<String, crate::unlock::UnlockResult>,
     /// macOS 系统代理是否由本守护进程打开（stop_core 时据此自动关闭，避免核心停了全机断网）
     #[serde(default)]
     pub sys_proxy_on: bool,
@@ -106,6 +118,9 @@ pub struct State {
     /// token 签发顺序（旧->新）：淘汰按此删最旧，HashMap 本身无序
     #[serde(default)]
     pub token_order: Vec<String>,
+    /// 登录会话元数据（2.6.4）：token 哈希 -> UA/IP/登录与活跃时间，供会话管理列表
+    #[serde(default)]
+    pub session_meta: HashMap<String, crate::session::SessionMeta>,
     /// TUN 透明代理开关（持久化；开启时核心经特权 helper 以 root 运行 sing-box TUN）
     #[serde(default)]
     pub tun_enabled: bool,
@@ -116,6 +131,13 @@ pub struct State {
     /// 系统代理模式："global"（socks 全局）| "rule"（http 规则口）
     #[serde(default)]
     pub sys_proxy_mode: String,
+    /// 规则集订阅（2.5.0）：远程规则集列表，文件落在数据目录 rulesets/
+    #[serde(default)]
+    pub rulesets: Vec<crate::ruleset::RulesetSub>,
+    /// 自动组前置节点（2.5.0）：auto locator（auto:sub:N / auto:grp:N）-> 前置引用
+    /// （编码同 Node.dialer）。节点前置存 Node.dialer 本身，随订阅更新按身份续上。
+    #[serde(default)]
+    pub auto_dialers: HashMap<String, String>,
 }
 
 fn default_manual_group_name() -> String {
@@ -255,6 +277,22 @@ impl State {
             g.members = g.members.iter().filter_map(|m| remap(m)).collect();
             if let Some(p) = &g.pinned {
                 g.pinned = remap(p);
+            }
+        }
+        // 自动组前置（2.5.0）：键是 auto locator、值是前置引用，
+        // auto:sub 引用按订阅地址跟随新下标；指向已删订阅的键/值清除
+        // （node: 身份引用不受编号移位影响，原样保留）
+        let remap_dialer = |v: &str| -> Option<String> {
+            if v.starts_with("auto:") {
+                remap(v)
+            } else {
+                Some(v.to_string())
+            }
+        };
+        let old_dialers = std::mem::take(&mut self.auto_dialers);
+        for (k, v) in old_dialers {
+            if let (Some(nk), Some(nv)) = (remap(&k), remap_dialer(&v)) {
+                self.auto_dialers.insert(nk, nv);
             }
         }
     }
@@ -408,6 +446,59 @@ impl State {
         (removed, kept_n)
     }
 
+    /// 清理超时节点的计划：真测速（http_latencies）为 timeout 的订阅节点为候选；
+    /// 手动节点不删、未测速（无记录）不算超时不删；protected_identities 内的
+    /// 节点（当前连接节点、自动组当前出口等，由调用方算好）计入 protected 不删。
+    /// 返回 (超时总数, 受保护数, 待删 locator 列表)。
+    pub fn timeout_cleanup_plan(&self, protected_identities: &std::collections::HashSet<String>) -> (usize, usize, Vec<String>) {
+        let mut total = 0usize;
+        let mut protected = 0usize;
+        let mut removable: Vec<String> = Vec::new();
+        for (si, sub) in self.subscriptions.iter().enumerate() {
+            for (ni, n) in sub.servers.iter().enumerate() {
+                let loc = format!("sub:{}:{}", si + 1, ni + 1);
+                if self.http_latencies.get(&loc).map(|v| v == "timeout").unwrap_or(false) {
+                    total += 1;
+                    if protected_identities.contains(&n.identity_key()) {
+                        protected += 1;
+                    } else {
+                        removable.push(loc);
+                    }
+                }
+            }
+        }
+        (total, protected, removable)
+    }
+
+    /// 执行清理超时节点：逐订阅按 remap 移除候选，延迟与连接/outbound 引用
+    /// 经 replace_subscription_servers 同步重映射。返回 (删除数, 受保护数)。
+    /// protected_identities 语义同 timeout_cleanup_plan；执行前重算计划，
+    /// 避免预览与执行之间状态漂移误删（计划内的身份复核在逐节点时完成）。
+    pub fn apply_timeout_cleanup(&mut self, protected_identities: &std::collections::HashSet<String>) -> (usize, usize) {
+        let (_, protected, _) = self.timeout_cleanup_plan(protected_identities);
+        let mut removed = 0usize;
+        for si in 0..self.subscriptions.len() {
+            let mut remap: Vec<Option<usize>> = Vec::with_capacity(self.subscriptions[si].servers.len());
+            let mut kept: Vec<Node> = Vec::new();
+            for (ni, n) in self.subscriptions[si].servers.iter().enumerate() {
+                let loc = format!("sub:{}:{}", si + 1, ni + 1);
+                let is_timeout = self.http_latencies.get(&loc).map(|v| v == "timeout").unwrap_or(false);
+                if is_timeout && !protected_identities.contains(&n.identity_key()) {
+                    remap.push(None);
+                } else {
+                    remap.push(Some(kept.len()));
+                    kept.push(n.clone());
+                }
+            }
+            let rm = self.subscriptions[si].servers.len() - kept.len();
+            if rm > 0 {
+                removed += rm;
+                self.replace_subscription_servers(si, kept, &remap);
+            }
+        }
+        (removed, protected)
+    }
+
     pub fn connected_node(&self) -> Option<Node> {
         self.connected.as_deref().and_then(|l| self.resolve(l).ok())
     }
@@ -498,6 +589,56 @@ impl State {
         }
     }
 
+    /// 托盘节点列表（2.6.0）：自动组（有候选的才列）在前，节点按延迟排序取前 limit。
+    /// exit_identity 为自动组当前出口的节点身份（守护推断后传入，标 is_exit）；
+    /// current 标记当前连接实体（自动组或单节点 locator 与 connected 相等）。
+    pub fn tray_node_list(&self, exit_identity: Option<&str>, limit: usize) -> crate::tray::TrayNodeList {
+        let connected = self.connected.as_deref().unwrap_or("");
+        let mut autos: Vec<crate::tray::TrayAutoEntry> = Vec::new();
+        let mut auto_locs: Vec<String> = (0..=self.manual_groups.len()).map(|i| format!("auto:grp:{i}")).collect();
+        auto_locs.extend((1..=self.subscriptions.len()).map(|i| format!("auto:sub:{i}")));
+        for loc in auto_locs {
+            let cands = self.auto_candidates(&loc);
+            if cands.is_empty() {
+                continue;
+            }
+            if let Some(label) = self.auto_label(&loc) {
+                autos.push(crate::tray::TrayAutoEntry { current: connected == loc, locator: loc, label, candidates: cands.len() });
+            }
+        }
+        let mut ranked: Vec<(u32, usize, crate::tray::TrayNodeEntry)> = Vec::new();
+        let mut idx = 0usize;
+        let mut push_node = |loc: String, n: &Node, ranked: &mut Vec<(u32, usize, crate::tray::TrayNodeEntry)>| {
+            let http = self.http_latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
+            let tcp = self.latencies.get(&loc).map(|v| v.as_str()).unwrap_or("");
+            if let Some(score) = crate::tray::latency_score(http, tcp, idx) {
+                ranked.push((
+                    score,
+                    idx,
+                    crate::tray::TrayNodeEntry {
+                        current: connected == loc,
+                        is_exit: exit_identity.map(|e| e == n.identity_key()).unwrap_or(false),
+                        delay_ms: crate::tray::parse_latency_ms(http, tcp),
+                        locator: loc,
+                        name: n.name.clone(),
+                    },
+                ));
+            }
+            idx += 1;
+        };
+        for (i, n) in self.servers.iter().enumerate() {
+            push_node(format!("server:{}", i + 1), n, &mut ranked);
+        }
+        for (si, sub) in self.subscriptions.iter().enumerate() {
+            for (i, n) in sub.servers.iter().enumerate() {
+                push_node(format!("sub:{}:{}", si + 1, i + 1), n, &mut ranked);
+            }
+        }
+        ranked.sort_by_key(|(score, i, _)| (*score, *i));
+        let nodes = ranked.into_iter().take(limit).map(|(_, _, e)| e).collect();
+        crate::tray::TrayNodeList { autos, nodes }
+    }
+
     /// 手动分组操作：create / rename(index 0=默认组) / delete(节点回默认组) / move(手动节点换组)
     pub fn group_op(&mut self, action: &str, index: usize, name: &str, locator: &str, group: &str) -> Result<(), String> {
         let valid_name = |n: &str| -> Result<String, String> {
@@ -548,6 +689,21 @@ impl State {
                         srv.mgroup.clear();
                     }
                 }
+                // 分组下标移位：auto:grp:N（N>index）整体前移一位，指向被删组的清除。
+                // 只处理自动组前置的键与值（connected 的 grp 引用维持既有行为）
+                let remap_grp = |s: &str| -> Option<String> {
+                    match s.strip_prefix("auto:grp:").and_then(|n| n.parse::<usize>().ok()) {
+                        Some(n) if n == index => None,
+                        Some(n) if n > index => Some(format!("auto:grp:{}", n - 1)),
+                        _ => Some(s.to_string()),
+                    }
+                };
+                let old_dialers = std::mem::take(&mut self.auto_dialers);
+                for (k, v) in old_dialers {
+                    if let (Some(nk), Some(nv)) = (remap_grp(&k), remap_grp(&v)) {
+                        self.auto_dialers.insert(nk, nv);
+                    }
+                }
                 Ok(())
             }
             "move" => {
@@ -575,6 +731,17 @@ impl State {
                 .enumerate()
                 .map(|(i, n)| {
                     let loc = prefix(i + 1);
+                    let unlock = self.unlock_results.get(&n.identity_key()).map(|u| u.to_json());
+                    // 前置链路（2.5.0）：dialer 引用 + 前置显示名 + 链路文案 + 缺失标记
+                    let dialer_key = crate::chain::parse_dialer_ref(&n.dialer);
+                    let (dialer_name, dialer_missing, chain) = match &dialer_key {
+                        Some(k) => (
+                            crate::chain::entity_label(self, k),
+                            crate::chain::dialer_missing(self, &n.dialer),
+                            crate::chain::chain_display_from_state(self, &crate::chain::node_entity_key(n)),
+                        ),
+                        None => (String::new(), false, String::new()),
+                    };
                     serde_json::json!({
                         "name": n.name,
                         "address": format!("{}:{}", n.address, n.port),
@@ -586,6 +753,11 @@ impl State {
                         "httpLatency": self.http_latencies.get(&loc).cloned().unwrap_or_default(),
                         "locator": loc,
                         "group": n.mgroup,
+                        "unlock": unlock,
+                        "dialer": n.dialer,
+                        "dialerName": dialer_name,
+                        "dialerMissing": dialer_missing,
+                        "chain": chain,
                     })
                 })
                 .collect()
@@ -597,10 +769,28 @@ impl State {
             .enumerate()
             .map(|(si, s)| {
                 let host = url::Url::parse(&s.address).map(|u| u.host_str().unwrap_or("").to_string()).unwrap_or_default();
+                // 显示名：用户改名优先，其次 profile-title，最后 host/默认名
+                let display_name = if !s.remarks.is_empty() {
+                    s.remarks.clone()
+                } else if !s.profile_title.is_empty() {
+                    s.profile_title.clone()
+                } else if !host.is_empty() {
+                    host.clone()
+                } else {
+                    format!("订阅 {}", si + 1)
+                };
+                let ui = &s.userinfo;
+                let userinfo = if ui.upload.is_none() && ui.download.is_none() && ui.total.is_none() && ui.expire.is_none() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({"upload": ui.upload, "download": ui.download, "total": ui.total, "expire": ui.expire,
+                        "used": ui.used(), "remaining": ui.remaining()})
+                };
                 serde_json::json!({
                     "host": host, "address": s.address,
                     "remarks": s.remarks, "status": s.status, "info": s.info, "autoSelect": s.auto_select, "updatedAt": s.updated_at,
                     "filterInclude": s.filter_include, "filterExclude": s.filter_exclude,
+                    "userinfo": userinfo, "profileTitle": s.profile_title, "profileUrl": s.profile_url, "displayName": display_name,
                     "servers": server_json(&s.servers, &|i| format!("sub:{}:{}", si + 1, i)),
                 })
             })
@@ -617,7 +807,33 @@ impl State {
                 vec![v]
             })
             .unwrap_or_default();
-        serde_json::json!({"servers": servers, "subscriptions": subscriptions, "connectedServer": connected, "running": running, "manualGroupName": self.manual_group_name, "manualGroups": self.manual_groups})
+        // 规则集订阅与自动组前置（2.5.0）：规则页与自动组前置入口渲染用
+        let rulesets: Vec<serde_json::Value> = self
+            .rulesets
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "name": r.name, "url": r.url, "intervalHours": r.interval_hours,
+                    "format": r.format, "updatedAt": r.updated_at,
+                    "entryCount": r.entry_count, "lastError": r.last_error,
+                })
+            })
+            .collect();
+        let mut auto_dialers = serde_json::Map::new();
+        for (k, v) in &self.auto_dialers {
+            if let Some(dk) = crate::chain::parse_dialer_ref(v) {
+                auto_dialers.insert(
+                    k.clone(),
+                    serde_json::json!({
+                        "dialer": v,
+                        "dialerName": crate::chain::entity_label(self, &dk),
+                        "dialerMissing": crate::chain::dialer_missing(self, v),
+                        "chain": crate::chain::chain_display_from_state(self, k),
+                    }),
+                );
+            }
+        }
+        serde_json::json!({"servers": servers, "subscriptions": subscriptions, "connectedServer": connected, "running": running, "manualGroupName": self.manual_group_name, "manualGroups": self.manual_groups, "rulesets": rulesets, "autoDialers": auto_dialers})
     }
 }
 
@@ -1206,6 +1422,43 @@ mod tests {
     }
 
     #[test]
+    fn tray_node_list_ranking_and_marks() {
+        let mk = |name: &str, addr: &str| Node { name: name.into(), protocol: crate::node::Protocol::Vless, address: addr.into(), port: 443, credential: "u1".into(), network: "ws".into(), ..Default::default() };
+        let mut st = State::new();
+        st.servers.push(mk("手动慢", "m.com"));
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("慢", "a.com"), mk("快", "b.com"), mk("死", "c.com"), mk("未测", "d.com")],
+            ..Default::default()
+        });
+        st.http_latencies.insert("server:1".into(), "800ms".into());
+        st.http_latencies.insert("sub:1:1".into(), "300ms".into());
+        st.http_latencies.insert("sub:1:2".into(), "50ms".into());
+        st.http_latencies.insert("sub:1:3".into(), "timeout".into());
+        st.latencies.insert("sub:1:3".into(), "timeout".into());
+        st.connected = Some("auto:sub:1".into());
+        let exit_id = st.subscriptions[0].servers[1].identity_key();
+        let list = st.tray_node_list(Some(&exit_id), 10);
+        // 自动组：订阅组有候选且为当前连接；手动组有候选（手动慢）也列出
+        assert!(list.autos.iter().any(|a| a.locator == "auto:sub:1" && a.current), "当前自动组打勾");
+        assert!(list.autos.iter().any(|a| a.locator == "auto:grp:0" && !a.current));
+        // 节点排序：真测速升序，死节点剔除，未测速最后
+        let names: Vec<&str> = list.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["快", "慢", "手动慢", "未测"]);
+        assert_eq!(list.nodes[0].delay_ms, Some(50));
+        assert!(list.nodes[0].is_exit, "出口节点标记");
+        assert!(!list.nodes[0].current, "连的是自动组，单节点不打勾");
+        assert_eq!(list.nodes[3].delay_ms, None);
+        // limit 生效
+        assert_eq!(st.tray_node_list(None, 2).nodes.len(), 2);
+        // 单节点连接时 current 标记落在节点上
+        st.connected = Some("sub:1:1".into());
+        let list = st.tray_node_list(None, 10);
+        assert!(list.nodes.iter().find(|n| n.name == "慢").unwrap().current);
+        assert!(list.autos.iter().all(|a| !a.current));
+    }
+
+    #[test]
     fn auto_candidates_family_majority_vote() {
         // 最快是孤例 hysteria2，其后 9 个 vless -> 选 Xray 家族，候选为 vless 前 10（即 9 个）
         let mut st = State::new();
@@ -1268,6 +1521,89 @@ mod tests {
         // touch 带过滤字段
         let t = st.touch(false);
         assert_eq!(t["subscriptions"][0]["filterInclude"], "");
+    }
+
+    #[test]
+    fn timeout_cleanup_plan_and_apply() {
+        let mut st = State::new();
+        let mk = |name: &str, addr: &str| Node { name: name.into(), protocol: Protocol::Vless, address: addr.into(), port: 443, credential: "u1".into(), network: "ws".into(), ..Default::default() };
+        st.subscriptions.push(Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![mk("死1", "a.com"), mk("活", "b.com"), mk("死2", "c.com"), mk("未测", "d.com"), mk("死但连接中", "e.com")],
+            ..Default::default()
+        });
+        st.servers.push(mk("手动死", "m.com"));
+        st.http_latencies.insert("sub:1:1".into(), "timeout".into());
+        st.http_latencies.insert("sub:1:2".into(), "80ms".into());
+        st.http_latencies.insert("sub:1:3".into(), "timeout".into());
+        st.http_latencies.insert("sub:1:5".into(), "timeout".into());
+        st.http_latencies.insert("server:1".into(), "timeout".into()); // 手动节点不删
+        st.latencies.insert("sub:1:2".into(), "10ms".into());
+        st.connected = Some("sub:1:5".into());
+        st.outbounds[0].members = vec!["sub:1:1".into(), "sub:1:2".into()];
+        // 保护：连接节点 sub:1:5 的身份
+        let protected: std::collections::HashSet<String> = [st.subscriptions[0].servers[4].identity_key()].into_iter().collect();
+        let (total, prot, removable) = st.timeout_cleanup_plan(&protected);
+        assert_eq!(total, 3, "只统计订阅节点");
+        assert_eq!(prot, 1);
+        assert_eq!(removable, vec!["sub:1:1".to_string(), "sub:1:3".to_string()]);
+        let (removed, prot) = st.apply_timeout_cleanup(&protected);
+        assert_eq!((removed, prot), (2, 1));
+        let names: Vec<&str> = st.subscriptions[0].servers.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["活", "未测", "死但连接中"]);
+        // 连接重映射到新下标；成员里被删的剔除、保留的重映射
+        assert_eq!(st.connected.as_deref(), Some("sub:1:3"));
+        assert_eq!(st.outbounds[0].members, vec!["sub:1:1".to_string()]);
+        // 延迟同步：活节点延迟跟到新 locator；被删节点的延迟清除
+        assert_eq!(st.http_latencies.get("sub:1:1").map(|s| s.as_str()), Some("80ms"));
+        assert_eq!(st.latencies.get("sub:1:1").map(|s| s.as_str()), Some("10ms"));
+        assert_eq!(st.http_latencies.get("sub:1:3").map(|s| s.as_str()), Some("timeout"), "受保护节点保留其超时记录");
+        assert_eq!(st.http_latencies.get("server:1").map(|s| s.as_str()), Some("timeout"), "手动节点不动");
+        // 再清理：只剩受保护的超时节点
+        let (removed, prot) = st.apply_timeout_cleanup(&protected);
+        assert_eq!((removed, prot), (0, 1));
+    }
+
+    #[test]
+    fn touch_subscription_userinfo_and_unlock() {
+        let mut st = State::new();
+        let mk = |name: &str, addr: &str| Node { name: name.into(), protocol: Protocol::Vless, address: addr.into(), port: 443, credential: "u1".into(), network: "ws".into(), ..Default::default() };
+        let mut sub = Subscription {
+            address: "https://panel.example.com/sub?token=x".into(),
+            servers: vec![mk("A", "a.com")],
+            ..Default::default()
+        };
+        sub.userinfo = crate::subscription::SubUserInfo { upload: Some(100), download: Some(200), total: Some(1000), expire: Some(1893456000) };
+        sub.profile_title = "我的机场".into();
+        sub.profile_url = "https://panel.example.com/".into();
+        st.subscriptions.push(sub);
+        st.unlock_results.insert(
+            st.subscriptions[0].servers[0].identity_key(),
+            crate::unlock::UnlockResult {
+                checked_at: 123,
+                netflix: crate::unlock::ServiceUnlock { state: "ok".into(), region: "US".into(), detail: String::new() },
+                disney: crate::unlock::ServiceUnlock { state: "blocked".into(), region: String::new(), detail: "x".into() },
+                chatgpt: crate::unlock::ServiceUnlock { state: "ok".into(), region: "JP".into(), detail: String::new() },
+                youtube: crate::unlock::ServiceUnlock { state: "error".into(), region: String::new(), detail: "x".into() },
+            },
+        );
+        let t = st.touch(false);
+        let s = &t["subscriptions"][0];
+        assert_eq!(s["displayName"], "我的机场", "未改名时 profile-title 优先于 host");
+        assert_eq!(s["userinfo"]["used"], 300);
+        assert_eq!(s["userinfo"]["remaining"], 700);
+        assert_eq!(s["userinfo"]["expire"], 1893456000);
+        assert_eq!(s["profileUrl"], "https://panel.example.com/");
+        let u = &s["servers"][0]["unlock"];
+        assert_eq!(u["checkedAt"], 123);
+        assert_eq!(u["netflix"]["region"], "US");
+        assert_eq!(u["disney"]["state"], "blocked");
+        // 无 userinfo 的订阅：userinfo 为 null、displayName 回退 host
+        st.subscriptions.push(Subscription { address: "https://other.example.com/s".into(), servers: vec![], ..Default::default() });
+        let t = st.touch(false);
+        assert!(t["subscriptions"][1]["userinfo"].is_null());
+        assert_eq!(t["subscriptions"][1]["displayName"], "other.example.com");
+        assert!(t["subscriptions"][1]["servers"].as_array().unwrap().is_empty());
     }
 
     #[test]

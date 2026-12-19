@@ -125,6 +125,10 @@ pub struct Setting {
     /// 自动升级：true 时守护发现新版自动后台下载校验，下载完成后等用户点
     /// 「重启并安装」才安装（默认 false，手动点「立即更新」）。
     pub auto_update_download: bool,
+    /// 菜单栏/托盘快捷控制（2.6.0）：true（默认）守护拉起托盘进程常驻
+    /// 菜单栏（macOS）/系统托盘（Windows），可快速开关核心/TUN/系统代理、
+    /// 切换节点；false 时守护终止托盘进程。托盘菜单「退出托盘」即关此开关。
+    pub tray_enabled: bool,
 }
 
 impl Setting {
@@ -291,6 +295,7 @@ impl Default for Setting {
             app_proxy_username: String::new(),
             app_proxy_password: String::new(),
             auto_update_download: false,
+            tray_enabled: true,
         }
     }
 }
@@ -324,6 +329,11 @@ mod tests {
         assert_eq!(v["githubMirror"], "");
         assert_eq!(v["appProxyMode"], "auto");
         assert_eq!(v["autoUpdateDownload"], false);
+        // 2.6.0 托盘开关：旧 JSON 缺失时默认开（装包即有菜单栏图标）
+        assert!(s.tray_enabled);
+        assert_eq!(v["trayEnabled"], true);
+        let s2: Setting = serde_json::from_str(r#"{"trayEnabled":false}"#).unwrap();
+        assert!(!s2.tray_enabled);
     }
 
     #[test]

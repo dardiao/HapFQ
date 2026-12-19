@@ -3,9 +3,11 @@
 //! 规则口走自定义规则（或 pacMode 预设），全局口直达 proxy。
 //! 协议握手不在这里实现：生成配置后拉起外部 Xray 子进程。
 
+use crate::chain::{ChainContext, Family, GenCtx};
 use crate::node::{normalize_network, Node, Protocol};
-use crate::rules::{pac_uses_rules_text, parse_rules, preset_rules, rules_to_xray_rules, ExtOutbound, Rules};
+use crate::rules::{effective_rules_from, rules_to_xray_rules, ExtOutbound, Rules};
 use crate::setting::{Ports, Setting, XRAY_API_PORT};
+use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
@@ -194,19 +196,99 @@ fn sniffing(setting: &Setting) -> Value {
     json!({"enabled": !dest.is_empty(), "destOverride": dest, "routeOnly": setting.route_only})
 }
 
-/// 生成规则是否取 rules_text 解析结果：自定义与 GFWList（下载清单写在 rules_text 里）。
-/// GFWList 模式下 rules_text 无任何规则条目时回退预设（旧状态未下载过清单时
-/// rules_text 可能为空，生成空规则会让全部流量落到默认出口）。
-fn use_rules_text(setting: &Setting, custom_rules: &Rules) -> bool {
-    pac_uses_rules_text(&setting.pac_mode)
-        && !(setting.pac_mode == "gfwlist" && custom_rules.rules.is_empty())
+/// 生效规则的 Xray 翻译：规则来源判定与连接页规则求值共用
+/// rules::effective_rules_from（rules_text 适用取其解析结果，否则取预设），保证同源。
+/// ruleset 规则不可展开/超上限时部分展开或跳过该规则（永不阻断启动），
+/// 原因由 rules::xray_ruleset_warnings 汇总给守护日志与页面警告。
+fn effective_xray_rules(setting: &Setting, custom_rules: &Rules, ctx: &GenCtx) -> Result<Vec<Value>> {
+    Ok(rules_to_xray_rules(&effective_rules_from(&setting.pac_mode, custom_rules), ctx.rulesets))
 }
 
-/// 非自定义模式的预设规则：直接用 rules::preset_rules 的文本生成，
-/// 与页面上展示/可编辑的预设文本保持同一语义（whitelist/blacklist/gfwlist/global）。
-fn preset_xray_rules(setting: &Setting) -> Vec<Value> {
-    let text = preset_rules(&setting.pac_mode).unwrap_or_else(|| preset_rules("whitelist").unwrap());
-    parse_rules(&text).map(|r| rules_to_xray_rules(&r)).unwrap_or_default()
+/// 给 outbound 设置 dialerProxy（链式代理）：合并进已有 sockopt 不覆盖其他键；
+/// 无 streamSettings 时补建 tcp（WireGuard 的 sockopt.dialerProxy 经真核心
+/// run -test 验证可用）。
+fn set_dialer_proxy(ob: &mut Value, dialer_tag: &str) {
+    if ob.get("streamSettings").is_none() {
+        ob["streamSettings"] = json!({"network": "tcp"});
+    }
+    if let Some(ss) = ob["streamSettings"].as_object_mut() {
+        let sockopt = ss.entry("sockopt".to_string()).or_insert_with(|| json!({}));
+        if let Some(so) = sockopt.as_object_mut() {
+            so.insert("dialerProxy".to_string(), json!(dialer_tag));
+        }
+    }
+}
+
+/// 链式实体构建器（Xray）：递归把实体图生成 outbounds + balancers。
+/// 同家族前置内联（dialerProxy 指向前置 tag/balancer tag），跨家族前置
+/// 生成指向 provider 本地 SOCKS 的 socks outbound。主实体先入列，
+/// 保证 outbounds[0] 仍是主出口（Xray 未命中路由走第一个 outbound）。
+struct XrayBuild<'a> {
+    ctx: &'a ChainContext,
+    setting: &'a Setting,
+    outbounds: Vec<Value>,
+    balancers: Vec<Value>,
+    selectors: Vec<String>,
+    memo: HashMap<String, String>,
+    counter: usize,
+}
+
+impl<'a> XrayBuild<'a> {
+    fn fresh_tag(&mut self) -> String {
+        self.counter += 1;
+        format!("chain{}", self.counter)
+    }
+
+    fn build_entity(&mut self, key: &str, tag: &str) -> Result<String> {
+        if let Some(t) = self.memo.get(key) {
+            return Ok(t.clone());
+        }
+        if let Some(port) = self.ctx.provider_port(key, Family::Xray) {
+            self.outbounds.push(json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": port}]}}));
+            self.memo.insert(key.to_string(), tag.to_string());
+            return Ok(tag.to_string());
+        }
+        let entity = self.ctx.graph.entities.get(key).cloned().ok_or_else(|| anyhow!("链式实体不存在: {key}"))?;
+        if entity.is_auto {
+            let prefix = if tag == "proxy" { "proxy-".to_string() } else { format!("{tag}p") };
+            let mut first_tag = String::new();
+            for (i, (node, dialer)) in entity.nodes.iter().zip(entity.node_dialers.iter()).enumerate() {
+                let ct = format!("{prefix}{}", i + 1);
+                if i == 0 {
+                    first_tag = ct.clone();
+                }
+                self.build_node(node, &ct, dialer.as_deref())?;
+            }
+            self.balancers.push(json!({
+                "tag": tag,
+                "selector": [prefix.clone()],
+                "strategy": {"type": self.setting.normalized_auto_strategy()},
+                "fallbackTag": first_tag
+            }));
+            self.selectors.push(prefix);
+        } else {
+            self.build_node(&entity.nodes[0], tag, entity.dialer.as_deref())?;
+        }
+        self.memo.insert(key.to_string(), tag.to_string());
+        Ok(tag.to_string())
+    }
+
+    fn build_node(&mut self, node: &Node, tag: &str, dialer: Option<&str>) -> Result<()> {
+        let mut ob = outbound_json(node, tag)?;
+        apply_proxy_options(&mut ob, self.setting);
+        // 先定前置 tag 并入列本 outbound（保主出口在 outbounds[0]），再递归建前置
+        let dialer_tag = dialer.map(|dk| self.memo.get(dk).cloned().unwrap_or_else(|| self.fresh_tag()));
+        if let Some(dt) = &dialer_tag {
+            set_dialer_proxy(&mut ob, dt);
+        }
+        self.outbounds.push(ob);
+        if let (Some(dk), Some(dt)) = (dialer, dialer_tag) {
+            if !self.memo.contains_key(dk) {
+                self.build_entity(dk, &dt)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// custom DNS 条目是否可写进 Xray dns.servers：DoH URL、IP、IP:端口或主机名。
@@ -298,79 +380,55 @@ fn dns_route_rules(setting: &Setting, auto: bool) -> Vec<Value> {
 }
 
 pub fn generate_xray(node: &Node, setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
-    let mut proxy_ob = outbound_json(node, "proxy")?;
-    apply_proxy_options(&mut proxy_ob, setting);
-    let mut outbounds = vec![
-        proxy_ob,
-        // Xray 26.11.9 的 freedom 默认 finalRules 会黑洞私有/回环目标，与白名单「private 直连」语义冲突；
-        // 显式 allow-all 恢复直连本意（本机代理客户端的 direct 出口本就该能达局域网）
-        json!({"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}),
-        json!({"tag":"block","protocol":"blackhole"}),
-    ];
-    for ext in ext_outbounds {
-        let mut server = json!({"address": ext.address, "port": ext.port});
-        if !ext.user.is_empty() {
-            server["users"] = json!([{"user": ext.user, "pass": ext.pass}]);
-        }
-        outbounds.push(json!({"tag": ext.name, "protocol": ext.protocol, "settings": {"servers":[server]}}));
-    }
-
-    // 全局口（socks/http）直达 proxy；规则口走 rules_text（自定义/GFWList）/ 预设
-    let mut rules = vec![json!({"type":"field","outboundTag":"proxy","inboundTag":["socks","http"]})];
-    if use_rules_text(setting, custom_rules) {
-        rules.extend(rules_to_xray_rules(custom_rules));
-    } else {
-        rules.extend(preset_xray_rules(setting));
-    }
-    // 代理服务器自身直连，避免回环
-    if node.address.parse::<std::net::IpAddr>().is_ok() {
-        rules.insert(0, json!({"type":"field","outboundTag":"direct","ip":[node.address.clone()]}));
-    } else {
-        rules.insert(0, json!({"type":"field","outboundTag":"direct","domain":[format!("full:{}", node.address)]}));
-    }
-    // remote DNS 路由紧随节点直连之后、其余规则之前（DoH 走 proxy 不被分流规则改道）
-    for (i, r) in dns_route_rules(setting, false).into_iter().enumerate() {
-        rules.insert(1 + i, r);
-    }
-    // StatsService api 入站流量必须直达 api outbound，放最前
-    rules.insert(0, api_route_rule());
-
-    let sn = sniffing(setting);
-    let (stats, api, policy) = stats_blocks();
-    let mut cfg = json!({
-        "log": {"loglevel": setting.log_level},
-        "stats": stats,
-        "api": api,
-        "policy": policy,
-        "inbounds": [
-            {"tag":"socks","port":ports.socks5,"listen":listen_addr(setting),"protocol":"socks","settings":{"auth":"noauth","udp":true},"sniffing":sn},
-            {"tag":"http","port":ports.http,"listen":listen_addr(setting),"protocol":"http","sniffing":sn},
-            {"tag":"rule-http","port":ports.http_with_pac,"listen":listen_addr(setting),"protocol":"http","sniffing":sn},
-            api_inbound(ports)
-        ],
-        "outbounds": outbounds,
-        "routing": {"domainStrategy":"AsIs","rules":rules}
-    });
-    if let Some(dns) = dns_config(setting) {
-        cfg["dns"] = dns;
-    }
-    Ok(cfg)
+    generate_xray_inner(std::slice::from_ref(node), false, setting, ports, custom_rules, ext_outbounds, &GenCtx::default())
 }
 
-/// leastPing 自动组：多出口 + balancer + observatory 持续探测，流量走当前最快节点。
-pub fn generate_xray_auto(nodes: &[Node], setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
-    if nodes.is_empty() {
-        anyhow::bail!("自动组没有候选节点");
-    }
-    let mut outbounds: Vec<Value> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| {
-            let mut ob = outbound_json(n, &format!("proxy-{}", i + 1))?;
-            apply_proxy_options(&mut ob, setting);
-            Ok(ob)
-        })
-        .collect::<Result<_>>()?;
+/// 带生成上下文版（规则集展开 + 链式代理）：守护启动核心走这条。
+pub fn generate_xray_ctx(node: &Node, setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx) -> Result<Value> {
+    generate_xray_inner(std::slice::from_ref(node), false, setting, ports, custom_rules, ext_outbounds, ctx)
+}
+
+fn generate_xray_inner(nodes: &[Node], is_auto: bool, setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx) -> Result<Value> {
+    // 出口构建：有链路图时按实体图递归（同家族 dialerProxy 内联、跨家族走
+    // provider SOCKS）；无链路时与旧版逐项一致（单节点 proxy / 自动组
+    // proxy-N + balancer proxy）。
+    let (mut outbounds, balancers, selectors, direct_nodes, main_is_balancer) = match ctx.chain {
+        Some(chain) => {
+            let mut b = XrayBuild {
+                ctx: chain,
+                setting,
+                outbounds: Vec::new(),
+                balancers: Vec::new(),
+                selectors: Vec::new(),
+                memo: HashMap::new(),
+                counter: 0,
+            };
+            b.build_entity(&chain.graph.main_key.clone(), "proxy")?;
+            let main_is_balancer = chain.graph.main().is_auto;
+            (b.outbounds, b.balancers, b.selectors, chain.graph.all_nodes(), main_is_balancer)
+        }
+        None => {
+            if is_auto {
+                let mut obs: Vec<Value> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        let mut ob = outbound_json(n, &format!("proxy-{}", i + 1))?;
+                        apply_proxy_options(&mut ob, setting);
+                        Ok(ob)
+                    })
+                    .collect::<Result<_>>()?;
+                let bal = vec![json!({"tag":"proxy","selector":["proxy-"],"strategy":{"type":setting.normalized_auto_strategy()},"fallbackTag":"proxy-1"})];
+                (std::mem::take(&mut obs), bal, vec!["proxy-".to_string()], nodes.to_vec(), true)
+            } else {
+                let mut proxy_ob = outbound_json(&nodes[0], "proxy")?;
+                apply_proxy_options(&mut proxy_ob, setting);
+                (vec![proxy_ob], Vec::new(), Vec::new(), nodes.to_vec(), false)
+            }
+        }
+    };
+    // Xray 26.11.9 的 freedom 默认 finalRules 会黑洞私有/回环目标，与白名单「private 直连」语义冲突；
+    // 显式 allow-all 恢复直连本意（本机代理客户端的 direct 出口本就该能达局域网）
     outbounds.push(json!({"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}));
     outbounds.push(json!({"tag":"block","protocol":"blackhole"}));
     for ext in ext_outbounds {
@@ -381,42 +439,40 @@ pub fn generate_xray_auto(nodes: &[Node], setting: &Setting, ports: &Ports, cust
         outbounds.push(json!({"tag": ext.name, "protocol": ext.protocol, "settings": {"servers":[server]}}));
     }
 
+    // 全局口（socks/http）直达 proxy；规则口走生效规则（自定义/GFWList 文本或预设）
     let mut rules = vec![json!({"type":"field","outboundTag":"proxy","inboundTag":["socks","http"]})];
-    if use_rules_text(setting, custom_rules) {
-        rules.extend(rules_to_xray_rules(custom_rules));
-    } else {
-        rules.extend(preset_xray_rules(setting));
-    }
-    // 指向 proxy 的规则改走 balancer
-    for r in rules.iter_mut() {
-        if r.get("outboundTag").and_then(|v| v.as_str()) == Some("proxy") {
-            r.as_object_mut().unwrap().remove("outboundTag");
-            r["balancerTag"] = json!("proxy");
+    rules.extend(effective_xray_rules(setting, custom_rules, ctx)?);
+    // 主出口是 balancer 时，指向 proxy 的规则改走 balancer
+    if main_is_balancer {
+        for r in rules.iter_mut() {
+            if r.get("outboundTag").and_then(|v| v.as_str()) == Some("proxy") {
+                r.as_object_mut().unwrap().remove("outboundTag");
+                r["balancerTag"] = json!("proxy");
+            }
         }
     }
-    // remote DNS 路由在改写循环之后插入（直接写 balancerTag 形式）；
-    // 下面的节点直连 insert(0) 会把它们顶到节点直连之后、其余规则之前
-    for (i, r) in dns_route_rules(setting, true).into_iter().enumerate() {
+    // remote DNS 路由紧随节点直连之后、其余规则之前（DoH 走 proxy 不被分流规则改道）
+    for (i, r) in dns_route_rules(setting, main_is_balancer).into_iter().enumerate() {
         rules.insert(i, r);
     }
-    // 全部候选服务器自身直连，避免回环
-    let ips: Vec<String> = nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_ok()).map(|n| n.address.clone()).collect();
-    let domains: Vec<String> = nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_err()).map(|n| format!("full:{}", n.address)).collect();
+    // 全部跳的代理服务器自身直连，避免回环（链式含前置服务器）
+    let ips: Vec<String> = direct_nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_ok()).map(|n| n.address.clone()).collect();
+    let domains: Vec<String> = direct_nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_err()).map(|n| format!("full:{}", n.address)).collect();
     if !domains.is_empty() {
         rules.insert(0, json!({"type":"field","outboundTag":"direct","domain":domains}));
     }
     if !ips.is_empty() {
         rules.insert(0, json!({"type":"field","outboundTag":"direct","ip":ips}));
     }
-    // StatsService api 入站流量必须直达 api outbound，放最前（balancer 改写只动 outboundTag=proxy 的规则，不影响它）
+    // StatsService api 入站流量必须直达 api outbound，放最前
     rules.insert(0, api_route_rule());
 
     let sn = sniffing(setting);
     let (stats, api, policy) = stats_blocks();
-    // 负载策略：leastPing/leastLoad 靠 observatory 探测数据选路；
-    // random/roundRobin 虽不靠探测，但 Xray 26.11.9 实测无 observatory 时 balancer
-    // 报 "not all dependencies are resolved" 拒启动，故四种策略都带 observatory。
-    let strategy = setting.normalized_auto_strategy();
+    let mut routing = json!({"domainStrategy":"AsIs","rules":rules});
+    if !balancers.is_empty() {
+        routing["balancers"] = json!(balancers);
+    }
     let mut cfg = json!({
         "log": {"loglevel": setting.log_level},
         "stats": stats,
@@ -429,17 +485,88 @@ pub fn generate_xray_auto(nodes: &[Node], setting: &Setting, ports: &Ports, cust
             api_inbound(ports)
         ],
         "outbounds": outbounds,
-        "routing": {
-            "domainStrategy": "AsIs",
-            "balancers": [{"tag":"proxy","selector":["proxy-"],"strategy":{"type":strategy},"fallbackTag":"proxy-1"}],
-            "rules": rules
-        }
+        "routing": routing
     });
-    cfg["observatory"] = json!({"subjectSelector":["proxy-"],"probeURL":setting.node_probe_url,"probeInterval":"10s","enableConcurrency":true});
+    // 有 balancer 必须带 observatory（Xray 26.11.9 实测无 observatory 时
+    // balancer 报 "not all dependencies are resolved" 拒启动）；selector
+    // 覆盖主组与链式前置组的全部候选前缀
+    if !selectors.is_empty() {
+        cfg["observatory"] = json!({"subjectSelector": selectors, "probeURL": setting.node_probe_url, "probeInterval": "10s", "enableConcurrency": true});
+    }
     if let Some(dns) = dns_config(setting) {
         cfg["dns"] = dns;
     }
     Ok(cfg)
+}
+
+/// 链式临时测速配置（Xray）：本地 SOCKS → 主实体整链出口。
+/// 与 provider 配置同构（入站口不同），真测速/TCPing 整链共用。
+pub fn build_xray_temp_chain(ctx: &ChainContext, port: u16, setting: &Setting) -> Result<Value> {
+    build_xray_provider(ctx, &ctx.graph.main_key.clone(), port, setting)
+}
+
+/// 跨家族 provider 的 Xray 配置：本地 SOCKS 入站 → 前置实体出口。
+/// 守护按 plan_providers 拉起独立 Xray 进程，主核心经 dialerProxy 指过来。
+pub fn build_xray_provider(ctx: &ChainContext, entity_key: &str, port: u16, setting: &Setting) -> Result<Value> {
+    let mut b = XrayBuild {
+        ctx,
+        setting,
+        outbounds: Vec::new(),
+        balancers: Vec::new(),
+        selectors: Vec::new(),
+        memo: HashMap::new(),
+        counter: 0,
+    };
+    b.build_entity(entity_key, "proxy")?;
+    let is_balancer = ctx.graph.entities.get(entity_key).map(|e| e.is_auto).unwrap_or(false);
+    let mut outbounds = b.outbounds;
+    outbounds.push(json!({"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"UseIP","finalRules":[{"action":"allow"}]}}));
+    outbounds.push(json!({"tag":"block","protocol":"blackhole"}));
+    // 本实体子图全部跳的服务器直连（拨号目标不绕回自身）
+    let nodes = ctx.graph.subgraph_nodes(entity_key);
+    let mut rules: Vec<Value> = Vec::new();
+    let ips: Vec<String> = nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_ok()).map(|n| n.address.clone()).collect();
+    let domains: Vec<String> = nodes.iter().filter(|n| n.address.parse::<std::net::IpAddr>().is_err()).map(|n| format!("full:{}", n.address)).collect();
+    if !ips.is_empty() {
+        rules.push(json!({"type":"field","outboundTag":"direct","ip":ips}));
+    }
+    if !domains.is_empty() {
+        rules.push(json!({"type":"field","outboundTag":"direct","domain":domains}));
+    }
+    if is_balancer {
+        rules.push(json!({"type":"field","balancerTag":"proxy","inboundTag":["socks"]}));
+    } else {
+        rules.push(json!({"type":"field","outboundTag":"proxy","inboundTag":["socks"]}));
+    }
+    let mut routing = json!({"domainStrategy":"AsIs","rules":rules});
+    if !b.balancers.is_empty() {
+        routing["balancers"] = json!(b.balancers);
+    }
+    let mut cfg = json!({
+        "log": {"loglevel": setting.log_level},
+        "inbounds": [
+            {"tag":"socks","port":port,"listen":"127.0.0.1","protocol":"socks","settings":{"auth":"noauth","udp":true},"sniffing":sniffing(setting)}
+        ],
+        "outbounds": outbounds,
+        "routing": routing
+    });
+    if !b.selectors.is_empty() {
+        cfg["observatory"] = json!({"subjectSelector": b.selectors, "probeURL": setting.node_probe_url, "probeInterval": "10s", "enableConcurrency": true});
+    }
+    Ok(cfg)
+}
+
+/// leastPing 自动组：多出口 + balancer + observatory 持续探测，流量走当前最快节点。
+pub fn generate_xray_auto(nodes: &[Node], setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound]) -> Result<Value> {
+    generate_xray_auto_ctx(nodes, setting, ports, custom_rules, ext_outbounds, &GenCtx::default())
+}
+
+/// 带生成上下文版自动组（规则集展开 + 链式代理）。
+pub fn generate_xray_auto_ctx(nodes: &[Node], setting: &Setting, ports: &Ports, custom_rules: &Rules, ext_outbounds: &[ExtOutbound], ctx: &GenCtx) -> Result<Value> {
+    if nodes.is_empty() && ctx.chain.is_none() {
+        anyhow::bail!("自动组没有候选节点");
+    }
+    generate_xray_inner(nodes, true, setting, ports, custom_rules, ext_outbounds, ctx)
 }
 
 #[cfg(test)]
@@ -889,4 +1016,174 @@ mod tests {
         let v = generate_xray_auto(&[n1], &s, &Ports::default(), &Rules::default(), &[]).unwrap();
         assert_eq!(v["outbounds"][0]["streamSettings"]["sockopt"]["tcpFastOpen"], true);
     }
+
+    fn chain_ctx(st: &crate::state::State, locator: &str) -> (crate::chain::ChainContext, crate::chain::ChainGraph) {
+        let graph = crate::chain::build_chain_graph(st, locator).unwrap();
+        let providers = crate::chain::plan_providers(&graph);
+        let mut ports = HashMap::new();
+        for (i, k) in providers.iter().enumerate() {
+            ports.insert(k.clone(), 21000 + i as u16);
+        }
+        (crate::chain::ChainContext { graph: graph.clone(), provider_ports: ports }, graph)
+    }
+
+    fn vless_named(name: &str, addr: &str) -> Node {
+        Node { name: name.into(), protocol: Protocol::Vless, address: addr.into(), port: 443, credential: format!("uuid-{name}"), tls: true, sni: addr.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn chain_same_family_dialer_proxy() {
+        let mut a = vless_named("主", "a.example.com");
+        let b = vless_named("前置", "b.example.com");
+        a.dialer = crate::chain::node_entity_key(&b);
+        let mut st = crate::state::State::default();
+        st.servers = vec![a.clone(), b];
+        let (ctx, _) = chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        // 主出口在 outbounds[0]，dialerProxy 指向前置 tag
+        assert_eq!(obs[0]["tag"], "proxy");
+        assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
+        assert_eq!(obs[1]["tag"], "chain1");
+        // 节点直连规则含两跳服务器
+        let rules = v["routing"]["rules"].as_array().unwrap();
+        let direct_domains: Vec<&str> = rules.iter().filter_map(|r| r.get("domain")).flat_map(|d| d.as_array().unwrap().iter().filter_map(|x| x.as_str())).collect();
+        assert!(direct_domains.contains(&"full:a.example.com"), "{direct_domains:?}");
+        assert!(direct_domains.contains(&"full:b.example.com"), "{direct_domains:?}");
+    }
+
+    #[test]
+    fn chain_auto_dialer_balancer() {
+        // 主节点前置为自动组：dialerProxy 指向 balancer tag，候选 chain1pN
+        let mut a = vless_named("主", "a.example.com");
+        a.dialer = "auto:sub:1".into();
+        let mut st = crate::state::State::default();
+        st.servers = vec![a.clone()];
+        st.subscriptions.push(crate::state::Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![vless_named("候选1", "c1.example.com"), vless_named("候选2", "c2.example.com")],
+            ..Default::default()
+        });
+        let (ctx, _) = chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
+        let tags: Vec<&str> = obs.iter().filter_map(|o| o["tag"].as_str()).collect();
+        assert!(tags.contains(&"chain1p1") && tags.contains(&"chain1p2"), "{tags:?}");
+        let bals = v["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(bals[0]["tag"], "chain1");
+        assert_eq!(bals[0]["selector"][0], "chain1p");
+        // observatory 覆盖前置组候选
+        let sels = v["observatory"]["subjectSelector"].as_array().unwrap();
+        assert!(sels.iter().any(|s| s == "chain1p"), "{sels:?}");
+    }
+
+    #[test]
+    fn chain_cross_family_provider_socks() {
+        // 主 Xray、前置 sing-box 家族 → 前置走 provider SOCKS outbound
+        let mut a = vless_named("主", "a.example.com");
+        let b = Node { name: "前置".into(), protocol: Protocol::Hysteria2, address: "b.example.com".into(), port: 443, credential: "pw".into(), tls: true, sni: "b.example.com".into(), ..Default::default() };
+        a.dialer = crate::chain::node_entity_key(&b);
+        let mut st = crate::state::State::default();
+        st.servers = vec![a.clone(), b.clone()];
+        let (ctx, _) = chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
+        let obs = v["outbounds"].as_array().unwrap();
+        assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
+        assert_eq!(obs[1]["tag"], "chain1");
+        assert_eq!(obs[1]["protocol"], "socks");
+        assert_eq!(obs[1]["settings"]["servers"][0]["port"], 21000);
+        // provider 配置本身：socks 入站 21000 → hy2 出口（sing-box provider 另测）
+        let pv = crate::singbox_gen::build_singbox_provider(&ctx, &crate::chain::node_entity_key(&b), 21000, &Setting::default()).unwrap();
+        assert_eq!(pv["inbounds"][0]["listen_port"], 21000);
+        assert_eq!(pv["outbounds"][0]["tag"], "proxy");
+        assert_eq!(pv["outbounds"][0]["type"], "hysteria2");
+    }
+
+    #[test]
+    fn chain_wg_dialer_proxy() {
+        let mut wg = wg_node();
+        let b = vless_named("前置", "b.example.com");
+        wg.dialer = crate::chain::node_entity_key(&b);
+        let mut st = crate::state::State::default();
+        st.servers = vec![wg.clone(), b];
+        let (ctx, _) = chain_ctx(&st, "server:1");
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let v = generate_xray_ctx(&wg, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
+        let proxy = &v["outbounds"][0];
+        assert_eq!(proxy["protocol"], "wireguard");
+        assert_eq!(proxy["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
+    }
+
+    #[test]
+    fn ruleset_expansion_and_process_absent_in_xray() {
+        use crate::ruleset::{ResolvedRuleset, RsEntry, RsKind, RulesetFile, RulesetMatcher};
+        let entries = vec![RsEntry { kind: RsKind::Suffix, value: "example.com".into() }];
+        let sets = vec![ResolvedRuleset {
+            name: "myset".into(),
+            tag: "user-myset".into(),
+            file: Some(RulesetFile { path: "/tmp/myset.srs".into(), binary: true }),
+            entries: Some(entries.clone()),
+            matcher: Some(RulesetMatcher::from_entries(&entries)),
+            entries_error: String::new(),
+            unsupported: 0,
+            xray_dropped: 0,
+            warning: String::new(),
+        }];
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
+        let rules = parse_rules("ruleset:myset -> direct\nprocess:WeChat -> direct\ndefault -> proxy\n").unwrap();
+        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
+        let text = v.to_string();
+        assert!(text.contains("domain:example.com"), "规则集应展开进 Xray 规则");
+        assert!(!text.contains("WeChat"), "进程规则不进 Xray 配置");
+        // 部分展开（unsupported=25，geosite-cn 形态）：生成成功且展开域名在内，不阻断启动
+        let mut partial = sets.clone();
+        partial[0].unsupported = 25;
+        partial[0].warning = crate::ruleset::partial_expand_warning(25);
+        let gctx = GenCtx { rulesets: &partial, chain: None };
+        let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
+        assert!(v.to_string().contains("domain:example.com"), "部分展开应照常生成 Xray 配置");
+    }
+
+    #[test]
+    fn partial_geosite_cn_source_generates_xray_config() {
+        // 模拟公开 geosite-cn.srs 反编译形态：后缀清单 + 25 条 domain_regex。
+        // 全链：parse_source_json → classify（部分展开）→ Xray 生成成功，
+        // 展开域名/IP 在内、正则不进配置（真核心 xray run -test 已另行验证通过）。
+        use crate::ruleset::{classify_parsed_entries, parse_source_json, ResolvedRuleset, RulesetFile, RulesetMatcher};
+        let suffixes: Vec<String> = ["baidu.com", "qq.com", "taobao.com", "jd.com", "bilibili.com", "cn"].iter().map(|s| s.to_string()).chain((0..100).map(|i| format!("site{i}.cn"))).collect();
+        let regexes: Vec<String> = (0..25).map(|i| format!("^.*\\.r{i}\\.example$")).collect();
+        let src = serde_json::json!({"version": 1, "rules": [
+            {"domain_suffix": suffixes, "domain_regex": regexes},
+            {"domain": ["exact.example.cn"], "domain_keyword": ["ads"], "ip_cidr": ["1.2.3.0/24", "114.114.114.0/24"]}
+        ]});
+        let (entries, unsupported) = parse_source_json(&src);
+        assert_eq!(unsupported, 25);
+        let (entries_opt, err, warning) = classify_parsed_entries(entries, unsupported);
+        assert!(err.is_empty() && warning.contains("25 条条目 Xray 无法展开已跳过"));
+        let entries = entries_opt.expect("部分展开保留条目");
+        let sets = vec![ResolvedRuleset {
+            name: "geosite-cn".into(),
+            tag: "user-geosite-cn".into(),
+            file: Some(RulesetFile { path: "/tmp/geosite-cn.srs".into(), binary: true }),
+            matcher: Some(RulesetMatcher::from_entries(&entries)),
+            entries: Some(entries),
+            entries_error: String::new(),
+            unsupported,
+            xray_dropped: 0,
+            warning,
+        }];
+        let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
+        let rules = parse_rules("ruleset:geosite-cn -> direct\ngeoip:private -> direct\ndefault -> proxy\n").unwrap();
+        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
+        let text = v.to_string();
+        assert!(text.contains("domain:baidu.com") && text.contains("domain:cn") && text.contains("114.114.114.0/24"), "展开条目应在配置内");
+        assert!(!text.contains("r0"), "正则条目不应进入 Xray 配置");
+    }
+
 }
