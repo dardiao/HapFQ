@@ -45,6 +45,7 @@ Source: "stage\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\hapfq.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "stage\rules\*.srs"; DestDir: "{app}\rules"; Flags: ignoreversion
 Source: "run-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "open-hidden.vbs"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tun-setup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "tun-remove.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "open-page.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,10 +56,10 @@ Source: "launch-daemon.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "HapFQ"; ValueData: """{sys}\wscript.exe"" ""{app}\run-hidden.vbs"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Icons]
-Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
+Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\open-hidden.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\卸载 HapFQ"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\run-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\hapfq.ico"
+Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\open-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 Name: "{autodesktop}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 

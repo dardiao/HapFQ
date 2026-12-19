@@ -12503,6 +12503,18 @@ async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"trayEnabled": false}))
 }
 
+/// 重新打开托盘（`hapfq open` 桌面入口用）：置开设置开关，看护循环随即拉起托盘进程。
+/// 退出托盘后点桌面图标应能把托盘带回来，而不是只在设置页才能恢复。
+async fn post_tray_enable(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        st.setting.tray_enabled = true;
+        let _ = save_state(&st);
+    }
+    log(&app, "托盘已重新打开（桌面入口请求）".into()).await;
+    ok(json!({"trayEnabled": true}))
+}
+
 /// 图标静态响应（2.6.6）：免登录（登录页也要有图标），ETag 按内容哈希，
 /// 版本变更换图后浏览器凭 ETag 重新校验即刷新，不靠清缓存。
 fn favicon_response(headers: &axum::http::HeaderMap, bytes: &'static [u8], content_type: &'static str) -> Response {
@@ -12615,6 +12627,7 @@ fn router(app: Shared) -> Router {
         .route("/api/tray/connect", post(post_tray_connect))
         .route("/api/tray/daemon/restart", post(post_tray_restart))
         .route("/api/tray/quit", post(post_tray_quit))
+        .route("/api/tray/enable", post(post_tray_enable))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
         // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
         .with_state(app)
@@ -13029,12 +13042,106 @@ fn rescue_unix() {
     println!("恢复完成。需要代理时打开页面手动启动核心（TUN 不会自动回来）。");
 }
 
+/// `hapfq open` 的动作判定（纯函数）：守护探活成功→恢复托盘+开页面；
+/// 探活失败→拉起守护、等探活成功后开页面。桌面图标此前只拉守护，
+/// 守护已在跑时新进程 bind 失败静默退出，退出托盘后点图标托盘回不来。
+#[derive(Debug, PartialEq)]
+enum OpenPlan {
+    DaemonUp,
+    DaemonDown,
+}
+
+fn open_plan(version_resp: Option<&str>) -> OpenPlan {
+    match version_resp {
+        Some(r) if r.contains("\"version\"") => OpenPlan::DaemonUp,
+        _ => OpenPlan::DaemonDown,
+    }
+}
+
+/// 极简本机 HTTP 请求（open 子命令探活/恢复托盘用，不进 tokio runtime）。
+fn local_http(port: u16, method: &str, path: &str, tray_token: Option<&str>) -> Option<String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    if let Some(t) = tray_token {
+        req.push_str(&format!("x-hapfq-tray-token: {t}\r\n"));
+    }
+    if method == "POST" {
+        req.push_str("Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+    } else {
+        req.push_str("\r\n");
+    }
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    Some(buf)
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).creation_flags(0x0800_0000).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+/// 桌面入口（`hapfq open`）：守护在跑→恢复托盘（退出托盘后靠它回来）+打开页面；
+/// 守护没跑→拉起守护、等探活成功后打开页面。Windows 桌面/开始菜单图标走此命令，
+/// 登录自启仍走 run-hidden.vbs（只拉守护、不开页面）。
+fn open_page_cmd() {
+    let state = load_state();
+    let (addr, _, _) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), state.setting.allow_lan_ui);
+    let port: u16 = addr.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(hapfq_core::setting::UI_PORT);
+    let probe = local_http(port, "GET", "/api/version", None);
+    if open_plan(probe.as_deref()) == OpenPlan::DaemonDown {
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new(&exe).creation_flags(0x0800_0000 | 0x0000_0008).spawn();
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = std::process::Command::new(&exe).spawn();
+            }
+        }
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(500));
+            let probe = local_http(port, "GET", "/api/version", None);
+            if open_plan(probe.as_deref()) == OpenPlan::DaemonUp {
+                break;
+            }
+        }
+    }
+    // 恢复托盘（退出托盘把设置开关关了；桌面入口应把托盘带回来），失败不挡开页面
+    let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if !token.is_empty() {
+        let _ = local_http(port, "POST", "/api/tray/enable", Some(&token));
+    }
+    open_browser(&format!("http://127.0.0.1:{port}/"));
+}
+
 fn main() {
     // panic 先落盘再走默认输出：崩溃证据进 ~/.hapfq/daemon.log，不只活在 /tmp
     install_panic_hook();
     // 托盘子命令走同步事件循环（tao 要求主线程跑事件循环），不进 tokio runtime
     if std::env::args().nth(1).as_deref() == Some("tray") {
         tray_client::run();
+        return;
+    }
+    // 桌面入口子命令：守护在跑则恢复托盘并打开页面，没跑则拉起守护再打开页面
+    if std::env::args().nth(1).as_deref() == Some("open") {
+        open_page_cmd();
         return;
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(daemon_main());
@@ -14193,6 +14300,30 @@ mod tests {
         }
         assert!(begins > 0, "[Code] 段应有 begin");
         assert_eq!(begins, ends, "hapfq.iss [Code] begin/end 须配平: begin={begins} end={ends}");
+    }
+
+    #[test]
+    fn open_plan_decides_by_version_probe() {
+        // 守护探活成功→恢复托盘+开页面；探活失败/无响应→先拉守护
+        assert_eq!(super::open_plan(Some("HTTP/1.1 200 OK\r\n\r\n{\"version\":\"2.6.11\"}")), super::OpenPlan::DaemonUp);
+        assert_eq!(super::open_plan(Some("HTTP/1.1 403 Forbidden\r\n\r\n{}")), super::OpenPlan::DaemonDown);
+        assert_eq!(super::open_plan(None), super::OpenPlan::DaemonDown);
+    }
+
+    #[test]
+    fn iss_desktop_shortcut_opens_page() {
+        // Windows 桌面/开始菜单 HapFQ 图标须走 open-hidden.vbs（hapfq open：
+        // 守护在跑恢复托盘+开页面），登录自启仍走 run-hidden.vbs（只拉守护）
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        assert_eq!(iss.matches("open-hidden.vbs").count(), 3, "open-hidden.vbs 须在 [Files] 1 处 + [Icons] 2 处");
+        assert!(iss.contains("run-hidden.vbs"), "登录自启仍须保留 run-hidden.vbs");
+        // CI 须把新 vbs 拷进 ISCC 目录与便携包 stage，漏拷则 ISCC 报缺文件
+        let yml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/workflows/release.yml");
+        let yml = std::fs::read_to_string(&yml_path).expect("须能读 release.yml");
+        assert_eq!(yml.matches("open-hidden.vbs").count(), 2, "release.yml 须两处拷贝 open-hidden.vbs");
     }
 
     #[test]
