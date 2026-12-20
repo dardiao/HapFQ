@@ -31,6 +31,17 @@ argon2 = "0.5"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.28"
 tao = "0.38"
+# 3.0.0-alpha webview 窗口：wry 与 tao 0.38 同代；Linux 不引入（webkit2gtk 依赖），
+# 窗口代码 cfg 排除，Linux 测试保持全绿
+wry = "0.58"
+
+# macOS 27 菜单图片正道修复实验（swizzle setImage:）：objc2 已在依赖树内（经 muda），
+# 直接依赖零新增传递成本；状态列圆点（alpha.4）另需 app-kit/foundation 的
+# NSImage/NSData/NSSize 绑定，同为 muda 已引入的传递依赖，零新增包
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
 
 [build-dependencies]
 winresource = "0.1"

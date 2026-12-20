@@ -918,7 +918,7 @@ async function downloadRescueEntry(){try{const r=await fetch('/api/rescue/entry'
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('下载失败');
  const cd=r.headers.get('Content-Disposition')||'';const m8=/filename\*=UTF-8''([^;]+)/.exec(cd);const m=/filename="?([^";]+)"?/.exec(cd);const fname=m8?decodeURIComponent(m8[1]):(m?m[1]:'HapFQ紧急恢复.command');
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href);toast('已下载，把文件移到桌面后双击即可恢复','ok',6000);}catch(e){toast(e.message,'err')}}
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'已下载，把文件移到桌面后双击即可恢复',window.ipc?'info':'ok',6000);}catch(e){toast(e.message,'err')}}
 async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderSaveError(stateData);renderCoreNotice(stateData);renderRulesetWarnings(stateData);renderTrayPill(stateData);renderNodes();renderRulesets();renderProcessRules();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
 // 页面自愈：守护更新/重启后 bootId 变化，说明内存里跑的可能是旧前端 JS，
@@ -1082,7 +1082,7 @@ async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('导出失败');
  const cd=r.headers.get('Content-Disposition')||'';const m=/filename="?([^";]+)"?/.exec(cd);const fname=m?m[1]:'hapfq-diagnostics.md';
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();URL.revokeObjectURL(a.href);toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'诊断报告已导出（已脱敏）',window.ipc?'info':'ok');}catch(e){toast(e.message,'err')}}
 const CARET_SVG='<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 const BOLT_SVG='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>';
 function syncCselLabels(){document.querySelectorAll('select[data-csel]').forEach(sel=>{if(sel._cselSync)sel._cselSync();});}
@@ -1526,7 +1526,7 @@ function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,
   ctx.fillStyle='#16a34a';ctx.fillRect(padL+dw,y,uw,bh);
   ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
-async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();URL.revokeObjectURL(a.href);toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
+async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'备份已导出',window.ipc?'info':'ok');}catch(e){toast(e.message,'err')}}
 async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!await confirmDialog({key:'restore-backup',title:'恢复备份',message:'恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。',confirmText:'恢复备份',danger:true}))return;return busyGuard('restore',()=>restoreBackupInner(f));}
 async function restoreBackupInner(f){const t=toast('正在恢复备份…','info',undefined,{key:'restore'});try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
 setInterval(async()=>{if(document.hidden||!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;

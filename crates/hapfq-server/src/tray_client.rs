@@ -11,6 +11,8 @@
 use hapfq_core::tray::{core_dot, current_mode, tray_icon_state, tray_status_line, CoreDot, MenuRefreshGate, TrayIconState, TrayMode, TrayNodeList, TrayStatus};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use hapfq_core::tray::{core_dot_icon_rgba, core_item_title, CORE_DOT_ICON_SIZE};
+#[cfg(target_os = "macos")]
+use hapfq_core::tray::core_menu_checked;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn run() {
@@ -72,6 +74,11 @@ mod imp {
         Connect(String),
         RestartDaemon,
         Quit,
+        /// 显示应用窗口（3.0.0-alpha）：置守护 show_window 待办，
+        /// 守护停着时先拉起守护再置（窗口本地已先显示加载页）
+        ShowWindow,
+        /// 窗口确认回执：已显示/创建失败（桌面入口凭此决定是否回退浏览器）
+        WindowAck(bool),
     }
 
     /// worker → 主线程的快照
@@ -89,15 +96,27 @@ mod imp {
     }
 
     fn open_page() {
-        let url = daemon_base();
+        open_url(&daemon_base());
+    }
+
+    fn open_url(url: &str) {
+        // 外链 scheme 白名单（alpha.3 D6）：订阅 profileUrl 等可控
+        // 字符串不能借外链入口触发任意本地协议；守护同源页面
+        // （open_page 的回环 http）同样在白名单内
+        if !hapfq_core::tray::external_url_allowed(url) {
+            log_window("external-blocked scheme-not-allowed");
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("open").arg(&url).spawn();
+            let _ = std::process::Command::new("open").arg(url).spawn();
         }
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", "start", "", &url]);
+            // 不经 cmd /C start：含 & 无空格的 URL 会被 cmd 截断；
+            // rundll32 以 URL 为单个参数传递，不走 shell 解析
+            let mut cmd = std::process::Command::new("rundll32.exe");
+            cmd.args(["url.dll,FileProtocolHandler", url]);
             hapfq_core::no_window(&mut cmd);
             let _ = cmd.spawn();
         }
@@ -107,9 +126,13 @@ mod imp {
     fn start_daemon_local() {
         #[cfg(target_os = "macos")]
         {
+            // 安装器把 plist 装到 /Library/LaunchAgents 并删用户目录旧
+            // plist（alpha.3 顺手修）：优先系统路径，旧用户路径必然
+            // bootstrap 失败、只剩 kickstart 兜底
             let plist = {
                 let home = std::env::var("HOME").unwrap_or_default();
-                format!("{home}/Library/LaunchAgents/com.hapfq.plist")
+                let library_exists = std::path::Path::new("/Library/LaunchAgents/com.hapfq.plist").exists();
+                hapfq_core::tray::macos_launch_agent_plist_path(&home, library_exists)
             };
             let uid = std::process::Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
             let domain = format!("gui/{uid}");
@@ -282,6 +305,18 @@ mod imp {
                     let _ = quit_tx.send(());
                     return;
                 }
+                Ok(Cmd::ShowWindow) => {
+                    if !client.post("/api/tray/show-window", serde_json::json!({})) {
+                        // 守护停着：本地拉起后重试置待办（窗口已在本地显示加载页）
+                        start_daemon_local();
+                        std::thread::sleep(Duration::from_millis(800));
+                        client.post("/api/tray/show-window", serde_json::json!({}));
+                    }
+                    send(&mut client, false, &snap_tx);
+                }
+                Ok(Cmd::WindowAck(shown)) => {
+                    client.post("/api/tray/window-ack", serde_json::json!({"shown": shown}));
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => send(&mut client, false, &snap_tx),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -303,7 +338,7 @@ mod imp {
     /// 不会冻结在旧快照（2.6.2 真机缺陷：页面核心运行中、托盘显示已停止）。
     struct MenuHandles {
         status: MenuItem,
-        core: IconMenuItem,
+        core: CoreHandle,
         tun: CheckMenuItem,
         sysproxy: CheckMenuItem,
         restart: MenuItem,
@@ -314,21 +349,92 @@ mod imp {
         node_items: Vec<CheckMenuItem>,
     }
 
-    /// 「核心」圆点呈现方式：macOS 27 状态菜单不渲染菜单项图片
-    /// （系统图与自绘 RGBA 均真机无图，2026-12-20），改标题内嵌 emoji
-    /// 圆点；Windows 图片渲染正常，继续图标圆点。
-    const CORE_EMOJI_DOT: bool = cfg!(target_os = "macos");
+    /// 「核心」菜单项句柄：macOS 状态列实验走 CheckMenuItem（状态图
+    /// 圆点与 TUN 的 ✓ 同列），其余路径走 IconMenuItem（图片列圆点，
+    /// Windows 恒定、macOS 回退形态）。
+    enum CoreHandle {
+        #[cfg(target_os = "macos")]
+        Check(CheckMenuItem),
+        Icon(IconMenuItem),
+    }
+
+    impl CoreHandle {
+        fn set_enabled(&self, enabled: bool) {
+            match self {
+                #[cfg(target_os = "macos")]
+                CoreHandle::Check(item) => item.set_enabled(enabled),
+                CoreHandle::Icon(item) => item.set_enabled(enabled),
+            }
+        }
+    }
+
+    /// 「核心」圆点呈现方式（3.0.0-alpha）：默认走图片列（macOS 经
+    /// swizzle 设 preferredImageVisibility=.visible 正道修复，见
+    /// menu_imgvis；Windows 图片列本就正常）。真机实验不过时回 emoji
+    /// 变通（macOS 标题文字后圆点）：macOS 上状态列实验生效时
+    /// 「核心」走 CheckMenuItem 路径、忽略本常量，必须同时把
+    /// DOT_IN_STATE_COLUMN 改 false 才真正回 emoji（只改本常量在
+    /// 状态列路径下无效）；Windows 改本常量即生效。均无需改逻辑。
+    const CORE_EMOJI_DOT: bool = false;
+
+    /// macOS 状态列圆点实验（3.0.0-alpha.4，用户拍板与勾选列同列）：
+    /// true 时「核心」改 CheckMenuItem + setState swizzle 注入状态图
+    /// （图片列空置）；false 回 alpha.3 图片列路径。setState 交换装
+    /// 不上时同样回图片列（见 core_state_column_active）。
+    #[cfg(target_os = "macos")]
+    const DOT_IN_STATE_COLUMN: bool = true;
+
+    fn core_state_column_active() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            DOT_IN_STATE_COLUMN && crate::menu_imgvis::state_column_installed() && crate::menu_imgvis::state_images_ready()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
 
     /// 核心圆点呈现（建项与原地更新共用）：颜色跟随托盘图标四态
-    /// （灰/蓝/黄/绿）。macOS 写标题 emoji 并清图标；Windows 设 RGBA 图标。
-    fn set_core_dot(item: &IconMenuItem, icon_state: TrayIconState) {
-        if CORE_EMOJI_DOT {
-            item.set_text(core_item_title(icon_state, true));
-            item.set_icon(None);
-        } else {
-            let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
-            item.set_icon(icon);
+    /// （灰/蓝/黄/绿）。状态列路径先写全局上下文再 set_checked，
+    /// setState swizzle 据此补状态图；emoji 回退开启时写标题并清
+    /// 图标；否则设 RGBA 图标（图片列）。
+    fn set_core_dot(item: &CoreHandle, core_running: bool, icon_state: TrayIconState) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = core_running;
+        match item {
+            #[cfg(target_os = "macos")]
+            CoreHandle::Check(check) => {
+                crate::menu_imgvis::set_core_state_context(icon_state, core_running);
+                check.set_text(core_item_title(icon_state, false));
+                check.set_checked(core_menu_checked(core_running));
+            }
+            CoreHandle::Icon(icon_item) => {
+                if CORE_EMOJI_DOT {
+                    icon_item.set_text(core_item_title(icon_state, true));
+                    icon_item.set_icon(None);
+                } else {
+                    icon_item.set_text(core_item_title(icon_state, false));
+                    let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
+                    icon_item.set_icon(icon);
+                }
+            }
         }
+    }
+
+    /// 图片列「核心」项（Windows 恒定、macOS 回退形态）：建项传入后
+    /// append 完成再 set 一次（走活 NSMenuItem/HMENU 更新路径），双保险。
+    fn build_core_icon_item(menu: &Menu, id: &str, enabled: bool, core_running: bool, icon_state: TrayIconState) -> CoreHandle {
+        let icon = if CORE_EMOJI_DOT {
+            None
+        } else {
+            MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok()
+        };
+        let item = IconMenuItem::with_id(id, core_item_title(icon_state, CORE_EMOJI_DOT), enabled, icon.clone(), None);
+        let _ = menu.append(&item);
+        let handle = CoreHandle::Icon(item);
+        set_core_dot(&handle, core_running, icon_state);
+        handle
     }
 
     fn build_menu(snap: &Snapshot) -> (Menu, MenuIds, Option<MenuHandles>) {
@@ -404,22 +510,27 @@ mod imp {
         let _ = menu.append(&PredefinedMenuItem::separator());
         // 「核心」在分隔线下、重启守护上方（2.6.1 真机标注调整）；状态用圆点
         // 表达，不用勾选；点击仍按守护状态取反。圆点跟随托盘图标四态同色
-        // （灰/蓝/黄/绿）：macOS 标题内嵌 emoji（菜单图片在 macOS 27 不渲染），
-        // Windows 自绘 RGBA 图标。建项传入后 append 完成再 set 一次
-        // （走活 NSMenuItem/HMENU 更新路径），双保险。
+        // （灰/蓝/黄/绿）。macOS 状态列实验（alpha.4）：CheckMenuItem +
+        // setState swizzle 状态图，圆点与 TUN 的 ✓ 同列、图片列空置；
+        // 交换装不上或常量关闭时回图片列（swizzle 正道修复/emoji 回退）。
         let icon_state = tray_icon_state(st.core_running, st.tun_state);
         let dot = core_dot(icon_state);
-        let core_item = {
-            let icon = if CORE_EMOJI_DOT {
-                None
-            } else {
-                MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok()
-            };
-            let item = IconMenuItem::with_id(&ids.core, core_item_title(icon_state, CORE_EMOJI_DOT), en.core, icon.clone(), None);
+        #[cfg(target_os = "macos")]
+        let core_item = if core_state_column_active() {
+            // 建项前先写上下文：checked=true 时建项即触发 setState，
+            // swizzle 需当场拿到当前颜色；append 后再 set 一次覆盖
+            // checked=false 建项不触发 setState 的情形（灰点靠这次补上）
+            crate::menu_imgvis::set_core_state_context(icon_state, st.core_running);
+            let item = CheckMenuItem::with_id(&ids.core, core_item_title(icon_state, false), en.core, core_menu_checked(st.core_running), None);
             let _ = menu.append(&item);
-            set_core_dot(&item, icon_state);
-            item
+            let handle = CoreHandle::Check(item);
+            set_core_dot(&handle, st.core_running, icon_state);
+            handle
+        } else {
+            build_core_icon_item(&menu, &ids.core, en.core, st.core_running, icon_state)
         };
+        #[cfg(not(target_os = "macos"))]
+        let core_item = build_core_icon_item(&menu, &ids.core, en.core, st.core_running, icon_state);
         log_menu_build(st.core_running, icon_state, dot);
         let restart_item = MenuItem::with_id(&ids.restart, "重启守护", en.restart, None);
         let _ = menu.append(&restart_item);
@@ -448,7 +559,7 @@ mod imp {
         handles.tun.set_enabled(en.tun);
         handles.sysproxy.set_checked(mode == Some(TrayMode::SysProxy));
         handles.sysproxy.set_enabled(en.sysproxy);
-        set_core_dot(&handles.core, tray_icon_state(st.core_running, st.tun_state));
+        set_core_dot(&handles.core, st.core_running, tray_icon_state(st.core_running, st.tun_state));
         handles.core.set_enabled(en.core);
         handles.restart.set_enabled(en.restart);
         // 节点子菜单父子同判据逐项跟随（2.6.7）：只动父项会让子项
@@ -465,26 +576,48 @@ mod imp {
     /// 记录核心状态、圆点种类与本平台选图路径，供真机复验时核对。
     fn log_menu_build(core_running: bool, icon_state: TrayIconState, dot: CoreDot) {
         use std::io::Write;
-        let path_desc = match (CORE_EMOJI_DOT, dot) {
-            (true, CoreDot::Gray) => "emoji:gray",
-            (true, CoreDot::Blue) => "emoji:blue",
-            (true, CoreDot::Yellow) => "emoji:yellow",
-            (true, CoreDot::Green) => "emoji:green",
-            (false, CoreDot::Gray) => "rgba:gray",
-            (false, CoreDot::Blue) => "rgba:blue",
-            (false, CoreDot::Yellow) => "rgba:yellow",
-            (false, CoreDot::Green) => "rgba:green",
+        let path_desc = match (core_state_column_active(), CORE_EMOJI_DOT, dot) {
+            (true, _, CoreDot::Gray) => "state:gray",
+            (true, _, CoreDot::Blue) => "state:blue",
+            (true, _, CoreDot::Yellow) => "state:yellow",
+            (true, _, CoreDot::Green) => "state:green",
+            (false, true, CoreDot::Gray) => "emoji:gray",
+            (false, true, CoreDot::Blue) => "emoji:blue",
+            (false, true, CoreDot::Yellow) => "emoji:yellow",
+            (false, true, CoreDot::Green) => "emoji:green",
+            (false, false, CoreDot::Gray) => "rgba:gray",
+            (false, false, CoreDot::Blue) => "rgba:blue",
+            (false, false, CoreDot::Yellow) => "rgba:yellow",
+            (false, false, CoreDot::Green) => "rgba:green",
         };
         let line = format!(
-            "menu-build version={} core_running={} icon_state={:?} dot={:?} icon={}\n",
+            "menu-build version={} core_running={} icon_state={:?} dot={:?} icon={}{}\n",
             env!("CARGO_PKG_VERSION"),
             core_running,
             icon_state,
             dot,
-            path_desc
+            path_desc,
+            imgvis_marker()
         );
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("tray-menu.log")) {
             let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// 菜单图片正道修复标记（仅 macOS 进日志行）：imgvis=visible 表示
+    /// setImage swizzle 已装上；stateimg=on 表示状态列圆点实验生效
+    /// （含「核心」目标已命中），stateimg=off 表示回退图片列，
+    /// stateimg=failed 表示 setState 交换没装上、状态图生成失败或
+    /// 目标从未命中。圆点空白时先看 stateimg 区分实验没生效还是
+    /// 系统隐藏状态图（后者 stateimg=on 但截图无点）。
+    fn imgvis_marker() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            format!(" {} {}", crate::menu_imgvis::marker(), crate::menu_imgvis::state_marker(DOT_IN_STATE_COLUMN))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::new()
         }
     }
 
@@ -505,7 +638,68 @@ mod imp {
         *handles = new_handles;
     }
 
+    /// 窗口事件诊断日志（与菜单日志同文件）：创建成功/失败、回退浏览器
+    /// 都留痕，真机窗口打不开时先看这里。行尾带 pid：两个托盘进程
+    /// 并存时 window created 出现两次，pid 能区分是哪一个进程建的。
+    fn log_window(line: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("tray-menu.log")) {
+            let _ = writeln!(f, "window {line} pid={}", std::process::id());
+        }
+    }
+
+    /// macOS 激活策略：窗口显示切 Regular（Dock 出图标、⌘Tab 可切），
+    /// 隐藏切回 Accessory（托盘形态，不占 Dock）。
+    fn set_activation(target: &tao::event_loop::EventLoopWindowTarget<()>, regular: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::{ActivationPolicy, EventLoopWindowTargetExtMacOS};
+            target.set_activation_policy_at_runtime(if regular { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (target, regular);
+        }
+    }
+
+    /// 显示应用窗口（3.0.0-alpha）：首次懒创建（失败回退浏览器并回报
+    /// 确认失败），之后显示并聚焦；成功回报确认，桌面入口凭确认
+    /// 决定是否自己回退浏览器。
+    fn show_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>) {
+        if win.is_none() {
+            match crate::app_window::AppWindow::create(target, &daemon_base(), &data_dir()) {
+                Ok(w) => {
+                    log_window("created");
+                    *win = Some(w);
+                }
+                Err(e) => {
+                    log_window(&format!("create-failed {e} fallback=browser"));
+                    open_page();
+                    let _ = cmd_tx.send(Cmd::WindowAck(false));
+                    return;
+                }
+            }
+        }
+        // 先切 Regular 再显示聚焦：Accessory 形态下先 show 可能不抢前台
+        set_activation(target, true);
+        if let Some(w) = win {
+            w.show();
+        }
+        let _ = cmd_tx.send(Cmd::WindowAck(true));
+    }
+
+    /// 关窗=隐藏（页面保持加载、登录态在），激活策略切回托盘形态。
+    fn hide_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &Option<crate::app_window::AppWindow>) {
+        if let Some(w) = win {
+            w.hide();
+        }
+        set_activation(target, false);
+    }
+
     pub fn run() {
+        // macOS 27 菜单图片正道修复：事件循环与首次建菜单之前装 swizzle
+        #[cfg(target_os = "macos")]
+        crate::menu_imgvis::install();
         // 单实例：pidfile 记录本进程；守护启动时清理陈旧托盘（见守护 kill_stale_tray）
         let pid_path = data_dir().join("tray.pid");
         let _ = std::fs::write(&pid_path, std::process::id().to_string());
@@ -553,12 +747,38 @@ mod imp {
         let mut gate = MenuRefreshGate::new();
         let start = std::time::Instant::now();
         let _ = cmd_tx.send(Cmd::Refresh);
+        // 应用窗口（3.0.0-alpha）：首次打开时懒创建，关窗隐藏不销毁
+        let mut app_win: Option<crate::app_window::AppWindow> = None;
 
-        event_loop.run(move |_event, _, control_flow| {
+        event_loop.run(move |event, target, control_flow| {
             *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(150));
             if quit_rx.try_recv().is_ok() {
                 *control_flow = ControlFlow::Exit;
                 return;
+            }
+            // 0) 窗口事件：关窗=隐藏（不销毁、不退进程），页面与登录态保留
+            if let tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } = event {
+                if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
+                    hide_app_window(target, &app_win);
+                }
+            }
+            // 窗口被销毁（异常路径）：清掉句柄并切回托盘形态，下次
+            // 打开重新懒创建，不拿已销毁窗口继续 show/tick
+            if let tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::Destroyed, .. } = event {
+                if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
+                    app_win = None;
+                    set_activation(target, false);
+                    log_window("destroyed");
+                }
+            }
+            // 窗口 tick：守护探活通了跳真实页面；加载页浏览器按钮走既有路径；
+            // 页面外链被拦截后交系统浏览器（窗口不被带走）
+            if let Some(w) = &mut app_win {
+                match w.tick() {
+                    crate::app_window::WindowTick::OpenBrowser => open_page(),
+                    crate::app_window::WindowTick::OpenExternal(url) => open_url(&url),
+                    crate::app_window::WindowTick::None => {}
+                }
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -586,10 +806,20 @@ mod imp {
                     }
                 }
                 let id = ev.id.as_ref();
+                // macOS 应用菜单「退出 HapFQ」（⌘Q）：按退出托盘语义走
+                // （关开关再退进程），不走 NSApp terminate 被看护误判拉起
+                if app_win.as_ref().map(|w| !w.quit_id.is_empty() && w.quit_id == id).unwrap_or(false) {
+                    let _ = cmd_tx.send(Cmd::Quit);
+                    continue;
+                }
                 let Some(ids) = &ids else { continue };
                 let last_status = last_snap.as_ref().and_then(|s| s.status.as_ref());
                 if id == ids.open {
-                    open_page();
+                    // 打开应用窗口（3.0.0-alpha）：本地立即显示（守护未起
+                    // 先出加载页），同时置守护待办统一三条入口并回报确认；
+                    // 窗口创建失败在 show_app_window 内回退浏览器
+                    show_app_window(target, &mut app_win, &cmd_tx);
+                    let _ = cmd_tx.send(Cmd::ShowWindow);
                 } else if id == ids.core {
                     if let Some(s) = last_status {
                         let _ = cmd_tx.send(Cmd::Core(!s.core_running));
@@ -665,6 +895,11 @@ mod imp {
                     if let Some(snap) = &last_snap {
                         rebuild_menu(&tray, snap, &mut ids, &mut handles);
                     }
+                }
+                // 显示窗口待办（3.0.0-alpha）：守护状态接口取走的待办
+                // 随快照到达（桌面入口/托盘菜单置位），显示窗口并回报确认
+                if last_snap.as_ref().and_then(|s| s.status.as_ref()).map(|s| s.show_window).unwrap_or(false) {
+                    show_app_window(target, &mut app_win, &cmd_tx);
                 }
                 // 原地更新：Live 用新快照；Stale 用上一份好状态 + 同步中
                 // 标记且动作项禁用；Down 已由结构重建切到断开菜单。

@@ -39,6 +39,13 @@ use tokio::sync::Mutex;
 
 mod helper;
 mod tray_client;
+/// 3.0.0-alpha webview 窗口（托盘进程内嵌）：仅 macOS/Windows 编译，
+/// Linux 不拉 wry（webkit2gtk），托盘子命令在 Linux 本就空实现
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod app_window;
+/// macOS 27 菜单图片正道修复实验（swizzle setImage:）：仅 macOS
+#[cfg(target_os = "macos")]
+mod menu_imgvis;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UI: &str = include_str!("ui.html");
@@ -596,6 +603,15 @@ struct App {
     /// 防两次切换交错把模式写成中间态；busy 标记进托盘快照防连点
     mode_op_lock: Mutex<()>,
     mode_switch_busy: std::sync::atomic::AtomicBool,
+    /// 显示应用窗口待办（3.0.0-alpha）：桌面入口/托盘菜单置位，
+    /// GET /api/tray/status 取走清零，托盘轮询拿到即显示 webview 窗口
+    show_window_pending: std::sync::atomic::AtomicBool,
+    /// 最近一次 show_window 请求时刻（epoch 毫秒）：桌面入口凭它
+    /// 区分本次确认与上一次打开的残留确认
+    window_req_at: std::sync::atomic::AtomicU64,
+    /// 托盘最近一次窗口确认时刻与结果（窗口已显示/创建失败回退浏览器）
+    window_ack_at: std::sync::atomic::AtomicU64,
+    window_ack_shown: std::sync::atomic::AtomicBool,
     /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
     shutting_down: std::sync::atomic::AtomicBool,
     /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
@@ -12394,12 +12410,65 @@ async fn tray_status_value(app: &Shared) -> Value {
         down_rate,
         busy,
         restoring: restoring_disp,
+        // 待办只由 GET /api/tray/status 取走（见 get_tray_status），
+        // 动作接口返回的快照不消费待办
+        show_window: false,
     };
     serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
 }
 
 async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
-    ok(tray_status_value(&app).await)
+    let mut v = tray_status_value(&app).await;
+    // 取走显示窗口待办（取后清零）：托盘轮询拿到即显示 webview 窗口。
+    // 过期待办直接丢弃（alpha.3 D4）：托盘启动超过时效时桌面入口
+    // 已回退浏览器，迟到消费会双开；退出托盘时 post_tray_quit 也清。
+    let pending = app.show_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let show = pending && hapfq_core::tray::show_window_fresh(app.window_req_at.load(std::sync::atomic::Ordering::SeqCst), now_ms());
+    if pending && !show {
+        log(&app, "显示窗口待办已过期，丢弃（桌面入口已回退浏览器）".into()).await;
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("showWindow".into(), json!(show));
+    }
+    ok(v)
+}
+
+/// 显示应用窗口请求（3.0.0-alpha）：置待办标记并顺带打开托盘开关
+/// （托盘不在时看护循环拉起后轮询取走待办）；托盘菜单与桌面入口共用。
+async fn post_tray_show_window(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        if !st.setting.tray_enabled {
+            st.setting.tray_enabled = true;
+            let _ = save_state(&st);
+        }
+    }
+    let at = now_ms();
+    app.window_req_at.store(at, std::sync::atomic::Ordering::SeqCst);
+    app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    ok(json!({"requestedAt": at}))
+}
+
+#[derive(Deserialize)]
+struct WindowAckBody {
+    shown: bool,
+}
+
+/// 托盘窗口确认回执：窗口已显示或创建失败（已回退浏览器）后回报，
+/// 桌面入口凭确认时刻判定是否还需自己开浏览器。
+async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<WindowAckBody>) -> Response {
+    app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
+    app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    ok(json!({"ackAt": app.window_ack_at.load(std::sync::atomic::Ordering::SeqCst)}))
+}
+
+/// 窗口待办/确认状态（桌面入口轮询用）
+async fn get_tray_window_state(AxState(app): AxState<Shared>) -> Response {
+    ok(json!({
+        "requestedAt": app.window_req_at.load(std::sync::atomic::Ordering::SeqCst),
+        "ackAt": app.window_ack_at.load(std::sync::atomic::Ordering::SeqCst),
+        "ackShown": app.window_ack_shown.load(std::sync::atomic::Ordering::SeqCst),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -12569,7 +12638,10 @@ async fn post_tray_restart(AxState(app): AxState<Shared>) -> Response {
 }
 
 /// 退出托盘 = 关设置开关（守护看护循环随即终止托盘进程；托盘自身也会退出）。
+/// 同时清显示窗口待办（alpha.3 D4）：待办未消费时退出托盘，恢复
+/// 托盘后不能凭旧待办无故弹窗。
 async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
+    app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     {
         let mut st = app.state.lock().await;
         st.setting.tray_enabled = false;
@@ -12704,6 +12776,9 @@ fn router(app: Shared) -> Router {
         .route("/api/tray/daemon/restart", post(post_tray_restart))
         .route("/api/tray/quit", post(post_tray_quit))
         .route("/api/tray/enable", post(post_tray_enable))
+        .route("/api/tray/show-window", post(post_tray_show_window))
+        .route("/api/tray/window-ack", post(post_tray_window_ack))
+        .route("/api/tray/window-state", get(get_tray_window_state))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
         // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
         .with_state(app)
@@ -13169,7 +13244,9 @@ fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).creation_flags(0x0800_0000).spawn();
+        // 不经 cmd /C start（alpha.3 D6）：含 & 的 URL 会被 cmd 截断；
+        // rundll32 以 URL 为单个参数传递，不走 shell 解析
+        let _ = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn();
     }
     #[cfg(target_os = "macos")]
     {
@@ -13181,8 +13258,30 @@ fn open_browser(url: &str) {
     }
 }
 
-/// 桌面入口（`hapfq open`）：守护在跑→恢复托盘（退出托盘后靠它回来）+打开页面；
-/// 守护没跑→拉起守护、等探活成功后打开页面。Windows 桌面/开始菜单图标走此命令，
+/// 从 local_http 原始响应里取 JSON 数字字段（open 子命令无 serde 上下文时的极简解析）
+fn json_u64_field(raw: &str, field: &str) -> Option<u64> {
+    let key = format!("\"{field}\":");
+    let start = raw.find(&key)? + key.len();
+    let digits: String = raw[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn json_bool_field(raw: &str, field: &str) -> Option<bool> {
+    let key = format!("\"{field}\":");
+    let start = raw.find(&key)? + key.len();
+    if raw[start..].starts_with("true") {
+        Some(true)
+    } else if raw[start..].starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// 桌面入口（`hapfq open`）：守护在跑→恢复托盘并显示应用窗口；守护没跑→
+/// 拉起守护、等探活成功后显示窗口。3.0.0-alpha 起窗口优先：置 show_window
+/// 待办并等托盘确认（窗口已显示/创建失败），确认失败或超时回退浏览器，
+/// 桌面图标永不落空。Windows 桌面/开始菜单图标走此命令，
 /// 登录自启仍走 run-hidden.vbs（只拉守护、不开页面）。
 fn open_page_cmd() {
     let state = load_state();
@@ -13213,12 +13312,40 @@ fn open_page_cmd() {
             }
         }
     }
-    // 恢复托盘（退出托盘把设置开关关了；桌面入口应把托盘带回来），失败不挡开页面
+    // 显示应用窗口：置待办（接口顺带恢复托盘开关，退出托盘后点图标托盘
+    // 与窗口一起回来），等托盘确认；守护仍不可达/接口失败直接回退浏览器
     let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut shown = false;
     if !token.is_empty() {
-        let _ = local_http(port, "POST", "/api/tray/enable", Some(&token));
+        if let Some(resp) = local_http(port, "POST", "/api/tray/show-window", Some(&token)) {
+            if let Some(requested_at) = json_u64_field(&resp, "requestedAt") {
+                let started = std::time::Instant::now();
+                loop {
+                    let waited = started.elapsed().as_millis() as u64;
+                    let (ack_at, ack_shown) = local_http(port, "GET", "/api/tray/window-state", Some(&token))
+                        .map(|r| (json_u64_field(&r, "ackAt").unwrap_or(0), json_bool_field(&r, "ackShown").unwrap_or(false)))
+                        .unwrap_or((0, false));
+                    match hapfq_core::tray::open_ack_decision(ack_at, ack_shown, requested_at, waited, 8000) {
+                        hapfq_core::tray::OpenAckDecision::Shown => {
+                            shown = true;
+                            break;
+                        }
+                        // 托盘创建失败时已回退开浏览器（alpha.3 D3）：
+                        // 这里视为已处理，桌面入口不能再开第二个标签
+                        hapfq_core::tray::OpenAckDecision::TrayFallback => {
+                            shown = true;
+                            break;
+                        }
+                        hapfq_core::tray::OpenAckDecision::Timeout => break,
+                        hapfq_core::tray::OpenAckDecision::Wait => std::thread::sleep(Duration::from_millis(200)),
+                    }
+                }
+            }
+        }
     }
-    open_browser(&format!("http://127.0.0.1:{port}/"));
+    if !shown {
+        open_browser(&format!("http://127.0.0.1:{port}/"));
+    }
 }
 
 fn main() {
@@ -13347,6 +13474,10 @@ async fn daemon_main() {
         sysproxy_op_lock: Mutex::new(()),
         mode_op_lock: Mutex::new(()),
         mode_switch_busy: std::sync::atomic::AtomicBool::new(false),
+        show_window_pending: std::sync::atomic::AtomicBool::new(false),
+        window_req_at: std::sync::atomic::AtomicU64::new(0),
+        window_ack_at: std::sync::atomic::AtomicU64::new(0),
+        window_ack_shown: std::sync::atomic::AtomicBool::new(false),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
         core_update_busy: std::sync::atomic::AtomicBool::new(false),
         sub_inflight: Mutex::new(std::collections::HashSet::new()),

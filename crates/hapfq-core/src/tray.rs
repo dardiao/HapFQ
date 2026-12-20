@@ -146,14 +146,244 @@ pub fn core_dot_emoji(state: TrayIconState) -> &'static str {
     }
 }
 
-/// 「核心」菜单项标题：emoji_dot 为真时圆点跟在文字后（macOS，「核心」
-/// 与其他菜单项文字对齐），否则纯文字（Windows，圆点走图标列）。
+/// 「核心」菜单项标题：emoji_dot 为真时圆点跟在文字后（macOS 变通形态，
+/// 「核心」与其他菜单项文字对齐），否则纯文字（圆点走图标列，
+/// Windows 与 macOS 正道修复后统一）。
 pub fn core_item_title(state: TrayIconState, emoji_dot: bool) -> String {
     if emoji_dot {
         format!("核心 {}", core_dot_emoji(state))
     } else {
         "核心".into()
     }
+}
+
+/// 「核心」状态列圆点图边长（pt）：macOS 菜单状态列约 14–16pt，
+/// 取 16pt 与图片列图标槽同宽；源图仍用 32px RGBA 适配 Retina。
+pub const CORE_STATE_IMAGE_SIZE_PT: f64 = 16.0;
+
+/// 「核心」菜单项识别标记（NSMenuItem tag）：状态列 swizzle 首次按
+/// Muda 类名 + 精确标题「核心」识别后写入，后续按 tag 识别；
+/// TUN/系统代理/节点等真勾选项永不写此 tag，状态图不受影响。
+pub const CORE_MENU_ITEM_TAG: isize = 0x4846_5101;
+
+/// 「核心」菜单项勾选态（纯判定）：状态列模式下 state 与核心开关
+/// 同步（on=核心开，显示彩色圆点；off=核心关，显示灰点）。
+pub fn core_menu_checked(core_running: bool) -> bool {
+    core_running
+}
+
+/// 状态列圆点图种类（纯判定）：on 图跟随托盘图标四态同色，
+/// off 图恒为灰；核心关时 on 图取灰兜底（state=off 时不显示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreStateImages {
+    pub on: CoreDot,
+    pub off: CoreDot,
+}
+
+pub fn core_state_images(state: TrayIconState, core_running: bool) -> CoreStateImages {
+    CoreStateImages {
+        on: if core_running { core_dot(state) } else { CoreDot::Gray },
+        off: CoreDot::Gray,
+    }
+}
+
+/// 状态列 swizzle 目标判定（纯函数）：tag 已标记，或 Muda 菜单项
+/// 且标题精确为「核心」。类名用包含匹配而非相等：muda 0.22.3 的
+/// define_class! 未加 #[name]，objc2 运行时类名是带模块路径与
+/// 版本后缀的 "muda::platform_impl::macos::ns_menu_item::
+/// MudaNSMenuItem0.22.3"，相等匹配永不命中（alpha.4 审计缺陷：
+/// 状态图从未设上，核心开显系统 ✓、关显空白）。标题仍须精确
+/// 「核心」：节点子项标题带延迟/候选后缀、TUN/系统代理标题不同，
+/// 均不会误判；系统菜单项类名不含 MudaNSMenuItem 也不会误判。
+pub fn core_state_image_target(title: &str, class_name: &str, tag: isize) -> bool {
+    tag == CORE_MENU_ITEM_TAG || (title == "核心" && class_name.contains("MudaNSMenuItem"))
+}
+
+/// 状态列上下文打包（纯函数）：托盘侧在每次建菜单/原地同步前把
+/// 当前图标状态与核心开关写入全局原子量，setState swizzle 据此
+/// 选 on 图颜色。bit3=有效位，bit2=core_running，bit0-1=圆点种类。
+pub fn pack_core_state_context(state: TrayIconState, core_running: bool) -> u8 {
+    let dot = match core_dot(state) {
+        CoreDot::Gray => 0,
+        CoreDot::Blue => 1,
+        CoreDot::Yellow => 2,
+        CoreDot::Green => 3,
+    };
+    0b1000 | if core_running { 0b0100 } else { 0 } | dot
+}
+
+pub fn unpack_core_state_context(packed: u8) -> Option<(TrayIconState, bool)> {
+    if packed & 0b1000 == 0 {
+        return None;
+    }
+    let state = match packed & 0b0011 {
+        0 => TrayIconState::Gray,
+        1 => TrayIconState::Blue,
+        2 => TrayIconState::Yellow,
+        _ => TrayIconState::Green,
+    };
+    Some((state, packed & 0b0100 != 0))
+}
+
+/// macOS 27 菜单图片正道修复（3.0.0-alpha 实验）：NSMenuItem 新增
+/// preferredImageVisibility，默认 Automatic 在链接 27 SDK 的应用里
+/// 隐藏全部菜单项图片；逐项设 Visible（原始值 1）opt-in 显示。
+pub const MENU_IMAGE_VISIBILITY_VISIBLE: isize = 1;
+
+/// swizzle 判定（纯函数）：设图后是否顺带设 preferredImageVisibility=1。
+/// 图片置空（清除图标）时不设；系统无此选择器（macOS <27）时不设，
+/// 自动 no-op，不做版本字符串判断。
+pub fn menu_image_should_show(has_image: bool, api_available: bool) -> bool {
+    has_image && api_available
+}
+
+/// 桌面入口（`hapfq open`）等窗口确认的判定（纯函数，3.0.0-alpha）：
+/// 置 show_window 待办后轮询守护的窗口确认状态。必须区分「托盘已
+/// 回退浏览器」与「等确认超时」：前者桌面入口不能再开第二个标签，
+/// 后者才由桌面入口回退浏览器。旧确认（时刻早于本次请求）不算数，
+/// 防上一次打开的残留误判。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAckDecision {
+    /// 窗口已显示，桌面入口完成
+    Shown,
+    /// 托盘创建窗口失败且已回退浏览器，桌面入口不要重复打开
+    TrayFallback,
+    /// 等确认超时，桌面入口回退浏览器
+    Timeout,
+    /// 继续等
+    Wait,
+}
+
+pub fn open_ack_decision(ack_at_ms: u64, ack_shown: bool, requested_at_ms: u64, waited_ms: u64, timeout_ms: u64) -> OpenAckDecision {
+    if ack_at_ms >= requested_at_ms && ack_at_ms > 0 {
+        return if ack_shown { OpenAckDecision::Shown } else { OpenAckDecision::TrayFallback };
+    }
+    if waited_ms >= timeout_ms {
+        return OpenAckDecision::Timeout;
+    }
+    OpenAckDecision::Wait
+}
+
+/// show_window 待办时效（3.0.0-alpha.3）：桌面入口等确认上限 8 秒，
+/// 托盘轮询与守护启动再留 4 秒余量；超过 12 秒的待办视为过期，
+/// 守护消费时直接丢弃，避免托盘迟到启动后与已回退的浏览器双开。
+pub const SHOW_WINDOW_TTL_MS: u64 = 12_000;
+
+pub fn show_window_fresh(requested_at_ms: u64, now_ms: u64) -> bool {
+    requested_at_ms > 0 && now_ms.saturating_sub(requested_at_ms) <= SHOW_WINDOW_TTL_MS
+}
+
+/// webview 导航恢复判定（纯函数，3.0.0-alpha.3）：探活持续上报守护
+/// 就绪状态；真实页面已请求加载后守护由不可达恢复可达时重载，修
+/// 导航途中守护死掉留下的 WebKit 错误页。内容进程被回收时，守护
+/// 可达直接重载真实页，不可达先回本地加载页等下一次就绪上升沿。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewRecovery {
+    None,
+    LoadReal,
+    ReloadReal,
+    ShowLoading,
+}
+
+pub fn webview_recovery(prev_ready: bool, ready: bool, loaded_real: bool, content_terminated: bool) -> WebviewRecovery {
+    if content_terminated {
+        return match (ready, loaded_real) {
+            (true, true) => WebviewRecovery::ReloadReal,
+            (true, false) => WebviewRecovery::LoadReal,
+            (false, _) => WebviewRecovery::ShowLoading,
+        };
+    }
+    if ready && !loaded_real {
+        return WebviewRecovery::LoadReal;
+    }
+    if ready && loaded_real && !prev_ready {
+        return WebviewRecovery::ReloadReal;
+    }
+    WebviewRecovery::None
+}
+
+/// 外链 scheme 白名单（纯函数，3.0.0-alpha.3）：应用窗口拦截到的
+/// 外链只允许 http/https/mailto 交系统打开。订阅 profileUrl 等
+/// 可控字符串不能借外链入口触发任意本地协议。
+pub fn external_url_allowed(url: &str) -> bool {
+    let Some((scheme, _)) = url.trim().split_once(':') else { return false };
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto")
+}
+
+/// 下载完成路径归并（纯函数，3.0.0-alpha.3）：macOS 完成回调不带
+/// 路径，用 started 阶段按 URL 捕获的目标路径补齐；Windows 完成
+/// 回调自带路径时优先用它。同 URL 多次下载按 FIFO 取最早一条。
+pub fn resolve_download_path(started: &mut Vec<(String, std::path::PathBuf)>, url: &str, completed_path: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let captured = started.iter().position(|(u, _)| u == url).map(|i| started.remove(i).1);
+    completed_path.or(captured)
+}
+
+/// 下载完成 toast 脚本（纯函数，3.0.0-alpha.3）：下载真正结束后
+/// 才报成功并写真实落盘路径；失败明说失败。路径经 JSON 字符串
+/// 转义后注入，页面无 toast 函数时静默跳过。
+pub fn download_toast_script(path: Option<&str>, success: bool) -> String {
+    let (msg, kind) = if success {
+        match path {
+            Some(p) if !p.is_empty() => (format!("已下载到：{p}"), "ok"),
+            _ => ("下载已完成".to_string(), "ok"),
+        }
+    } else {
+        ("下载失败，请重试".to_string(), "err")
+    };
+    let msg = serde_json::to_string(&msg).unwrap_or_else(|_| "\"下载状态已更新\"".to_string());
+    format!("if (typeof toast === 'function') toast({msg}, '{kind}', 6000);")
+}
+
+/// macOS LaunchAgent 路径判定（纯函数，3.0.0-alpha.3）：安装器
+/// 把守护 plist 装到 /Library/LaunchAgents 并删除用户目录旧 plist，
+/// 托盘自拉守护优先系统路径；系统路径不存在（旧安装/手工部署）
+/// 时才回退用户路径。
+pub fn macos_launch_agent_plist_path(home: &str, library_exists: bool) -> String {
+    if library_exists {
+        "/Library/LaunchAgents/com.hapfq.plist".to_string()
+    } else {
+        format!("{home}/Library/LaunchAgents/com.hapfq.plist")
+    }
+}
+
+/// 应用窗口导航判定（纯函数，3.0.0-alpha.2）：webview 只承载守护
+/// 页面本身——守护同源（回环 + 守护端口）放行；本地加载页的
+/// about:/data: 放行；其余（外链、mailto 等）一律交系统浏览器，
+/// 窗口不被外链带走困死（窗口无前进/后退按钮）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDecision {
+    /// 窗口内导航
+    Allow,
+    /// 拦截并交系统浏览器打开
+    External,
+}
+
+pub fn webview_nav_decision(url: &str, base_url: &str) -> NavDecision {
+    if url.starts_with("about:") || url.starts_with("data:") {
+        return NavDecision::Allow;
+    }
+    let base_port = base_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .and_then(|hp| hp.rsplit(':').next())
+        .unwrap_or("");
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    if let Some(rest) = rest {
+        let host_port = rest.split('/').next().unwrap_or("");
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, p),
+            None => (host_port, ""),
+        };
+        let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+        if loopback && !base_port.is_empty() && port == base_port {
+            return NavDecision::Allow;
+        }
+    }
+    NavDecision::External
 }
 
 /// 托盘状态快照（守护 GET /api/tray/status 的 data）。
@@ -176,6 +406,11 @@ pub struct TrayStatus {
     pub busy: bool,
     /// 守护重启恢复进行中（TUN 黄态来源之一）
     pub restoring: bool,
+    /// 待办动作（3.0.0-alpha）：显示应用窗口。守护在 GET /api/tray/status
+    /// 时取走（取后清零），托盘轮询拿到即显示 webview 窗口；动作接口
+    /// 返回的快照里恒为 false，不消费待办。
+    #[serde(default)]
+    pub show_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -685,7 +920,103 @@ mod tests {
             down_rate: 0,
             busy: false,
             restoring: false,
+            show_window: false,
         }
+    }
+
+    #[test]
+    fn menu_image_visibility_decision() {
+        // 有图且系统有新 API（macOS 27+）才设 Visible；清图不设；
+        // 旧系统无选择器自动 no-op
+        assert!(menu_image_should_show(true, true));
+        assert!(!menu_image_should_show(false, true));
+        assert!(!menu_image_should_show(true, false));
+        assert!(!menu_image_should_show(false, false));
+        assert_eq!(MENU_IMAGE_VISIBILITY_VISIBLE, 1);
+    }
+
+    #[test]
+    fn webview_nav_allows_only_daemon_origin() {
+        assert_eq!(webview_nav_decision("http://127.0.0.1:2017/", "http://127.0.0.1:2017"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("http://localhost:2017/nodes", "http://127.0.0.1:2017"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("about:blank", "http://127.0.0.1:2017"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("https://github.com/dardiao/HapFQ", "http://127.0.0.1:2017"), NavDecision::External);
+        assert_eq!(webview_nav_decision("http://127.0.0.1:20170/", "http://127.0.0.1:2017"), NavDecision::External);
+        assert_eq!(webview_nav_decision("http://127.0.0.1:2017.evil.example/", "http://127.0.0.1:2017"), NavDecision::External);
+        assert_eq!(webview_nav_decision("mailto:a@b.example", "http://127.0.0.1:2017"), NavDecision::External);
+    }
+
+    #[test]
+    fn open_ack_waits_for_fresh_confirmation() {
+        // 本次请求的确认已到：显示成功与托盘已回退必须分开判定，
+        // 否则桌面入口会在托盘已开浏览器后再开第二个标签
+        assert_eq!(open_ack_decision(1000, true, 900, 100, 8000), OpenAckDecision::Shown);
+        assert_eq!(open_ack_decision(1000, false, 900, 100, 8000), OpenAckDecision::TrayFallback);
+        // 旧确认（早于本次请求）不算数，继续等
+        assert_eq!(open_ack_decision(500, true, 900, 100, 8000), OpenAckDecision::Wait);
+        // 从未确认（ack_at=0）继续等；超时才由桌面入口回退浏览器
+        assert_eq!(open_ack_decision(0, false, 900, 100, 8000), OpenAckDecision::Wait);
+        assert_eq!(open_ack_decision(0, false, 900, 8000, 8000), OpenAckDecision::Timeout);
+        assert_eq!(open_ack_decision(500, true, 900, 9000, 8000), OpenAckDecision::Timeout);
+    }
+
+    #[test]
+    fn show_window_pending_expires_after_ttl() {
+        assert!(show_window_fresh(10_000, 10_000));
+        assert!(show_window_fresh(10_000, 22_000));
+        assert!(!show_window_fresh(10_000, 22_001));
+        assert!(!show_window_fresh(0, 10_000));
+        // 时钟回拨/同毫秒边界不误杀
+        assert!(show_window_fresh(10_000, 9_999));
+    }
+
+    #[test]
+    fn webview_recovery_reloads_on_ready_rising_edge() {
+        assert_eq!(webview_recovery(false, true, false, false), WebviewRecovery::LoadReal);
+        assert_eq!(webview_recovery(false, true, true, false), WebviewRecovery::ReloadReal);
+        assert_eq!(webview_recovery(true, true, true, false), WebviewRecovery::None);
+        assert_eq!(webview_recovery(true, false, true, false), WebviewRecovery::None);
+        assert_eq!(webview_recovery(false, true, true, true), WebviewRecovery::ReloadReal);
+        assert_eq!(webview_recovery(false, true, false, true), WebviewRecovery::LoadReal);
+        assert_eq!(webview_recovery(true, false, true, true), WebviewRecovery::ShowLoading);
+    }
+
+    #[test]
+    fn external_url_scheme_whitelist() {
+        assert!(external_url_allowed("https://example.com/?a=1&b=2"));
+        assert!(external_url_allowed("HTTP://example.com"));
+        assert!(external_url_allowed("mailto:a@b.example"));
+        assert!(!external_url_allowed("file:///etc/passwd"));
+        assert!(!external_url_allowed("javascript:alert(1)"));
+        assert!(!external_url_allowed("example.com/no-scheme"));
+        assert!(!external_url_allowed(""));
+    }
+
+    #[test]
+    fn download_path_resolution_and_toast_script() {
+        let mut started = vec![
+            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/one.json")),
+            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/two.json")),
+        ];
+        assert_eq!(
+            resolve_download_path(&mut started, "blob:one", None),
+            Some(std::path::PathBuf::from("/tmp/one.json"))
+        );
+        assert_eq!(
+            resolve_download_path(&mut started, "blob:one", Some(std::path::PathBuf::from("/tmp/done.json"))),
+            Some(std::path::PathBuf::from("/tmp/done.json"))
+        );
+        assert!(started.is_empty());
+        let script = download_toast_script(Some("/Users/x/Downloads/a\"b.json"), true);
+        assert!(script.contains("已下载到：/Users/x/Downloads/a\\\"b.json"));
+        assert!(script.contains("'ok'"));
+        assert!(download_toast_script(None, false).contains("下载失败"));
+    }
+
+    #[test]
+    fn macos_launch_agent_prefers_library_plist() {
+        assert_eq!(macos_launch_agent_plist_path("/Users/x", true), "/Library/LaunchAgents/com.hapfq.plist");
+        assert_eq!(macos_launch_agent_plist_path("/Users/x", false), "/Users/x/Library/LaunchAgents/com.hapfq.plist");
     }
 
     #[test]
@@ -717,6 +1048,36 @@ mod tests {
         for state in [TrayIconState::Gray, TrayIconState::Blue, TrayIconState::Yellow, TrayIconState::Green] {
             assert_eq!(center_rgb(&core_dot_icon_rgba(state)), core_dot_rgb(core_dot(state)));
         }
+    }
+
+    #[test]
+    fn core_state_column_decisions() {
+        // 状态列：checked 与核心开关同步；on 图四态同色、off 图恒灰
+        assert!(core_menu_checked(true));
+        assert!(!core_menu_checked(false));
+        assert_eq!(core_state_images(TrayIconState::Green, true), CoreStateImages { on: CoreDot::Green, off: CoreDot::Gray });
+        assert_eq!(core_state_images(TrayIconState::Blue, true).on, CoreDot::Blue);
+        assert_eq!(core_state_images(TrayIconState::Yellow, true).on, CoreDot::Yellow);
+        assert_eq!(core_state_images(TrayIconState::Gray, false), CoreStateImages { on: CoreDot::Gray, off: CoreDot::Gray });
+        // 目标判定：tag 标记优先；首次靠 Muda 类名 + 精确标题；
+        // 真勾选项（TUN/系统代理/节点）与系统菜单项不误判
+        assert!(core_state_image_target("核心", "MudaNSMenuItem", 0));
+        // muda 0.22.3 真实运行时类名（objc2 define_class! 无 #[name]，
+        // 带模块路径与版本后缀）：包含匹配必须命中，相等匹配会漏
+        assert!(core_state_image_target("核心", "muda::platform_impl::macos::ns_menu_item::MudaNSMenuItem0.22.3", 0));
+        assert!(!core_state_image_target("TUN", "muda::platform_impl::macos::ns_menu_item::MudaNSMenuItem0.22.3", 0));
+        assert!(core_state_image_target("核心", "NSMenuItem", CORE_MENU_ITEM_TAG));
+        assert!(!core_state_image_target("TUN", "MudaNSMenuItem", 0));
+        assert!(!core_state_image_target("系统代理", "MudaNSMenuItem", 0));
+        assert!(!core_state_image_target("核心 · 12ms", "MudaNSMenuItem", 0));
+        assert!(!core_state_image_target("核心", "NSMenuItem", 0));
+        // 上下文打包往返；无效位不解包
+        for (state, running) in [(TrayIconState::Gray, false), (TrayIconState::Blue, true), (TrayIconState::Yellow, true), (TrayIconState::Green, true)] {
+            assert_eq!(unpack_core_state_context(pack_core_state_context(state, running)), Some((state, running)));
+        }
+        assert_eq!(unpack_core_state_context(0), None);
+        // 状态列图尺寸落在状态列实际宽度内（14–16pt）
+        assert!((14.0..=16.0).contains(&CORE_STATE_IMAGE_SIZE_PT));
     }
 
     #[test]
