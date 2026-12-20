@@ -94,6 +94,8 @@ jobs:
           # 与本地 build-pkg-local.sh 对齐：包内必须带 VERSION，postinstall 靠它校验新守护版本
           echo "$VERSION" > pkgroot/usr/local/hapfq/VERSION
           chmod +x pkgroot/usr/local/hapfq/uninstall.sh
+          # HapFQ.app 入口壳（与本地 build-pkg-local.sh 共用同一脚本）
+          sh packaging/macos/make-app.sh pkgroot "$VERSION"
           pkgbuild --root pkgroot --scripts packaging/macos/scripts \
             --identifier com.hapfq --version "$VERSION" \
             --install-location / "HapFQ-${VERSION}-macos-${{ matrix.pkg_arch }}.pkg"

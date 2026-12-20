@@ -137,24 +137,11 @@ pub fn core_dot_icon_rgba(state: TrayIconState) -> Vec<u8> {
 /// NSMenuItem 图片（系统状态图与自绘 RGBA 均真机证实路径走通但无图，
 /// 2026-12-20），改把圆点画进标题文字，颜色与托盘图标同四态。
 /// Windows 菜单图片渲染正常，继续用图标圆点、标题不带 emoji。
-pub fn core_dot_emoji(state: TrayIconState) -> &'static str {
-    match core_dot(state) {
-        CoreDot::Gray => "⚪",
-        CoreDot::Blue => "🔵",
-        CoreDot::Yellow => "🟡",
-        CoreDot::Green => "🟢",
-    }
-}
-
-/// 「核心」菜单项标题：emoji_dot 为真时圆点跟在文字后（macOS 变通形态，
-/// 「核心」与其他菜单项文字对齐），否则纯文字（圆点走图标列，
-/// Windows 与 macOS 正道修复后统一）。
-pub fn core_item_title(state: TrayIconState, emoji_dot: bool) -> String {
-    if emoji_dot {
-        format!("核心 {}", core_dot_emoji(state))
-    } else {
-        "核心".into()
-    }
+/// 「核心」菜单项标题：恒为纯文字（圆点走状态列/图片列图形）。
+/// 2.6.16–2.6.17 的 emoji 圆点变通已退役（3.0.0-rc.1：状态列
+/// 圆点真机成立，emoji 路径删除，不再保留双轨）。
+pub fn core_item_title() -> &'static str {
+    "核心"
 }
 
 /// 「核心」状态列圆点图边长（pt）：macOS 菜单状态列约 14–16pt，
@@ -318,20 +305,140 @@ pub fn resolve_download_path(started: &mut Vec<(String, std::path::PathBuf)>, ur
     completed_path.or(captured)
 }
 
-/// 下载完成 toast 脚本（纯函数，3.0.0-alpha.3）：下载真正结束后
-/// 才报成功并写真实落盘路径；失败明说失败。路径经 JSON 字符串
-/// 转义后注入，页面无 toast 函数时静默跳过。
-pub fn download_toast_script(path: Option<&str>, success: bool) -> String {
-    let (msg, kind) = if success {
-        match path {
-            Some(p) if !p.is_empty() => (format!("已下载到：{p}"), "ok"),
-            _ => ("下载已完成".to_string(), "ok"),
-        }
-    } else {
-        ("下载失败，请重试".to_string(), "err")
-    };
-    let msg = serde_json::to_string(&msg).unwrap_or_else(|_| "\"下载状态已更新\"".to_string());
-    format!("if (typeof toast === 'function') toast({msg}, '{kind}', 6000);")
+/// 原生剪贴板粘贴回填脚本（纯函数，3.0.0-rc.2）：托盘进程读
+/// 系统剪贴板文本后注入页面 __hapfqPaste；文本经 JSON 字符串
+/// 转义，页面无该函数时静默跳过。空串表示剪贴板无文本。
+pub fn paste_text_script(text: &str) -> String {
+    let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    format!("if (typeof window.__hapfqPaste === 'function') window.__hapfqPaste({t});")
+}
+
+/// 下载提示无回调兜底时限（3.0.0-rc.5）：开始后 60 秒无任何
+/// 进度/完成回调，提示转「下载状态未知」并消失，防永久残留。
+pub const DOWNLOAD_TOAST_STALE_MS: u64 = 60_000;
+/// 下载完成提示自动消失时限（3.0.0-rc.5）。
+pub const DOWNLOAD_TOAST_DONE_MS: u64 = 3_000;
+/// 下载失败提示自动消失时限（3.0.0-rc.5）。
+pub const DOWNLOAD_TOAST_FAIL_MS: u64 = 5_000;
+
+/// 下载提示状态机（纯函数，3.0.0-rc.5）：单一提示元素全生命周期
+/// ——开始建提示、进度更新同一元素、完成/失败/超时在同一元素上
+/// 收尾自动消失；× 关闭后本轮后续回调一律忽略（防复活），新一轮
+/// 用户触发的 Started 才重新建提示。页面 JS 同构实现
+/// （ui.html __hapfqDownloadEvent），改判定两边一起改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadToastState {
+    Idle,
+    Active,
+    Finished,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadToastEvent {
+    /// 用户在页面触发下载（新一轮）
+    Started,
+    /// 原生 started/进度回调（带目标路径文案）
+    Progress,
+    Done,
+    Failed,
+    /// 60 秒无回调兜底
+    Stale,
+    /// 用户点 × 关闭
+    ClosedByUser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadToastAction {
+    Show,
+    Update,
+    FinishOk,
+    FinishErr,
+    FinishStale,
+    Ignore,
+}
+
+pub fn download_toast_transition(state: DownloadToastState, event: DownloadToastEvent) -> (DownloadToastState, DownloadToastAction) {
+    use DownloadToastAction::*;
+    use DownloadToastEvent::*;
+    use DownloadToastState::*;
+    match (state, event) {
+        (_, ClosedByUser) => (Dismissed, Ignore),
+        (Dismissed, Started) => (Active, Show),
+        (Dismissed, _) => (Dismissed, Ignore),
+        (Idle, Started) | (Idle, Progress) => (Active, Show),
+        (Idle, Done) => (Finished, FinishOk),
+        (Idle, Failed) => (Finished, FinishErr),
+        (Idle, Stale) => (Idle, Ignore),
+        (Active, Started) | (Active, Progress) => (Active, Update),
+        (Active, Done) => (Finished, FinishOk),
+        (Active, Failed) => (Finished, FinishErr),
+        (Active, Stale) => (Finished, FinishStale),
+        (Finished, Started) | (Finished, Progress) => (Active, Show),
+        (Finished, _) => (Finished, Ignore),
+    }
+}
+
+/// 下载事件注入脚本（纯函数，3.0.0-rc.5）：原生下载回调不再直
+/// 接新建 toast，改把事件喂给页面下载提示状态机
+/// __hapfqDownloadEvent（单一提示元素）；kind 取
+/// progress/done/failed，text 为路径或失败原因（可空）。文本经
+/// JSON 字符串转义，页面无该函数时静默跳过。
+pub fn download_event_script(kind: &str, text: Option<&str>) -> String {
+    let k = serde_json::to_string(kind).unwrap_or_else(|_| "\"progress\"".to_string());
+    let t = serde_json::to_string(text.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
+    format!("if (typeof window.__hapfqDownloadEvent === 'function') window.__hapfqDownloadEvent({k}, {t});")
+}
+
+/// 浏览器打开防抖窗口（3.0.0-rc.6）：浏览器模式下连点托盘
+/// 「打开 HapFQ 页面」会重复堆标签（真机证据 2026-12-20
+/// 21:19）；上次打开后 5 秒内的重复触发直接忽略。判定收敛
+/// 到托盘 open_page 与桌面入口 open_page_cmd 共用的落盘时刻
+/// （~/.hapfq/open-page-last.json），两条路径同一口径。
+pub const OPEN_PAGE_DEBOUNCE_MS: u64 = 5_000;
+
+/// 防抖判定（纯函数）：last_open_ms 为上次成功打开的 epoch
+/// 毫秒（0=从未打开）；距上次不足窗口期即防抖忽略。时钟回拨
+/// （now<last）按 0 间隔处理，同样防抖，不误开。
+pub fn open_page_debounced(last_open_ms: u64, now_ms: u64) -> bool {
+    last_open_ms > 0 && now_ms.saturating_sub(last_open_ms) < OPEN_PAGE_DEBOUNCE_MS
+}
+
+/// 重复标签心跳（3.0.0-rc.6，仅浏览器模式）：页面 localStorage
+/// 单键心跳 {tabId, bootId, at}，持有标签每 1.5 秒续约，
+/// 5 秒未续约视为过期可接管。页面 JS 与本组纯函数同构
+/// （tab_guard_action 镜像 __hapfqTabGuardTick），改判定两边
+/// 同改。应用窗口（window.ipc 存在）不写心跳、不受守护。
+pub const TAB_HEARTBEAT_RENEW_MS: u64 = 1_500;
+pub const TAB_HEARTBEAT_STALE_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabGuardAction {
+    /// 本标签持有心跳（写入/续约），正常使用
+    Claim,
+    /// 已有其他活跃标签持有，本标签显示重复提示
+    ShowDuplicate,
+}
+
+/// 心跳新鲜度（纯函数）：at 为持有者上次续约 epoch 毫秒
+/// （0=无心跳）；距今不超过过期窗口即新鲜。时钟回拨按新鲜
+/// 处理，不误接管。
+pub fn tab_heartbeat_fresh(at_ms: u64, now_ms: u64) -> bool {
+    at_ms > 0 && now_ms.saturating_sub(at_ms) <= TAB_HEARTBEAT_STALE_MS
+}
+
+/// 标签守护判定（纯函数）：holder 为心跳现持有者
+/// (tabId, 续约时刻)，None=无心跳。本标签持有→续约；
+/// 无心跳/心跳过期→接管持有；他人新鲜持有→重复提示。
+/// 「继续在此标签使用」按钮走强制接管（JS 直接写本标签
+/// 心跳），旧标签下次续约判定落到 ShowDuplicate 反显提示。
+pub fn tab_guard_action(own_tab_id: &str, holder: Option<(&str, u64)>, now_ms: u64) -> TabGuardAction {
+    match holder {
+        None => TabGuardAction::Claim,
+        Some((id, _)) if id == own_tab_id => TabGuardAction::Claim,
+        Some((_, at)) if tab_heartbeat_fresh(at, now_ms) => TabGuardAction::ShowDuplicate,
+        Some(_) => TabGuardAction::Claim,
+    }
 }
 
 /// macOS LaunchAgent 路径判定（纯函数，3.0.0-alpha.3）：安装器
@@ -411,6 +518,381 @@ pub struct TrayStatus {
     /// 返回的快照里恒为 false，不消费待办。
     #[serde(default)]
     pub show_window: bool,
+    /// 页面打开方式（3.0.0-rc.1）：window（应用窗口，默认）| browser。
+    /// 托盘菜单/桌面入口/恢复 pill 三入口统一按此判定；旧守护快照
+    /// 无此字段时默认 window。
+    #[serde(default = "default_page_open_mode")]
+    pub open_mode: String,
+    /// 隐藏应用窗口待办（3.0.0-rc.4）：守护在 GET /api/tray/status
+    /// 时取走（取后清零），托盘拿到即隐藏应用窗口（隐藏前落盘
+    /// 几何并上报显隐）；动作接口返回的快照里恒为 false。
+    #[serde(default)]
+    pub hide_window: bool,
+    /// 开浏览器页面待办（3.0.0-rc.4）：守护在 GET /api/tray/status
+    /// 时取走，托盘拿到即隐藏应用窗口并开系统浏览器标签（设置里
+    /// 从应用窗口切到浏览器模式保存后让用户落到浏览器页面）。
+    #[serde(default)]
+    pub open_browser: bool,
+}
+
+fn default_page_open_mode() -> String {
+    "window".to_string()
+}
+
+/// 页面打开方式归一化（纯函数）：只有显式 browser 走浏览器，
+/// 其余（window/空/非法旧值）一律应用窗口——打开方式写坏不能
+/// 让桌面入口落空。
+pub fn normalized_page_open_mode(mode: &str) -> &'static str {
+    if mode.trim() == "browser" {
+        "browser"
+    } else {
+        "window"
+    }
+}
+
+/// 三条打开入口是否走应用窗口（纯判定）：浏览器模式下托盘菜单、
+/// 桌面入口、恢复 pill 都改开系统浏览器，行为回到 2.6.x。
+pub fn open_entry_uses_window(mode: &str) -> bool {
+    normalized_page_open_mode(mode) == "window"
+}
+
+/// 更新/重启接管后是否恢复显示应用窗口（纯判定，3.0.0-rc.1）：
+/// 更新前窗口可见、托盘开着、打开方式为应用窗口、且没有更新的
+/// show_window 待办在途时才置恢复待办，防与桌面入口待办重复弹窗。
+pub fn window_restore_should_pend(intent_window_visible: bool, tray_enabled: bool, open_mode: &str, show_pending: bool) -> bool {
+    intent_window_visible && tray_enabled && open_entry_uses_window(open_mode) && !show_pending
+}
+
+/// 接管恢复的窗口显隐证据取较新者（纯判定，3.0.0-rc.2）：重启
+/// 意图快照在更新/重启流程开始时定格，安装数秒窗口内用户开关
+/// 窗口只更新 window-visible.json；取 at 较新的一份显隐，防接管
+/// 后恢复状态与实际相反。meta_at<=0（无证据文件）用意图值。
+pub fn window_evidence_newer(intent_visible: bool, intent_at: i64, meta_visible: bool, meta_at: i64) -> bool {
+    if meta_at > intent_at {
+        meta_visible
+    } else {
+        intent_visible
+    }
+}
+
+/// 应用窗口存在状态（3.0.0-rc.4 显隐决策输入）：未创建（托盘
+/// 还没建过窗口）/ 已创建但隐藏 / 已创建且可见。守护侧只知
+/// 可见与否（window_visible 上报），未创建与隐藏同按 Hidden
+/// 传入，隐藏动作对两者都是安全空转。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPresence {
+    NotCreated,
+    Hidden,
+    Visible,
+}
+
+/// 窗口显隐决策的触发来源（3.0.0-rc.4）：同一打开方式下不同
+/// 来源动作不同——如接管恢复在浏览器模式只隐藏不弹窗，设置
+/// 保存切浏览器则要让用户落到浏览器页面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTrigger {
+    /// 托盘菜单「打开 HapFQ 页面」
+    TrayOpenPage,
+    /// 应用窗口加载页「用浏览器打开」按钮（窗口内明确选浏览器）
+    BrowserButton,
+    /// 设置保存：from_window=保存发生在应用窗口页面（页面凭
+    /// window.ipc 标识来源）；mode_changed=打开方式本次真的变了
+    SettingsSaved { from_window: bool, mode_changed: bool },
+    /// show_window 待办被托盘消费（桌面入口/托盘菜单置位）
+    ShowPending,
+    /// 接管恢复待办被托盘消费（更新/重启接管、恢复托盘 pill）
+    RestorePending,
+    /// 桌面入口（`hapfq open`）守护侧判定
+    DesktopOpen,
+}
+
+/// 窗口显隐动作（3.0.0-rc.4）：执行方（托盘/守护）据此隐藏、
+/// 显示或开浏览器。HideAndOpenBrowser 与 OpenBrowser 的差别只
+/// 在窗口是否需要隐藏（隐藏前落盘几何并上报显隐证据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    /// 显示应用窗口（沿用既有 show 路径，创建失败回退浏览器）
+    Show,
+    /// 隐藏应用窗口并开系统浏览器标签（单页面面切换）
+    HideAndOpenBrowser,
+    /// 只开系统浏览器标签（窗口未创建/已隐藏，无需隐藏）
+    OpenBrowser,
+    /// 只隐藏应用窗口（确保隐藏，不开新页面）
+    HideOnly,
+    /// 无动作
+    None,
+}
+
+/// 窗口显隐决策（纯函数，3.0.0-rc.4）：打开方式 × 窗口状态 ×
+/// 触发来源 → 动作。核心不变式：浏览器模式下应用窗口不得与
+/// 浏览器页面同时开着（双开状态打架，rc.3 真机缺陷）——凡
+/// 浏览器模式的打开类触发都先隐藏窗口再开浏览器；设置保存
+/// 切到浏览器时，在应用窗口里保存的要落到浏览器页面，在
+/// 浏览器里保存的只需确保窗口隐藏；切回应用窗口模式才显示
+/// 窗口，无关保存不弹窗。接管恢复在浏览器模式只隐藏不弹窗
+/// （没人要求打开页面），切回应用模式后恢复逻辑照常显示。
+pub fn window_visibility_action(mode: &str, presence: WindowPresence, trigger: WindowTrigger) -> WindowAction {
+    let browser = normalized_page_open_mode(mode) == "browser";
+    let visible = presence == WindowPresence::Visible;
+    match trigger {
+        // 加载页按钮是窗口内明确选浏览器，与打开方式无关
+        WindowTrigger::BrowserButton => {
+            if visible { WindowAction::HideAndOpenBrowser } else { WindowAction::OpenBrowser }
+        }
+        WindowTrigger::TrayOpenPage | WindowTrigger::ShowPending | WindowTrigger::DesktopOpen => {
+            if !browser {
+                WindowAction::Show
+            } else if visible {
+                WindowAction::HideAndOpenBrowser
+            } else {
+                WindowAction::OpenBrowser
+            }
+        }
+        WindowTrigger::RestorePending => {
+            if !browser {
+                WindowAction::Show
+            } else if visible {
+                WindowAction::HideOnly
+            } else {
+                WindowAction::None
+            }
+        }
+        WindowTrigger::SettingsSaved { from_window, mode_changed } => {
+            if browser {
+                if from_window {
+                    // 在应用窗口里切到浏览器：隐藏窗口并开浏览器，
+                    // 让用户落到浏览器页面；方式没变（浏览器→浏览器）
+                    // 的无关保存不把人从窗口里赶走，双开残留由托盘
+                    // 打开页面/浏览器侧保存收敛
+                    if mode_changed { WindowAction::HideAndOpenBrowser } else { WindowAction::None }
+                } else if visible {
+                    // 在浏览器里保存：确保应用窗口隐藏（收敛双开）
+                    WindowAction::HideOnly
+                } else {
+                    WindowAction::None
+                }
+            } else if mode_changed {
+                // 切回应用窗口模式：显示应用窗口（既有 show 路径）
+                WindowAction::Show
+            } else {
+                WindowAction::None
+            }
+        }
+    }
+}
+
+/// 托盘快照待办合并决策（纯函数，3.0.0-rc.4）：一轮状态轮询
+/// 可同时带 show/hide/open_browser 多个待办（模式切换与桌面
+/// 入口竞态），合并成单个动作防重复开浏览器标签。优先级：
+/// open_browser（设置切换已明确要落浏览器）> show（按
+/// ShowPending 判定，浏览器模式开浏览器并回确认）> hide。
+/// 桌面入口等确认超时后守护清 show 只留 hide，走 HideOnly。
+pub fn snapshot_window_action(mode: &str, presence: WindowPresence, show_pending: bool, hide_pending: bool, open_browser_pending: bool) -> WindowAction {
+    if open_browser_pending {
+        if presence == WindowPresence::Visible {
+            WindowAction::HideAndOpenBrowser
+        } else {
+            WindowAction::OpenBrowser
+        }
+    } else if show_pending {
+        window_visibility_action(mode, presence, WindowTrigger::ShowPending)
+    } else if hide_pending {
+        WindowAction::HideOnly
+    } else {
+        WindowAction::None
+    }
+}
+
+/// 应用窗口创建失败的页面明示文案（纯函数，3.0.0-rc.1）：窗口
+/// 创建失败已回退浏览器时经守护通知通道 toast 一次，说明原因
+/// 与出路，不让用户对着浏览器标签猜。Windows 最常见原因是缺
+/// WebView2 运行时（老 Win10），明说且不捆绑运行时。
+pub fn window_create_failure_notice(is_windows: bool) -> &'static str {
+    if is_windows {
+        "应用窗口打开失败（可能缺少 WebView2 运行时），已改用浏览器打开页面。可安装 Microsoft Edge WebView2 运行时后重试，或在设置里把打开方式固定为浏览器"
+    } else {
+        "应用窗口打开失败，已改用浏览器打开页面。可在设置里把打开方式固定为浏览器"
+    }
+}
+
+/// 应用窗口几何（逻辑坐标，3.0.0-rc.1 窗口记忆）：存
+/// ~/.hapfq/webview/window.json，托盘重启后恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
+}
+
+pub const WINDOW_DEFAULT_WIDTH: f64 = 1100.0;
+pub const WINDOW_DEFAULT_HEIGHT: f64 = 760.0;
+pub const WINDOW_MIN_WIDTH: f64 = 900.0;
+pub const WINDOW_MIN_HEIGHT: f64 = 600.0;
+
+impl Default for WindowGeometry {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, width: WINDOW_DEFAULT_WIDTH, height: WINDOW_DEFAULT_HEIGHT, maximized: false }
+    }
+}
+
+/// 窗口几何钳制（纯函数）：把保存的几何钳回可见区。选与保存矩形
+/// 交集最大的显示器，尺寸钳到 [最小尺寸, 该显示器尺寸]、位置钳到
+/// 完全落在该显示器内（多屏拔掉后窗口不会丢到屏外）；无保存值或
+/// 与任何显示器都无交集时在主显示器居中；无显示器信息时回默认
+/// 尺寸原点。monitors 为逻辑坐标 (x, y, w, h)，首项为主显示器。
+pub fn clamp_window_geometry(saved: Option<WindowGeometry>, monitors: &[(f64, f64, f64, f64)]) -> WindowGeometry {
+    let centered = |m: (f64, f64, f64, f64), w: f64, h: f64, maximized: bool| WindowGeometry {
+        x: m.0 + ((m.2 - w) / 2.0).max(0.0),
+        y: m.1 + ((m.3 - h) / 2.0).max(0.0),
+        width: w,
+        height: h,
+        maximized,
+    };
+    let Some(primary) = monitors.first().copied() else {
+        return WindowGeometry::default();
+    };
+    let Some(g) = saved else {
+        return centered(primary, WINDOW_DEFAULT_WIDTH.min(primary.2), WINDOW_DEFAULT_HEIGHT.min(primary.3), false);
+    };
+    // 找交集最大的显示器；保存矩形退化（尺寸非正）按无交集处理
+    let mut best: Option<((f64, f64, f64, f64), f64)> = None;
+    if g.width > 0.0 && g.height > 0.0 {
+        for m in monitors {
+            let iw = (g.x + g.width).min(m.0 + m.2) - g.x.max(m.0);
+            let ih = (g.y + g.height).min(m.1 + m.3) - g.y.max(m.1);
+            if iw > 0.0 && ih > 0.0 {
+                let area = iw * ih;
+                if best.map(|(_, a)| area > a).unwrap_or(true) {
+                    best = Some((*m, area));
+                }
+            }
+        }
+    }
+    let Some((m, _)) = best else {
+        return centered(primary, WINDOW_DEFAULT_WIDTH.min(primary.2), WINDOW_DEFAULT_HEIGHT.min(primary.3), false);
+    };
+    let w = g.width.clamp(WINDOW_MIN_WIDTH.min(m.2), m.2);
+    let h = g.height.clamp(WINDOW_MIN_HEIGHT.min(m.3), m.3);
+    WindowGeometry {
+        x: g.x.clamp(m.0, (m.0 + m.2 - w).max(m.0)),
+        y: g.y.clamp(m.1, (m.1 + m.3 - h).max(m.1)),
+        width: w,
+        height: h,
+        maximized: g.maximized,
+    }
+}
+
+/// 窗口现读矩形（逻辑坐标，3.0.0-rc.7）：保存时从窗口句柄现读
+/// outer_size/outer_position 后换算成的内尺寸矩形（x/y 为外框
+/// 左上、width/height 为内容区尺寸，与 WindowGeometry 同口径）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveWindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 几何合并（纯函数，rc.7）：事件只作触发，落盘值来自现读矩形。
+/// 最小化不写（Windows 最小化 Resized(0,0)+图标位会污染记忆）；
+/// 最大化只记标记、保留上次非最大化矩形（取消最大化回到原
+/// 位置尺寸）；现读失败/退化（live=None）保持现值；其余情况
+/// 现读矩形成为新的正常矩形。rc.5 真机缺陷：macOS 上 wry 建
+/// webview 时 setContentView 换掉 tao 的 ns_view，tao
+/// inner_size() 读已脱离窗口的旧 view 帧、恒为建窗尺寸，位置
+/// 走 outer_position 实时帧正常——尺寸永远存默认 1100×760。
+/// 现读改走 outer_size（NSWindow 帧实时值）减建窗时测得的
+/// 边框差，合并判定抽此纯函数单测。
+pub fn merge_window_geometry(
+    current: WindowGeometry,
+    live: Option<LiveWindowRect>,
+    maximized: bool,
+    minimized: bool,
+) -> WindowGeometry {
+    if minimized {
+        return current;
+    }
+    if maximized {
+        return WindowGeometry { maximized: true, ..current };
+    }
+    match live {
+        Some(r) if r.width > 0.0 && r.height > 0.0 => WindowGeometry {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            maximized: false,
+        },
+        _ => current,
+    }
+}
+
+/// 窗口几何落盘节流窗（毫秒，rc.3）：leading+trailing——首个
+/// 几何事件立即写，后续事件合并，静默满窗后 tick 写最终值。
+/// 保证拖完 200ms 内最终几何已落盘，拉大后马上点托盘「重启
+/// 守护」（守护重启会杀旧托盘）也不丢尺寸（rc.1 真机缺陷：
+/// 500ms 防抖以「距上次落盘」计时且重启路径不强制保存，菜单
+/// tracking 期间 tick 尾随 flush 未赶上托盘被杀，window.json
+/// 停在默认几何）。
+pub const GEOMETRY_SAVE_THROTTLE_MS: u64 = 200;
+
+/// 几何落盘节流判定（纯函数状态机）：时间以单调毫秒传入，
+/// 不读时钟，事件序列可单测复现。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GeometrySaveThrottle {
+    /// 上次实际写盘时刻（None=从未写过）
+    last_write_ms: Option<u64>,
+    /// 有未落盘的几何变更
+    pending: bool,
+    /// 最近一次几何事件时刻（trailing 静默窗从它起算）
+    last_event_ms: u64,
+}
+
+/// 几何事件后节流动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeometrySaveAction {
+    /// 立即写盘（leading edge 或距上次写盘已满窗）
+    WriteNow,
+    /// 已合并，等 tick 在静默满窗后写最终值
+    WaitTrailing,
+}
+
+impl GeometrySaveThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 几何事件到达：距上次写盘满窗（含从未写过）立即写，
+    /// 否则标记 pending 等 trailing。now_ms 为单调毫秒。
+    pub fn on_event(&mut self, now_ms: u64) -> GeometrySaveAction {
+        self.last_event_ms = now_ms;
+        match self.last_write_ms {
+            None => GeometrySaveAction::WriteNow,
+            Some(w) if now_ms.saturating_sub(w) >= GEOMETRY_SAVE_THROTTLE_MS => GeometrySaveAction::WriteNow,
+            Some(_) => {
+                self.pending = true;
+                GeometrySaveAction::WaitTrailing
+            }
+        }
+    }
+
+    /// tick 检查：pending 且距最近事件静默满窗 → 应写最终值。
+    pub fn on_tick(&mut self, now_ms: u64) -> bool {
+        self.pending && now_ms.saturating_sub(self.last_event_ms) >= GEOMETRY_SAVE_THROTTLE_MS
+    }
+
+    /// 写盘成功后登记：清 pending、记写盘时刻。
+    pub fn mark_written(&mut self, now_ms: u64) {
+        self.last_write_ms = Some(now_ms);
+        self.pending = false;
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -921,6 +1403,9 @@ mod tests {
             busy: false,
             restoring: false,
             show_window: false,
+            open_mode: "window".into(),
+            hide_window: false,
+            open_browser: false,
         }
     }
 
@@ -1007,10 +1492,84 @@ mod tests {
             Some(std::path::PathBuf::from("/tmp/done.json"))
         );
         assert!(started.is_empty());
-        let script = download_toast_script(Some("/Users/x/Downloads/a\"b.json"), true);
-        assert!(script.contains("已下载到：/Users/x/Downloads/a\\\"b.json"));
-        assert!(script.contains("'ok'"));
-        assert!(download_toast_script(None, false).contains("下载失败"));
+        let script = download_event_script("done", Some("/Users/x/Downloads/a\"b.json"));
+        assert!(script.contains("window.__hapfqDownloadEvent(\"done\", \"/Users/x/Downloads/a\\\"b.json\")"));
+        assert!(script.contains("typeof window.__hapfqDownloadEvent === 'function'"));
+        assert!(download_event_script("failed", None).contains("\"failed\", \"\""));
+    }
+
+    #[test]
+    fn open_page_debounce_window() {
+        // 从未打开（0）不防抖
+        assert!(!open_page_debounced(0, 100_000));
+        // 窗口期内重复触发防抖，边界（恰好 5 秒）放行
+        assert!(open_page_debounced(100_000, 100_000));
+        assert!(open_page_debounced(100_000, 104_999));
+        assert!(!open_page_debounced(100_000, 105_000));
+        assert!(!open_page_debounced(100_000, 200_000));
+        // 时钟回拨按 0 间隔防抖，不误开
+        assert!(open_page_debounced(100_000, 99_000));
+    }
+
+    #[test]
+    fn tab_guard_heartbeat_decision() {
+        use TabGuardAction::*;
+        // 无心跳 → 本标签持有
+        assert_eq!(tab_guard_action("me", None, 10_000), Claim);
+        // 本标签持有 → 续约
+        assert_eq!(tab_guard_action("me", Some(("me", 9_000)), 10_000), Claim);
+        // 他人新鲜持有 → 重复提示（边界 5 秒内含 5 秒）
+        assert_eq!(tab_guard_action("me", Some(("other", 9_000)), 10_000), ShowDuplicate);
+        assert_eq!(tab_guard_action("me", Some(("other", 5_000)), 10_000), ShowDuplicate);
+        // 他人心跳过期 → 接管持有
+        assert_eq!(tab_guard_action("me", Some(("other", 4_999)), 10_000), Claim);
+        assert_eq!(tab_guard_action("me", Some(("other", 0)), 10_000), Claim);
+        // 时钟回拨按新鲜，不误接管
+        assert!(tab_heartbeat_fresh(10_000, 9_000));
+        assert!(!tab_heartbeat_fresh(0, 9_000));
+        // 接管后旧标签视角：持有者已变他人且新鲜 → 反显提示
+        assert_eq!(tab_guard_action("other", Some(("me", 10_000)), 10_500), ShowDuplicate);
+    }
+
+    #[test]
+    fn download_toast_state_machine() {
+        use DownloadToastAction::*;
+        use DownloadToastEvent::*;
+        use DownloadToastState::*;
+        // 正常一轮：开始建提示 → 进度更新同一元素 → 完成收尾
+        let (s, a) = download_toast_transition(Idle, Started);
+        assert_eq!((s, a), (Active, Show));
+        let (s, a) = download_toast_transition(s, Progress);
+        assert_eq!((s, a), (Active, Update));
+        let (s, a) = download_toast_transition(s, Done);
+        assert_eq!((s, a), (Finished, FinishOk));
+        // 完成后再来迟到回调不复活；新一轮 Started 重新建
+        assert_eq!(download_toast_transition(s, Done), (Finished, Ignore));
+        assert_eq!(download_toast_transition(s, Started), (Active, Show));
+        // 失败收尾
+        assert_eq!(download_toast_transition(Active, Failed), (Finished, FinishErr));
+        // 60 秒无回调兜底清；空闲时 Stale 无动作
+        assert_eq!(download_toast_transition(Active, Stale), (Finished, FinishStale));
+        assert_eq!(download_toast_transition(Idle, Stale), (Idle, Ignore));
+        // 手动关后本轮回调全忽略，新一轮 Started 才重建
+        let (s, a) = download_toast_transition(Active, ClosedByUser);
+        assert_eq!((s, a), (Dismissed, Ignore));
+        assert_eq!(download_toast_transition(s, Progress), (Dismissed, Ignore));
+        assert_eq!(download_toast_transition(s, Done), (Dismissed, Ignore));
+        assert_eq!(download_toast_transition(s, Started), (Active, Show));
+        // 原生进度先到（页面 Started 丢失）也能建提示
+        assert_eq!(download_toast_transition(Idle, Progress), (Active, Show));
+        assert_eq!(DOWNLOAD_TOAST_STALE_MS, 60_000);
+        assert_eq!(DOWNLOAD_TOAST_DONE_MS, 3_000);
+        assert_eq!(DOWNLOAD_TOAST_FAIL_MS, 5_000);
+    }
+
+    #[test]
+    fn paste_text_script_escapes_and_guards() {
+        let script = paste_text_script("a\"b\nc");
+        assert!(script.contains("window.__hapfqPaste(\"a\\\"b\\nc\")"));
+        assert!(script.contains("typeof window.__hapfqPaste === 'function'"));
+        assert!(paste_text_script("").contains("__hapfqPaste(\"\")"));
     }
 
     #[test]
@@ -1081,15 +1640,219 @@ mod tests {
     }
 
     #[test]
-    fn core_item_title_emoji_dot_per_state() {
-        // macOS 标题圆点跟在文字后（「核心」与其他菜单项对齐），四态与
-        // 托盘图标同色；Windows 纯文字（图标圆点）。
-        assert_eq!(core_item_title(TrayIconState::Green, true), "核心 🟢");
-        assert_eq!(core_item_title(TrayIconState::Blue, true), "核心 🔵");
-        assert_eq!(core_item_title(TrayIconState::Yellow, true), "核心 🟡");
-        assert_eq!(core_item_title(TrayIconState::Gray, true), "核心 ⚪");
-        assert_eq!(core_item_title(TrayIconState::Green, false), "核心");
-        assert_eq!(core_item_title(TrayIconState::Gray, false), "核心");
+    fn core_item_title_is_plain_text() {
+        // emoji 圆点变通已退役：标题恒为纯文字，圆点走状态列/图片列图形
+        assert_eq!(core_item_title(), "核心");
+    }
+
+    #[test]
+    fn page_open_mode_normalization() {
+        assert_eq!(normalized_page_open_mode("browser"), "browser");
+        assert_eq!(normalized_page_open_mode(" browser "), "browser");
+        assert_eq!(normalized_page_open_mode("window"), "window");
+        assert_eq!(normalized_page_open_mode(""), "window");
+        assert_eq!(normalized_page_open_mode("garbage"), "window");
+        assert!(open_entry_uses_window("window"));
+        assert!(!open_entry_uses_window("browser"));
+        // TrayStatus 旧 JSON 无 openMode 时默认 window
+        let v = serde_json::to_value(status(true, TunState::Running)).unwrap();
+        assert_eq!(v["openMode"], "window");
+    }
+
+    #[test]
+    fn window_restore_pending_decision() {
+        // 更新前窗口可见 + 托盘开 + 窗口模式 + 无待办在途 → 置恢复待办
+        assert!(window_restore_should_pend(true, true, "window", false));
+        // 窗口原本没开：不恢复
+        assert!(!window_restore_should_pend(false, true, "window", false));
+        // 托盘关：托盘进程不在，置待办也无人消费
+        assert!(!window_restore_should_pend(true, false, "window", false));
+        // 浏览器模式：浏览器标签不归守护恢复
+        assert!(!window_restore_should_pend(true, true, "browser", false));
+        // 已有 show_window 待办：不重复置，防双弹窗
+        assert!(!window_restore_should_pend(true, true, "window", true));
+    }
+
+    #[test]
+    fn window_evidence_takes_newer() {
+        // meta 较新：安装窗口期内关掉窗口 → 不恢复
+        assert!(!window_evidence_newer(true, 100, false, 200));
+        // meta 较新：安装窗口期内打开窗口 → 恢复
+        assert!(window_evidence_newer(false, 100, true, 200));
+        // 意图较新或无 meta：用意图值
+        assert!(window_evidence_newer(true, 200, false, 100));
+        assert!(window_evidence_newer(true, 100, false, 0));
+        assert!(!window_evidence_newer(false, 100, true, 100));
+    }
+
+    #[test]
+    fn window_visibility_action_matrix() {
+        use WindowAction::*;
+        use WindowPresence::*;
+        use WindowTrigger::*;
+        // 托盘打开页面：窗口模式显示窗口；浏览器模式开浏览器且
+        // 窗口可见时先隐藏（rc.3 真机双开缺陷），未创建/已隐藏只开浏览器
+        assert_eq!(window_visibility_action("window", Visible, TrayOpenPage), Show);
+        assert_eq!(window_visibility_action("window", NotCreated, TrayOpenPage), Show);
+        assert_eq!(window_visibility_action("browser", Visible, TrayOpenPage), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Hidden, TrayOpenPage), OpenBrowser);
+        assert_eq!(window_visibility_action("browser", NotCreated, TrayOpenPage), OpenBrowser);
+        // show 待办与桌面入口同判定
+        assert_eq!(window_visibility_action("browser", Visible, ShowPending), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("window", Hidden, ShowPending), Show);
+        assert_eq!(window_visibility_action("browser", Visible, DesktopOpen), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("window", Visible, DesktopOpen), Show);
+        // 加载页浏览器按钮与打开方式无关：窗口内选浏览器即隐藏+开浏览器
+        assert_eq!(window_visibility_action("window", Visible, BrowserButton), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Visible, BrowserButton), HideAndOpenBrowser);
+        // 设置保存切浏览器：窗口内保存落到浏览器页面；浏览器内
+        // 保存只确保窗口隐藏；方式没变的窗口内无关保存不赶人
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: true }), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: true }), HideOnly);
+        assert_eq!(window_visibility_action("browser", Hidden, SettingsSaved { from_window: false, mode_changed: true }), None);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: false }), HideOnly);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: false }), None);
+        // 设置保存切回窗口模式：显示窗口；窗口模式无关保存不弹窗
+        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: true }), Show);
+        assert_eq!(window_visibility_action("window", Visible, SettingsSaved { from_window: true, mode_changed: true }), Show);
+        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: false }), None);
+        // 接管恢复：窗口模式显示；浏览器模式只隐藏不弹窗
+        // （更新接管不得把应用窗口复活），切回窗口模式后照常显示
+        assert_eq!(window_visibility_action("window", Hidden, RestorePending), Show);
+        assert_eq!(window_visibility_action("browser", Visible, RestorePending), HideOnly);
+        assert_eq!(window_visibility_action("browser", Hidden, RestorePending), None);
+        assert_eq!(window_visibility_action("browser", NotCreated, RestorePending), None);
+        // 非法打开方式按窗口模式处理（与归一化同口径）
+        assert_eq!(window_visibility_action("garbage", Visible, TrayOpenPage), Show);
+    }
+
+    #[test]
+    fn snapshot_window_action_merges_pendings() {
+        use WindowAction::*;
+        use WindowPresence::*;
+        // 无待办无动作
+        assert_eq!(snapshot_window_action("window", Visible, false, false, false), None);
+        assert_eq!(snapshot_window_action("browser", Visible, false, false, false), None);
+        // open_browser 优先：只开一次浏览器，窗口可见先隐藏
+        assert_eq!(snapshot_window_action("browser", Visible, true, true, true), HideAndOpenBrowser);
+        assert_eq!(snapshot_window_action("browser", Hidden, false, false, true), OpenBrowser);
+        // show 次之：浏览器模式开浏览器（桌面入口凭确认收尾），
+        // 与 hide 同轮也不降级成只隐藏（浏览器还没人开）
+        assert_eq!(snapshot_window_action("browser", Visible, true, true, false), HideAndOpenBrowser);
+        assert_eq!(snapshot_window_action("browser", Hidden, true, false, false), OpenBrowser);
+        assert_eq!(snapshot_window_action("window", Hidden, true, false, false), Show);
+        // 只剩 hide：隐藏窗口（桌面入口超时已自开浏览器）
+        assert_eq!(snapshot_window_action("browser", Visible, false, true, false), HideOnly);
+        assert_eq!(snapshot_window_action("window", Visible, false, true, false), HideOnly);
+    }
+
+    #[test]
+    fn window_create_failure_notice_names_webview2_on_windows() {
+        assert!(window_create_failure_notice(true).contains("WebView2"));
+        assert!(window_create_failure_notice(true).contains("浏览器"));
+        assert!(!window_create_failure_notice(false).contains("WebView2"));
+        assert!(window_create_failure_notice(false).contains("浏览器"));
+    }
+
+    #[test]
+    fn window_geometry_clamp_keeps_window_visible() {
+        let monitors = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 1280.0, 800.0)];
+        // 无保存值：主屏居中默认尺寸
+        let g = clamp_window_geometry(None, &monitors);
+        assert_eq!((g.width, g.height), (WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
+        assert_eq!((g.x, g.y), ((1920.0 - WINDOW_DEFAULT_WIDTH) / 2.0, (1080.0 - WINDOW_DEFAULT_HEIGHT) / 2.0));
+        // 保存值在副屏内：原样保留（含最大化标记）
+        let saved = WindowGeometry { x: 2000.0, y: 100.0, width: 1000.0, height: 700.0, maximized: true };
+        assert_eq!(clamp_window_geometry(Some(saved), &monitors), saved);
+        // 副屏被拔掉（只剩主屏）：钳回主屏内
+        let g = clamp_window_geometry(Some(saved), &monitors[..1]);
+        assert!(g.x >= 0.0 && g.x + g.width <= 1920.0 && g.y >= 0.0 && g.y + g.height <= 1080.0);
+        // 尺寸超屏：钳到显示器尺寸；尺寸过小：钳到最小尺寸
+        let big = WindowGeometry { x: 0.0, y: 0.0, width: 4000.0, height: 3000.0, maximized: false };
+        let g = clamp_window_geometry(Some(big), &monitors);
+        assert_eq!((g.width, g.height), (1920.0, 1080.0));
+        let small = WindowGeometry { x: 10.0, y: 10.0, width: 300.0, height: 200.0, maximized: false };
+        let g = clamp_window_geometry(Some(small), &monitors);
+        assert_eq!((g.width, g.height), (WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT));
+        // 完全在屏外：回主屏居中
+        let off = WindowGeometry { x: -5000.0, y: -5000.0, width: 1000.0, height: 700.0, maximized: false };
+        let g = clamp_window_geometry(Some(off), &monitors);
+        assert!(g.x >= 0.0 && g.y >= 0.0);
+        // 无显示器信息：默认几何
+        assert_eq!(clamp_window_geometry(Some(saved), &[]), WindowGeometry::default());
+        // JSON 往返（camelCase）
+        let v = serde_json::to_value(saved).unwrap();
+        assert_eq!(v["maximized"], true);
+        assert_eq!(serde_json::from_value::<WindowGeometry>(v).unwrap(), saved);
+    }
+
+    #[test]
+    fn geometry_save_throttle_leading_trailing() {
+        // 模拟拖动事件序列：t=0 首事件立即写（leading），
+        // 50/120ms 合并，静默满 200ms 后 tick 写最终值；
+        // 全程写盘 2 次，最终值=最后事件几何
+        let mut th = GeometrySaveThrottle::new();
+        let mut writes: Vec<(u64, f64)> = Vec::new();
+        let mut width = 1100.0;
+        for (t, w) in [(0u64, 1150.0f64), (50, 1300.0), (120, 1450.0)] {
+            width = w;
+            if th.on_event(t) == GeometrySaveAction::WriteNow {
+                writes.push((t, width));
+                th.mark_written(t);
+            }
+        }
+        assert_eq!(writes, vec![(0, 1150.0)]);
+        assert!(th.is_pending());
+        assert!(!th.on_tick(300), "距最近事件 180ms 未满静默窗");
+        assert!(th.on_tick(320), "静默满 200ms 应写最终值");
+        writes.push((320, width));
+        th.mark_written(320);
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[1].1, 1450.0, "trailing 写的是最终几何");
+        assert!(!th.is_pending());
+        assert!(!th.on_tick(1000), "无 pending 时 tick 不写");
+
+        // 拖完后间隔满窗的孤立事件：leading 立即写，不等 trailing
+        assert_eq!(th.on_event(600), GeometrySaveAction::WriteNow);
+        th.mark_written(600);
+        // 窗内连续事件只合并一次 trailing
+        assert_eq!(th.on_event(650), GeometrySaveAction::WaitTrailing);
+        assert_eq!(th.on_event(700), GeometrySaveAction::WaitTrailing);
+        assert!(!th.on_tick(850));
+        assert!(th.on_tick(900));
+    }
+
+    #[test]
+    fn merge_window_geometry_uses_live_rect() {
+        // 拉大序列：默认 1100×760 → 拖拽中 1300×900 → 拉大后
+        // 1600×1000，落盘值必须是拉大后尺寸（rc.5 真机缺陷：
+        // 尺寸取自 wry 换掉的旧 view 帧，恒为建窗值 1100×760）
+        let start = WindowGeometry { x: 110.0, y: 76.0, width: 1100.0, height: 760.0, maximized: false };
+        let mid = LiveWindowRect { x: 110.0, y: 76.0, width: 1300.0, height: 900.0 };
+        let g = merge_window_geometry(start, Some(mid), false, false);
+        assert_eq!((g.width, g.height), (1300.0, 900.0));
+        let big = LiveWindowRect { x: 146.0, y: 141.0, width: 1600.0, height: 1000.0 };
+        let g = merge_window_geometry(g, Some(big), false, false);
+        assert_eq!((g.x, g.y, g.width, g.height), (146.0, 141.0, 1600.0, 1000.0));
+        assert!(!g.maximized);
+
+        // 最大化：只记标记，现读的全屏矩形不覆盖正常矩形
+        let full = LiveWindowRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let g = merge_window_geometry(g, Some(full), true, false);
+        assert!(g.maximized);
+        assert_eq!((g.x, g.y, g.width, g.height), (146.0, 141.0, 1600.0, 1000.0), "最大化保留正常矩形");
+        // 取消最大化：现读矩形重新成为正常矩形、标记清除
+        let g = merge_window_geometry(g, Some(big), false, false);
+        assert!(!g.maximized);
+        assert_eq!((g.width, g.height), (1600.0, 1000.0));
+
+        // 最小化：不写（图标位/零尺寸不污染记忆）
+        let icon = LiveWindowRect { x: -32000.0, y: -32000.0, width: 0.0, height: 0.0 };
+        assert_eq!(merge_window_geometry(g, Some(icon), false, true), g);
+        // 现读失败/退化：保持现值
+        assert_eq!(merge_window_geometry(g, None, false, false), g);
+        let zero = LiveWindowRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        assert_eq!(merge_window_geometry(g, Some(zero), false, false), g);
     }
 
     #[test]

@@ -404,6 +404,8 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <p class="row"><span class="flabel">托盘图标</span><select id="advTrayEnabled" style="width:auto"><option value="true">开（菜单栏/系统托盘常驻）</option><option value="false">关</option></select>
 <span class="muted">Mac 菜单栏 / Windows 系统托盘的 FQ 图标：灰=核心关、蓝=核心开、绿=TUN 开、黄=TUN 恢复中；点开可开关核心/TUN/系统代理、切换节点、重启守护。保存后立即生效，不重启核心</span></p>
 <p class="row"><span class="muted">在托盘菜单点「退出托盘」等于关这里的开关；想恢复图标时回到这里重新打开。守护重启/在线更新后托盘按此开关自动恢复</span></p>
+<p class="row"><span class="flabel">页面打开方式</span><select id="advPageOpenMode" style="width:auto"><option value="window">应用窗口</option><option value="browser">浏览器</option></select>
+<span class="muted">应用窗口：托盘菜单、桌面图标打开独立 HapFQ 窗口（无地址栏）；浏览器：回到旧行为，点开系统浏览器标签。保存后立即生效，不重启核心</span></p>
 <p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
 <p class="row"><span class="muted" id="rescueIntro">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</span></p>
@@ -446,7 +448,7 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <div id="mirrorTestResult"></div>
 <p class="row"><span class="muted">没有 VPN、直连 GitHub 慢或不通时，填 GitHub 加速镜像前缀（可多个，一行一个或分号隔开），HapFQ 本体、Xray、sing-box、Geo 数据、规则集与 GFWList 的下载都会自动走镜像；程序会测速并自主挑最快的用，某个镜像失败自动换下一个、最后回退官方；留空则直连官方。镜像只加速下载：所有校验照常（本体与 Xray 的 SHA-256、文件大小与核心校验门），镜像给了错文件会自动换下一个镜像或回退官方重试。版本检查走 GitHub API，不经镜像。</span></p></div>
 <div class="card"><h3>HapFQ 本体更新</h3>
-<p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="withBusy(this,checkAppUpdate)">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="withBusy(this,startSelfUpdate)">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="withBusy(this,cancelSelfUpdate)">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="withBusy(this,openInstaller)">手动打开安装包</button></p>
+<p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button class="ghost" id="appUpdCheckBtn" onclick="withBusy(this,checkAppUpdate)">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="withBusy(this,startSelfUpdate)">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="withBusy(this,cancelSelfUpdate)">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="withBusy(this,openInstaller)">手动打开安装包</button> <a id="ghReleaseLink" href="https://github.com/dardiao/HapFQ/releases/latest" target="_blank" rel="noopener noreferrer">在 GitHub 查看发布页</a></p>
 <p class="row hidden" id="appUpdProgRow"><span id="appUpdProg" style="flex:1"></span></p>
 <p class="row"><span class="flabel">自动升级</span><select id="autoUpdSel" style="width:auto" onchange="saveAutoUpdate()"><option value="false">关（手动点立即更新）</option><option value="true">开（发现新版自动下载）</option></select>
 <span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的镜像与应用内代理路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
@@ -556,6 +558,38 @@ const toastCore=createToastCore({max:3,onChange:renderToasts});
 function toast(msg,kind='info',ms,opts){
  const e=toastCore.show(msg,kind,ms,opts&&opts.key);
  return {update:(m,k='ok',ms2)=>{toastCore.update(e,m,k,ms2);},setText:(m)=>toastCore.setText(e,m),close:()=>toastCore.close(e)};}
+/*DOWNLOAD-TOAST-BEGIN*/
+// 下载提示状态机（3.0.0-rc.5，与 hapfq-core download_toast_transition 同构）：
+// 单一提示元素全生命周期——开始建、进度更新同一元素、完成变「已下载到 <路径>」
+// 3 秒消失、失败 5 秒消失；60 秒无回调转「下载状态未知」消失；点 × 后本轮
+// 回调全忽略（toastCore.update 对 dead 条目会复活，故先查 dead 再动作）。
+// 旧实现页面「正在下载…」与原生完成 toast 是两个元素，前者永不清理。
+let dlState='idle',dlEntry=null,dlStaleTimer=null;
+function dlClearStale(){if(dlStaleTimer){clearTimeout(dlStaleTimer);dlStaleTimer=null;}}
+function dlArmStale(){dlClearStale();dlStaleTimer=setTimeout(()=>window.__hapfqDownloadEvent('stale',''),60000);}
+window.__hapfqDownloadEvent=function(kind,text){
+ if(dlState==='active'&&dlEntry&&dlEntry.dead){dlState='dismissed';dlClearStale();}
+ if(dlState==='dismissed'&&kind!=='started')return;
+ if(kind==='started'||kind==='progress'){
+  const msg=text?('正在下载到：'+text):'正在下载…';
+  if(dlState==='active'&&dlEntry&&!dlEntry.dead)toastCore.setText(dlEntry,msg);
+  else{dlEntry=toastCore.show(msg,'info',undefined,'download');dlState='active';}
+  dlArmStale();return;}
+ if(kind==='done'){dlClearStale();
+  const msg=text?('已下载到：'+text):'下载已完成';
+  if(dlState==='active'&&dlEntry&&!dlEntry.dead)toastCore.update(dlEntry,msg,'ok',3000);
+  else if(dlState!=='finished')dlEntry=toastCore.show(msg,'ok',3000,'download');
+  dlState='finished';return;}
+ if(kind==='failed'){dlClearStale();
+  const msg=text?('下载失败：'+text):'下载失败，请重试';
+  if(dlState==='active'&&dlEntry&&!dlEntry.dead)toastCore.update(dlEntry,msg,'err',5000);
+  else if(dlState!=='finished')dlEntry=toastCore.show(msg,'err',5000,'download');
+  dlState='finished';return;}
+ if(kind==='stale'){dlClearStale();
+  if(dlState==='active'&&dlEntry&&!dlEntry.dead){toastCore.update(dlEntry,'下载状态未知，请到下载目录确认','info',4000);dlState='finished';}}};
+// 页面触发下载（导出类）：应用窗口走状态机建提示，浏览器保持原生下载+原提示
+function hapfqDownloadBegin(){if(window.ipc)window.__hapfqDownloadEvent('started','');}
+/*DOWNLOAD-TOAST-END*/
 /*DIALOG-CORE-BEGIN*/
 // 自定义弹窗核心（纯逻辑，可单测）：FIFO 队列一次只显示一个；
 // 同 key 的弹窗去重（连点只出一个）；取消值按类型：confirm→false、input→null、alert→undefined。
@@ -609,7 +643,7 @@ let token=localStorage.getItem('hapfq_token')||'';
 let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
 async function api(path,opt={}){const{timeoutMs,...rest}=opt;let ctrl=null,timer=null;if(timeoutMs&&window.AbortController){ctrl=new AbortController();timer=setTimeout(()=>ctrl.abort(),timeoutMs);}
- let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},...rest,...(ctrl?{signal:ctrl.signal}:{})});}catch(e){if(timer)clearTimeout(timer);throw new Error(ctrl&&ctrl.signal.aborted?'守护响应超时，稍后重试':'连不上守护（页面或守护可能正在重启），稍后重试');}if(timer)clearTimeout(timer);let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
+ let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(window.ipc?{'X-HapFQ-Surface':'window'}:{})},...rest,...(ctrl?{signal:ctrl.signal}:{})});}catch(e){if(timer)clearTimeout(timer);throw new Error(ctrl&&ctrl.signal.aborted?'守护响应超时，稍后重试':'连不上守护（页面或守护可能正在重启），稍后重试');}if(timer)clearTimeout(timer);let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
  if(r.status===401){if(path==='login'||path==='account')throw new Error(j.error||'登录失败');
   token='';localStorage.removeItem('hapfq_token');$('app').classList.add('hidden');$('loginCard').classList.remove('hidden');throw new Error('登录已失效，请重新登录');}
  if(!j.ok)throw new Error(j.error||'error');return j.data;}
@@ -854,7 +888,7 @@ let coreNoticeSeq=0;
 function renderCoreNotice(d){const n=d&&d.coreNotice;if(!n||!n.seq||n.seq===coreNoticeSeq)return;coreNoticeSeq=n.seq;if(n.text)toast(n.text,n.kind==='ok'?'ok':'err',9000,{key:'core-notice'});}
 function renderRulesetWarnings(d){const p=$('rsWarnPill');if(!p)return;const w=(d&&d.rulesetWarnings)||[];if(!w.length){p.classList.add('hidden');return;}p.classList.remove('hidden');p.textContent='规则集部分生效（'+w.length+'）';p.title=w.join('\n')+'\n点此去分流规则页看详情';}
 function renderTrayPill(d){const p=$('trayPill');if(!p)return;if(d&&d.trayEnabled===false)p.classList.remove('hidden');else p.classList.add('hidden');}
-async function restoreTray(){try{const s=await api('settings');s.trayEnabled=true;await api('settings',{method:'PUT',body:JSON.stringify(s)});const el=$('advTrayEnabled');if(el)el.value='true';toast('托盘已重新打开，图标马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
+async function restoreTray(){try{const d=await api('page/restore-tray',{method:'POST',body:'{}'});const el=$('advTrayEnabled');if(el)el.value='true';toast(d&&d.openMode==='browser'?'托盘已重新打开，图标马上出现':'托盘已重新打开，窗口马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
 async function pollStatus(){
  if(!token||pollInFlight)return;pollInFlight=true;
  try{await pollStatusInner();}finally{pollInFlight=false;}}
@@ -865,16 +899,33 @@ async function pollStatusInner(){
   const d=await api('state',{timeoutMs:10000});
   const was=lastRunning;lastRunning=!!d.running;
   stateData=d;renderRescueEntry(d.rescueEntry);renderSaveError(d);renderCoreNotice(d);renderRulesetWarnings(d);renderTrayPill(d);
+  daemonUpUI(); // 守护已恢复：显式清宕机标记，不等整页刷新（D7）
   if(was!==null&&was!==lastRunning){refresh();return;}
   updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();loadPorts();
  }catch(e){daemonDownUI();}
 }
-// 守护不可达（装包/重启窗口）：明示「守护重启中」，不保留旧状态误导用户
+// 守护不可达（装包/重启窗口）：明示「守护重启中」，不保留旧状态误导用户。
+// 只由 state 轮询失败触发；子接口（TUN 等）失败各自降级，不冒充守护宕机（D7）
+let daemonDownShown=false;
 function daemonDownUI(){
+ daemonDownShown=true;
  const pill=$('corePill');if(pill){pill.textContent='守护重启中…';pill.className='pill';}
  const sb=$('sbTunBtn');if(sb){sb.textContent='守护重启中';sb.classList.remove('on','retrying');sb.title='守护正在重启/更新，状态恢复后自动刷新';}
  const ts=$('tunState');if(ts)ts.textContent='守护重启中…';
 }
+// 守护恢复清除（D7）：state 轮询一成功就清宕机标记并全量 resync，
+// 不依赖 boot 整页刷新——焦点在输入框/有未保存修改时刷新可延迟，
+// 标记清除不可延迟
+function daemonUpUI(){
+ if(!daemonDownShown)return;
+ daemonDownShown=false;
+ updateStatusBits();
+ refresh();
+}
+// 页面重新可见/窗口获焦时立即补一轮轮询（D7）：后台期间轮询被跳过，
+// 切回前台不等下一个 5 秒节拍（Safari 后台节流时更久）
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){pollStatus();loadVersion();}});
+window.addEventListener('focus',()=>{pollStatus();loadVersion();});
 setInterval(pollStatus,5000);
 let logOpen=true;
 async function withBusy(btn,fn){if(!btn)return fn();if(btn.disabled||btn._busy)return;btn._busy=true;btn.disabled=true;btn.classList.add('busy');try{return await fn();}finally{btn._busy=false;btn.disabled=false;btn.classList.remove('busy');}}
@@ -918,28 +969,47 @@ async function downloadRescueEntry(){try{const r=await fetch('/api/rescue/entry'
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('下载失败');
  const cd=r.headers.get('Content-Disposition')||'';const m8=/filename\*=UTF-8''([^;]+)/.exec(cd);const m=/filename="?([^";]+)"?/.exec(cd);const fname=m8?decodeURIComponent(m8[1]):(m?m[1]:'HapFQ紧急恢复.command');
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'已下载，把文件移到桌面后双击即可恢复',window.ipc?'info':'ok',6000);}catch(e){toast(e.message,'err')}}
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);if(window.ipc)hapfqDownloadBegin();else toast('已下载，把文件移到桌面后双击即可恢复','ok',6000);}catch(e){toast(e.message,'err')}}
 async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderSaveError(stateData);renderCoreNotice(stateData);renderRulesetWarnings(stateData);renderTrayPill(stateData);renderNodes();renderRulesets();renderProcessRules();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
 // 页面自愈：守护更新/重启后 bootId 变化，说明内存里跑的可能是旧前端 JS，
 // 自动刷新一次拿新页面（同 bootId 只刷一次防循环；更新安装流程进行中不抢刷，
 // 等它收尾后 loadVersion 再触发；焦点在表单字段时延迟到失焦后，避免丢未保存输入）。
-let pageBootId='';let bootReloadPending=false;
+let pageBootId='';let bootReloadPending=false;let bootReloadDeferredSince=0;let bootReloadVersion='';
+function hasUnsavedChanges(){return (typeof rulesDirty!=='undefined'&&rulesDirty)||(typeof subAutoDirty!=='undefined'&&subAutoDirty)||(typeof advDirty!=='undefined'&&advDirty)||(typeof portsDirty!=='undefined'&&portsDirty);}
+function deferBootReload(){
+ bootReloadPending=true;
+ if(!bootReloadDeferredSince)bootReloadDeferredSince=Date.now();
+ // 延迟过期（D7）：焦点/未保存修改挡住刷新超过 60 秒时出常驻
+ // 提示条，不静默卡住；更新安装流程中不抢（它有自己的进度提示）
+ if(!selfUpdPoll&&Date.now()-bootReloadDeferredSince>60000)showBootReloadBanner();
+}
+function showBootReloadBanner(){
+ if(document.getElementById('bootReloadBanner'))return;
+ const b=document.createElement('div');b.id='bootReloadBanner';
+ b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:9999;background:#fef3c7;color:#92400e;border-bottom:1px solid #fcd34d;padding:10px 16px;font-size:14px;text-align:center;cursor:pointer';
+ b.textContent='守护已重启'+(bootReloadVersion?'（v'+bootReloadVersion+'）':'')+' · 点击刷新页面'+(hasUnsavedChanges()?'（注意：有未保存修改，刷新会丢修改）':'');
+ b.onclick=()=>location.reload();
+ document.body.appendChild(b);
+}
 function maybeBootReload(newBoot){
  if(!newBoot)return;
  if(!pageBootId){pageBootId=newBoot;return;}
- if(newBoot===pageBootId){bootReloadPending=false;return;}
- try{if(sessionStorage.getItem('hapfq_reloaded_boot')===newBoot){pageBootId=newBoot;bootReloadPending=false;return;}}catch(e){}
+ if(newBoot===pageBootId){bootReloadPending=false;bootReloadDeferredSince=0;return;}
+ try{if(sessionStorage.getItem('hapfq_reloaded_boot')===newBoot){pageBootId=newBoot;bootReloadPending=false;bootReloadDeferredSince=0;return;}}catch(e){}
  if(selfUpdPoll){bootReloadPending=true;return;}
  const ae=document.activeElement;
- if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName)){bootReloadPending=true;return;}
- if((typeof rulesDirty!=='undefined'&&rulesDirty)||(typeof subAutoDirty!=='undefined'&&subAutoDirty)||(typeof advDirty!=='undefined'&&advDirty)||(typeof portsDirty!=='undefined'&&portsDirty)){bootReloadPending=true;return;}
+ if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName)){deferBootReload();return;}
+ if(hasUnsavedChanges()){deferBootReload();return;}
  try{sessionStorage.setItem('hapfq_reloaded_boot',newBoot);sessionStorage.setItem('hapfq_tab',curMainTab||'nodes');}catch(e){}
  location.reload();
 }
+// 焦点离开表单字段后重试被延迟的 boot 刷新（D7）：不必等下一轮探测
+document.addEventListener('focusout',()=>{if(bootReloadPending&&lastBootId)setTimeout(()=>maybeBootReload(lastBootId),50);});
 async function loadVersion(){try{const d=await api('version');$('verPill').textContent='v'+(d.version||'');
  const b=$('updBadge');if(b){if(d.updateReady){b.textContent='新版本 v'+d.updateReadyVersion+' 已下载，点击重启并安装';b.href='#';b.onclick=e=>{e.preventDefault();switchTab('update');};b.classList.remove('hidden');}else if(d.updateAvailable&&d.latestVersion){b.textContent='新版本 v'+d.latestVersion;b.href='#';b.onclick=e=>{e.preventDefault();switchTab('update');};b.classList.remove('hidden');}else b.classList.add('hidden');}
- serverAllowLanUi=d.allowLanUi;envOverrideFlag=!!d.envOverride;if(d.bootId){lastBootId=d.bootId;maybeBootReload(d.bootId);}
+ serverAllowLanUi=d.allowLanUi;envOverrideFlag=!!d.envOverride;if(d.bootId){lastBootId=d.bootId;bootReloadVersion=d.version||'';maybeBootReload(d.bootId);}
+ const gh=$('ghReleaseLink');if(gh&&d.releaseUrl)gh.href=d.releaseUrl;
  const ls=$('lanUiState');if(ls)ls.textContent='当前监听 '+d.bindAddr+(d.envOverride?'（由 HAPFQ_ADDR 环境变量决定，改设置不生效）':d.restartNeeded?'（设置已改，重启守护后生效）':'');
  return d;}catch(e){return null;}}
 async function fetchVersionTimeout(ms){const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),ms||2500);try{const r=await fetch('/api/version',{headers:{Authorization:'Bearer '+token},signal:ctl.signal});const j=await r.json();if(!j.ok)throw new Error(j.error||'error');return j.data;}finally{clearTimeout(to);}}
@@ -1082,7 +1152,7 @@ async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('导出失败');
  const cd=r.headers.get('Content-Disposition')||'';const m=/filename="?([^";]+)"?/.exec(cd);const fname=m?m[1]:'hapfq-diagnostics.md';
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'诊断报告已导出（已脱敏）',window.ipc?'info':'ok');}catch(e){toast(e.message,'err')}}
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);if(window.ipc)hapfqDownloadBegin();else toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
 const CARET_SVG='<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 const BOLT_SVG='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>';
 function syncCselLabels(){document.querySelectorAll('select[data-csel]').forEach(sel=>{if(sel._cselSync)sel._cselSync();});}
@@ -1171,7 +1241,11 @@ async function stopCore(){return busyGuard('core',stopCoreInner);}
 async function stopCoreInner(){const wasTun=tunState&&(tunState.running||tunState.enabled);const t=toast('正在停止核心…','info',undefined,{key:'core'});try{await api('core',{method:'DELETE'});t.update(wasTun?'核心已停止，TUN 状态已保存（下次启动核心时自动恢复）':'核心已停止','ok');}catch(e){t.update('停止失败：'+e.message,'err')}refresh();}
 let sysproxyOn=false;
 let tunState={enabled:false,installed:false,running:false};
-async function loadTun(){try{tunState=await api('tun');renderProcessRules();
+async function loadTun(){try{const d=await api('tun',{timeoutMs:8000});
+// installed 未知（rc.2）：helper 超时不是未安装，走读取失败降级且
+// 保留上次已知 tunState（按钮显隐不抖），不闪「辅助服务未安装」
+if(d.installedUnknown){tunReadFailedUI();return;}
+tunState=d;renderProcessRules();
  const tunSuppressed=!!tunState.suppressed&&!!tunState.enabled&&!tunState.running;
  let ts=!tunState.installed?'辅助服务未安装':tunState.running?'运行中（全机代理）':tunSuppressed?'已停（救援后）：自动恢复已暂停，手动开启核心或点「开启 TUN」可恢复':tunState.enabled?((stateData&&stateData.restoring)?'恢复中：TUN 已开启，守护正在恢复（当前未运行）':'已开启但未运行（核心启动时生效）'):'已关闭';
  if(tunState.running&&tunState.externalProxyOn)ts+='；注意：其他软件的系统代理（'+(tunState.externalProxyServer||'')+'）也开着，浏览器会双重代理，建议在该软件里关闭系统代理';
@@ -1192,10 +1266,16 @@ async function loadTun(){try{tunState=await api('tun');renderProcessRules();
  sb.title=tunState.running?'TUN 真运行中（全机流量走代理）':tunSuppressed?'TUN 已停：救援后自动恢复已暂停，手动开启核心或点此开启 TUN 可恢复':recovering?('最近失败：'+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后。点此按钮可关闭 TUN 停止重试'):tunState.enabled?'TUN 已开启但当前未运行：核心启动/恢复后自动开启':'';
  const ri=$('tunRetryInfo');if(ri){ri.classList.toggle('hidden',!recovering);if(recovering)ri.textContent='TUN 自动恢复重试中（已失败 '+rt.attempts+' 次）：最近失败 '+(rt.lastError||'未知')+'；下次重试约 '+rt.nextInSecs+' 秒后，连续失败会整轮重启核心兜底。守护日志：~/.hapfq/daemon.log';}
  updateGwChip(!!tunState.gatewayActive,tunState.gatewayLanIp||'');
- if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){daemonDownUI();}}
+ if(!$('page-settings').classList.contains('hidden'))loadGateway();}catch(e){tunReadFailedUI();}}
+// TUN 接口失败只降级 TUN 状态位（D7）：守护宕机由 state 轮询判定，
+// TUN 读取失败冒充「守护重启中」会与核心顶栏互相覆盖、卡死自愈
+function tunReadFailedUI(){
+ const ts=$('tunState');if(ts)ts.textContent='TUN 状态读取失败，自动重试中…';
+ const sb=$('sbTunBtn');if(sb&&!daemonDownShown){sb.textContent='TUN 状态未知';sb.title='TUN 状态读取失败，自动重试中';}
+}
 async function installTun(){return busyGuard('tun-install',installTunInner);}
 async function installTunInner(){const ib=$('tunInstallBtn');if(ib)ib.disabled=true;const t=toast('正在安装 TUN 辅助服务…','info',undefined,{key:'tun-install'});
- const poll=setInterval(async()=>{try{const d=await api('tun');if(d.installStep)t.setText('正在安装 TUN 辅助服务：'+d.installStep);}catch(e){}},2000);
+ const poll=setInterval(async()=>{try{const d=await api('tun',{timeoutMs:8000});if(d.installStep)t.setText('正在安装 TUN 辅助服务：'+d.installStep);}catch(e){}},2000);
  try{await api('tun/install',{method:'POST',body:'{}'});clearInterval(poll);t.update('辅助服务已安装','ok');}catch(e){clearInterval(poll);t.update('安装失败：'+e.message,'err',12000);}if(ib)ib.disabled=false;loadTun();}
 async function toggleTun(){const tb=$('tunBtn'),sb=$('sbTunBtn');if(tb&&tb.disabled)return;if(tb)tb.disabled=true;if(sb)sb.disabled=true;const tunOn=!!tunState.enabled&&!tunState.suppressed;const on=!tunOn;const t=toast(on?'正在开启 TUN…':'正在关闭 TUN…','info',undefined,{key:'tun'});try{await api('tun',{method:'POST',body:JSON.stringify({on})});t.update(on?'TUN 已开启':'TUN 已关闭','ok');}catch(e){t.update('TUN 操作失败：'+e.message,'err');}finally{if(tb)tb.disabled=false;if(sb)sb.disabled=false;}loadTun();loadSysProxy();refresh();}
 async function loadSysProxy(){try{const d=await api('sysproxy');sysproxyOn=!!(d.on??d.enabled);
@@ -1220,6 +1300,7 @@ async function loadAdvSettings(){if(advDirty&&advLoaded)return;try{const s=await
  $('advPortSharing').value=s.portSharing?'true':'false';
  $('advAllowLanUi').value=s.allowLanUi?'true':'false';
  const trayEl=$('advTrayEnabled');if(trayEl&&document.activeElement!==trayEl)trayEl.value=s.trayEnabled===false?'false':'true';
+ const omEl=$('advPageOpenMode');if(omEl&&document.activeElement!==omEl)omEl.value=s.pageOpenMode==='browser'?'browser':'window';
  $('advAutoSpeedtest').value=String([1,3,6,12,24].includes(s.autoSpeedtestIntervalHours)?s.autoSpeedtestIntervalHours:0);
  $('advTunExclude').value=s.tunExcludeProcesses||'';
  $('advSubRoute').value=s.proxyModeWhenSubscribe==='direct'?'direct':'proxy';
@@ -1245,8 +1326,11 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.dnsHijack=$('advDnsHijack').value;
  s.autoStrategy=$('advAutoStrategy').value;
  const trayEl=$('advTrayEnabled');if(trayEl)s.trayEnabled=trayEl.value==='true';
+ const omEl=$('advPageOpenMode');const prevOpenMode=s.pageOpenMode==='browser'?'browser':'window';if(omEl)s.pageOpenMode=omEl.value==='browser'?'browser':'window';
  await api('settings',{method:'PUT',body:JSON.stringify(s)});
  advDirty=false;
+ if(window.ipc&&prevOpenMode!=='browser'&&s.pageOpenMode==='browser')toast('已保存，正在切换到浏览器页面…','ok',6000);
+ if(!window.ipc&&prevOpenMode==='browser'&&s.pageOpenMode!=='browser')toast('已保存，应用窗口正在打开…','ok',6000);
  const v=await loadVersion();
  const setMsg=m=>{['advMsg','advMsg2'].forEach(id=>{const e=$(id);if(e)e.textContent=m;});};
  if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
@@ -1526,7 +1610,7 @@ function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,
   ctx.fillStyle='#16a34a';ctx.fillRect(padL+dw,y,uw,bh);
   ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
-async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast(window.ipc?'正在下载…':'备份已导出',window.ipc?'info':'ok');}catch(e){toast(e.message,'err')}}
+async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);if(window.ipc)hapfqDownloadBegin();else toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
 async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!await confirmDialog({key:'restore-backup',title:'恢复备份',message:'恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。',confirmText:'恢复备份',danger:true}))return;return busyGuard('restore',()=>restoreBackupInner(f));}
 async function restoreBackupInner(f){const t=toast('正在恢复备份…','info',undefined,{key:'restore'});try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
 setInterval(async()=>{if(document.hidden||!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
@@ -1535,4 +1619,132 @@ function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.off
 if(window.ResizeObserver)new ResizeObserver(syncBarHeight).observe($('statusBar'));
 window.addEventListener('resize',syncBarHeight);syncBarHeight();
 if(token){showApp();loadVersion();refresh();try{const t=sessionStorage.getItem('hapfq_tab');if(t){sessionStorage.removeItem('hapfq_tab');if(t!=='nodes')switchTab(t);}}catch(e){}}else{$('loginCard').classList.remove('hidden');}
+// 应用窗口中文右键菜单（3.0.0-rc.1）：wry 环境（window.ipc 存在）
+// 替代 WKWebView/WebView2 英文默认菜单；浏览器内保持原生菜单不动。
+// 复制走 clipboard API 兜底 execCommand；粘贴读剪贴板需权限，
+// 失败时提示用 ⌘V/Ctrl+V（与编辑菜单同路）
+(function(){
+ if(!window.ipc)return;
+ let menu=null;
+ function closeMenu(){if(menu){menu.remove();menu=null;}}
+ function editableOf(el){return el&&(/INPUT|TEXTAREA/.test(el.tagName)||el.isContentEditable)?el:null;}
+ async function doCopy(selText){
+  const sel=selText||String(window.getSelection()||'');
+  if(!sel)return;
+  try{await navigator.clipboard.writeText(sel);toast('已复制','ok',2000);}
+  catch(e){document.execCommand('copy');toast('已复制','ok',2000);}
+ }
+ async function doPaste(target){
+  if(!target)return;
+  target.focus();
+  // 原生剪贴板优先（rc.2）：WKWebView/WebView2 的 readText 无宿主
+  // 授权大概率被拒；经 ipc 让托盘进程读系统剪贴板后回填
+  // __hapfqPaste。800ms 无回填再走 readText 与 ⌘V 提示兜底
+  const nativeText=await new Promise(resolve=>{
+   let done=false;
+   window.__hapfqPaste=t=>{if(!done){done=true;resolve(t);}};
+   try{window.ipc.postMessage('clipboard-read');}catch(e){}
+   setTimeout(()=>{if(!done){done=true;resolve(null);}},800);
+  });
+  if(nativeText!==null&&nativeText!==''){insertPasteText(target,nativeText);return;}
+  if(nativeText===''){toast('剪贴板是空的','info',3000);return;}
+  try{
+   const text=await navigator.clipboard.readText();
+   if(!text){toast('剪贴板是空的','info',3000);return;}
+   insertPasteText(target,text);
+  }catch(e){toast('读不到剪贴板，请按 ⌘V / Ctrl+V 粘贴','info',5000);}
+ }
+ function insertPasteText(target,text){
+  target.focus();
+  if(target.isContentEditable){document.execCommand('insertText',false,text);return;}
+  // number 等不支持选区的类型 setRangeText 会抛错（rc.2）：降级
+  // 直接赋值并派发 input，脏标记监听照样收到
+  try{
+   const s=target.selectionStart??target.value.length,e=target.selectionEnd??s;
+   target.setRangeText(text,s,e,'end');
+  }catch(err){target.value=text;}
+  target.dispatchEvent(new Event('input',{bubbles:true}));
+ }
+ function doSelectAll(target){
+  if(target){target.focus();target.select&&target.select();return;}
+  const r=document.createRange();r.selectNodeContents(document.body);
+  const s=window.getSelection();s.removeAllRanges();s.addRange(r);
+ }
+ document.addEventListener('contextmenu',e=>{
+  e.preventDefault();
+  closeMenu();
+  const target=editableOf(e.target);
+  // 右键当刻捕获选区文本：菜单点击的 mousedown 会清掉选区，复制必须用捕获值。
+  // 控件内选区不在 window.getSelection 里（rc.2）：input/textarea 改用
+  // selectionStart/selectionEnd 取值，否则输入框内「复制」恒灰
+  let selText=String(window.getSelection()||'');
+  if(!selText&&target&&typeof target.selectionStart==='number'&&target.selectionEnd>target.selectionStart){
+   selText=String(target.value||'').substring(target.selectionStart,target.selectionEnd);
+  }
+  const hasSel=!!selText;
+  const items=[
+   {label:'复制',enabled:hasSel,fn:()=>doCopy(selText)},
+   {label:'粘贴',enabled:!!target,fn:()=>doPaste(target)},
+   {label:'全选',enabled:true,fn:()=>doSelectAll(target)},
+   {label:'刷新页面',enabled:true,fn:()=>location.reload()},
+  ];
+  menu=document.createElement('div');
+  menu.onmousedown=ev=>ev.preventDefault(); // 保住选区与焦点，click 仍正常触发
+  menu.style.cssText='position:fixed;z-index:10000;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,.18);padding:4px;min-width:140px;font-size:14px';
+  items.forEach(it=>{
+   const d=document.createElement('div');d.textContent=it.label;
+   d.style.cssText='padding:7px 12px;border-radius:6px;'+(it.enabled?'cursor:pointer':'color:#94a3b8');
+   if(it.enabled){d.onmouseenter=()=>d.style.background='#f1f5f9';d.onmouseleave=()=>d.style.background='';d.onclick=()=>{closeMenu();it.fn();};}
+   menu.appendChild(d);
+  });
+  document.body.appendChild(menu);
+  const mw=menu.offsetWidth,mh=menu.offsetHeight;
+  menu.style.left=Math.min(e.clientX,window.innerWidth-mw-8)+'px';
+  menu.style.top=Math.min(e.clientY,window.innerHeight-mh-8)+'px';
+ });
+ document.addEventListener('click',e=>{if(menu&&!menu.contains(e.target))closeMenu();});
+ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu();});
+ window.addEventListener('scroll',closeMenu,true);
+})();
+// 重复标签守护（3.0.0-rc.6，仅浏览器模式）：localStorage 单键心跳
+// {tabId,bootId,at}，持有标签 1.5 秒续约、5 秒过期；判定与核心
+// hapfq_core::tray::tab_guard_action 同构（改判定两边同改）。
+// 应用窗口（window.ipc）不启用、不写心跳。检测到他人新鲜持有时
+// 本标签全屏提示，可点「继续在此标签使用」强制接管（旧标签下次
+// 续约反显提示）；不自动关标签（脚本关不了非脚本开的标签）。
+(function(){
+ if(window.ipc)return;
+ const KEY='hapfq_tab_heartbeat',RENEW=1500,STALE=5000;
+ let tabId=sessionStorage.getItem('hapfq_tab_id');
+ if(!tabId){tabId=Math.random().toString(36).slice(2)+Date.now().toString(36);sessionStorage.setItem('hapfq_tab_id',tabId);}
+ let overlay=null;
+ function readHb(){try{const v=JSON.parse(localStorage.getItem(KEY)||'null');return v&&v.tabId?v:null;}catch(e){return null;}}
+ function writeHb(){try{localStorage.setItem(KEY,JSON.stringify({tabId:tabId,bootId:(typeof lastBootId!=='undefined'?lastBootId:''),at:Date.now()}));}catch(e){}}
+ function fresh(at){return at>0&&(Date.now()-at)<=STALE;}
+ function showOverlay(){
+  if(overlay)return;
+  overlay=document.createElement('div');
+  overlay.style.cssText='position:fixed;inset:0;z-index:20000;background:rgba(241,245,249,.97);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;color:#1e293b;font-size:16px;text-align:center;padding:24px';
+  const t=document.createElement('div');t.textContent='HapFQ 已在其他标签打开';t.style.cssText='font-size:20px;font-weight:600';
+  const s=document.createElement('div');s.textContent='为避免两个页面状态打架，本标签已暂停。切回原标签继续，或在此标签接管使用。';s.style.cssText='color:#64748b;max-width:420px;line-height:1.6';
+  const b=document.createElement('button');b.textContent='继续在此标签使用';
+  b.style.cssText='background:#2563eb;color:#fff;border:none;border-radius:8px;padding:10px 22px;font-size:15px;cursor:pointer';
+  b.onclick=function(){writeHb();hideOverlay();};
+  overlay.appendChild(t);overlay.appendChild(s);overlay.appendChild(b);
+  document.body.appendChild(overlay);
+ }
+ function hideOverlay(){if(overlay){overlay.remove();overlay=null;}}
+ function tick(){
+  const hb=readHb();
+  // 与核心 tab_guard_action 同构：无心跳/自己持有/他人过期→持有；他人新鲜→提示
+  if(!hb||hb.tabId===tabId||!fresh(hb.at)){writeHb();hideOverlay();}
+  else showOverlay();
+ }
+ window.__hapfqTabGuardTick=tick;
+ tick();
+ setInterval(tick,RENEW);
+ window.addEventListener('storage',function(e){if(e.key===KEY)tick();});
+ document.addEventListener('visibilitychange',function(){if(!document.hidden)tick();});
+ window.addEventListener('beforeunload',function(){const hb=readHb();if(hb&&hb.tabId===tabId){try{localStorage.removeItem(KEY);}catch(e){}}});
+})();
 </script></body></html>

@@ -612,6 +612,24 @@ struct App {
     /// 托盘最近一次窗口确认时刻与结果（窗口已显示/创建失败回退浏览器）
     window_ack_at: std::sync::atomic::AtomicU64,
     window_ack_shown: std::sync::atomic::AtomicBool,
+    /// 应用窗口当前是否可见（3.0.0-rc.1）：托盘显隐变化时经
+    /// /api/tray/window-visibility 上报并落盘 window-visible.json；
+    /// 写恢复意图时快照进意图，接管后据此恢复显示窗口
+    window_visible: std::sync::atomic::AtomicBool,
+    /// 接管恢复窗口待办（3.0.0-rc.1）：更新/重启接管或托盘崩溃
+    /// 重拉后置位，GET /api/tray/status 取走（无 12 秒时效——托盘
+    /// 启动时机不定）；窗口确认失败/退出托盘时清除，防重复弹窗
+    restore_window_pending: std::sync::atomic::AtomicBool,
+    /// 隐藏应用窗口待办（3.0.0-rc.4）：打开方式切到浏览器/桌面
+    /// 入口浏览器路径置位，GET /api/tray/status 取走，托盘隐藏
+    /// 窗口（落盘几何+上报显隐）；浏览器模式下窗口不得与浏览器
+    /// 页面双开。置位时同步清恢复待办并把显隐证据写为不可见，
+    /// 更新接管不得在浏览器模式把窗口复活
+    hide_window_pending: std::sync::atomic::AtomicBool,
+    /// 开浏览器页面待办（3.0.0-rc.4）：设置里从应用窗口切到
+    /// 浏览器模式保存时置位，托盘隐藏窗口并开浏览器标签，让
+    /// 用户落到浏览器页面；GET /api/tray/status 取走
+    open_browser_pending: std::sync::atomic::AtomicBool,
     /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
     shutting_down: std::sync::atomic::AtomicBool,
     /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
@@ -4751,10 +4769,11 @@ async fn helper_call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
-/// 带超时的 helper 调用（仅启动对账用）：helper 客户端 socket 读超时 20s，
-/// 对账的 status/stop 两步最长能吃 40s，把 serve 与安装校验窗一起拖垮。
-/// 超时返回 None；底层阻塞线程不被取消、继续跑完（status 无副作用，
-/// stop 本就是要停，晚到完成无害），对账按「未确认」继续往下走。
+/// 带超时的 helper 调用：helper 客户端 socket 读超时 20s，无超时
+/// 调用最长能吃满 20s。启动对账与 get_tun 状态查询走此路：超时
+/// 返回 None 按「未确认/未知」降级，请求不挂起；底层阻塞线程
+/// 不被取消、继续跑完（status/version 无副作用，stop 本就是要
+/// 停，晚到完成无害）。
 async fn helper_call_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static, secs: u64) -> Option<T> {
     tokio::time::timeout(Duration::from_secs(secs), helper_call(f)).await.ok().flatten()
 }
@@ -6308,7 +6327,7 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
 async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
-async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>) -> Response {
+async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap, Json(mut s): Json<Setting>) -> Response {
     if let Some(r) = installing_gate(&app).await {
         return r;
     }
@@ -6327,19 +6346,80 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
         Ok(mirror) => s.github_mirror = mirror,
         Err(e) => return fail(e),
     }
-    // 仅托盘开关变化不重启核心（2.6.0：托盘开关与核心配置无关，看护循环自会拉起/终止托盘）
+    // 仅界面类开关变化不重启核心（2.6.0 托盘开关；3.0.0-rc.1 页面
+    // 打开方式同属界面类，与核心配置无关，保存后托盘轮询即跟随）
     let tray_only = {
         let st = app.state.lock().await;
         let mut old = st.setting.clone();
         let mut new = s.clone();
         old.tray_enabled = false;
         new.tray_enabled = false;
+        old.page_open_mode = String::new();
+        new.page_open_mode = String::new();
         old == new
     };
+    // 打开方式切换的窗口显隐动作（3.0.0-rc.4，判定见
+    // hapfq_core::tray::window_visibility_action）：切到浏览器
+    // 隐藏应用窗口（在应用窗口里保存的再开浏览器标签落过去），
+    // 切回应用窗口显示窗口。保存来源由页面凭 window.ipc 带
+    // X-HapFQ-Surface 头标识（浏览器页面无此头）
+    let from_window = headers.get("x-hapfq-surface").and_then(|v| v.to_str().ok()) == Some("window");
+    let (old_mode, new_mode) = {
+        let st = app.state.lock().await;
+        (
+            hapfq_core::tray::normalized_page_open_mode(&st.setting.page_open_mode).to_string(),
+            hapfq_core::tray::normalized_page_open_mode(&s.page_open_mode).to_string(),
+        )
+    };
+    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
+        hapfq_core::tray::WindowPresence::Visible
+    } else {
+        hapfq_core::tray::WindowPresence::Hidden
+    };
+    let window_action = hapfq_core::tray::window_visibility_action(
+        &new_mode,
+        presence,
+        hapfq_core::tray::WindowTrigger::SettingsSaved { from_window, mode_changed: old_mode != new_mode },
+    );
+    if window_action == hapfq_core::tray::WindowAction::Show {
+        // 显示窗口要靠托盘进程：切回应用窗口模式顺带打开托盘
+        // 开关（与 post_tray_show_window 同口径），托盘起来后
+        // 轮询取走 show 待办显示窗口
+        s.tray_enabled = true;
+    }
     let mut st = app.state.lock().await;
     st.setting = s;
     let _ = save_state(&st);
     drop(st);
+    // 窗口显隐动作落待办（保存成功后执行，托盘下轮轮询取走）：
+    // 浏览器模式一律置隐藏待办确保窗口收起（显隐证据同步写
+    // 不可见、清恢复待办，更新接管不得在浏览器模式复活窗口）；
+    // 切回窗口模式置 show 待办并清隐藏类待办（最新意图优先）
+    match window_action {
+        hapfq_core::tray::WindowAction::HideAndOpenBrowser => {
+            pend_window_hide(&app, true);
+            log(&app, "打开方式已切到浏览器：应用窗口将隐藏并打开浏览器页面".into()).await;
+        }
+        hapfq_core::tray::WindowAction::HideOnly => {
+            pend_window_hide(&app, false);
+            log(&app, "打开方式为浏览器：应用窗口将隐藏".into()).await;
+        }
+        hapfq_core::tray::WindowAction::Show => {
+            app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+            app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+            log(&app, "打开方式已切回应用窗口：应用窗口将显示".into()).await;
+        }
+        _ => {
+            if new_mode == "browser" {
+                // 判定为无动作但模式是浏览器（如窗口证据为隐藏
+                // 而托盘侧窗口其实开着）：仍置隐藏待办兜底确保
+                // 收起，托盘对已隐藏窗口隐藏是安全空转
+                pend_window_hide(&app, false);
+            }
+        }
+    }
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
     log(&app, "设置已保存".into()).await;
@@ -8776,9 +8856,10 @@ async fn post_daemon_restart(AxState(app): AxState<Shared>) -> Response {
     }
 }
 
-/// 恢复意图快照 JSON（纯函数）：coreRunning/tunEnabled/gatewayEnabled/sysProxyOn/sysProxyMode/at。
-fn restart_intent_json(running: bool, tun: bool, gw: bool, sys_on: bool, sys_mode: &str, at: i64) -> Value {
-    json!({"coreRunning": running, "tunEnabled": tun, "gatewayEnabled": gw, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "at": at})
+/// 恢复意图快照 JSON（纯函数）：coreRunning/tunEnabled/gatewayEnabled/sysProxyOn/sysProxyMode/windowVisible/at。
+/// windowVisible（3.0.0-rc.1）：更新/重启前应用窗口开着，接管后自动重新显示。
+fn restart_intent_json(running: bool, tun: bool, gw: bool, sys_on: bool, sys_mode: &str, window_visible: bool, at: i64) -> Value {
+    json!({"coreRunning": running, "tunEnabled": tun, "gatewayEnabled": gw, "sysProxyOn": sys_on, "sysProxyMode": sys_mode, "windowVisible": window_visible, "at": at})
 }
 
 /// 写恢复意图：快照当前运行状态落盘，新守护起来后 restore_after_restart 按它自动恢复。
@@ -8792,7 +8873,8 @@ async fn write_restart_intent(app: &Shared) -> (bool, bool, bool, String) {
         let st = app.state.lock().await;
         (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
     };
-    write_meta("restart-intent.json", &restart_intent_json(running, tun_enabled, gateway_enabled, sys_on, &sys_mode, now_secs()));
+    let window_visible = app.window_visible.load(std::sync::atomic::Ordering::SeqCst);
+    write_meta("restart-intent.json", &restart_intent_json(running, tun_enabled, gateway_enabled, sys_on, &sys_mode, window_visible, now_secs()));
     (running, tun_enabled, sys_on, sys_mode)
 }
 
@@ -8985,12 +9067,12 @@ fn implicit_restore_decision(tun_pref: bool, sys_pref: bool, marker_present: boo
 /// 隐式恢复意图构造（纯函数）：无显式意图时按偏好拼与显式意图同形状的快照，
 /// coreRunning 恒 true（TUN/系统代理开着必然伴随核心曾运行）；两者都关返回 None。
 /// TUN 优先归一：TUN 开着时意图不带系统代理（互斥，实际恢复模式是 TUN）。
-fn implicit_restart_intent(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str, at: i64) -> Option<Value> {
+fn implicit_restart_intent(tun_enabled: bool, gateway_enabled: bool, sys_proxy_on: bool, sys_proxy_mode: &str, window_visible: bool, at: i64) -> Option<Value> {
     if !tun_enabled && !sys_proxy_on {
         return None;
     }
     let mode = if sys_proxy_mode.is_empty() { "global" } else { sys_proxy_mode };
-    Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on && !tun_enabled, mode, at))
+    Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on && !tun_enabled, mode, window_visible, at))
 }
 
 /// 写抑制标记到指定目录（文件操作，可测）。
@@ -9145,17 +9227,27 @@ async fn restore_after_restart(app: &Shared) {
             (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
         };
         let marker = read_no_auto_restore_in(&data_dir());
+        // 窗口恢复与核心恢复解耦（3.0.0-rc.1）：核心偏好都关/被抑制
+        // 时窗口证据仍可单独恢复显示（窗口开着与核心开着是两回事）
+        let window_visible = read_window_visible_meta();
         match implicit_restore_decision(tun_pref, sys_pref, marker.is_some()) {
-            ImplicitRestore::SkipNoPref => return,
+            ImplicitRestore::SkipNoPref => {
+                pend_window_restore(app, window_visible).await;
+                return;
+            }
             ImplicitRestore::SkipSuppressed => {
                 let reason = marker.as_ref().map(|m| m.reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("未注明原因");
                 log(app, format!("隐式恢复：无恢复意图但存在自动恢复抑制标记（{reason}），跳过自动恢复（点页面核心开关手动启动即可）")).await;
+                pend_window_restore(app, window_visible).await;
                 return;
             }
             ImplicitRestore::Restore => {}
         }
-        let implicit = implicit_restart_intent(tun_pref, gw_pref, sys_pref, &sys_mode, now_secs());
-        let Some(implicit) = implicit else { return };
+        let implicit = implicit_restart_intent(tun_pref, gw_pref, sys_pref, &sys_mode, window_visible, now_secs());
+        let Some(implicit) = implicit else {
+            pend_window_restore(app, window_visible).await;
+            return;
+        };
         let sys_on = implicit.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
         let mode = implicit.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
         let begin_log = match (tun_pref, sys_on) {
@@ -9164,6 +9256,7 @@ async fn restore_after_restart(app: &Shared) {
             _ => format!("隐式恢复：无意图但系统代理偏好开，按偏好自动恢复核心与系统代理（{mode}，旧版守护未写意图/强杀场景）"),
         };
         let _ = run_restore(app, sys_on, &mode, begin_log).await;
+        pend_window_restore(app, implicit.get("windowVisible").and_then(|v| v.as_bool()).unwrap_or(false)).await;
         return;
     }
     let clear = || {
@@ -9174,6 +9267,17 @@ async fn restore_after_restart(app: &Shared) {
         clear();
         return;
     }
+    // 窗口恢复先于核心判定（3.0.0-rc.1）：更新前核心关着但窗口
+    // 开着时，接管后窗口仍应回来。显隐证据取较新者（rc.2）：
+    // 安装窗口期内开关窗口只更新 window-visible.json
+    let meta = read_meta("window-visible.json");
+    let evidence = hapfq_core::tray::window_evidence_newer(
+        intent.get("windowVisible").and_then(|v| v.as_bool()).unwrap_or(false),
+        at,
+        meta.get("visible").and_then(|v| v.as_bool()).unwrap_or(false),
+        meta.get("at").and_then(|v| v.as_i64()).unwrap_or(0),
+    );
+    pend_window_restore(app, evidence).await;
     if !intent.get("coreRunning").and_then(|v| v.as_bool()).unwrap_or(false) {
         clear();
         return;
@@ -11224,8 +11328,19 @@ fn tun_on_sysproxy_gate(sys_proxy_on: bool, off_error: Option<&str>) -> Result<(
 
 async fn get_tun(AxState(app): AxState<Shared>) -> Response {
     let enabled = app.state.lock().await.tun_enabled;
-    let installed = helper_call(helper::installed).await.unwrap_or(false);
-    let helper_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+    // helper 三查并行 + 各 3 秒超时（3.0.0-rc.1 D7）：旧实现顺序
+    // 无超时调用，helper socket 读超时 20 秒、最坏 60 秒挂住请求，
+    // 页面 TUN 状态堆积冒充守护宕机。请求本身永不挂起。
+    // installed 三态（rc.2）：调用超时是「未知」不是「未安装」——
+    // helper 忙（TUN 启停持锁）时报未安装会误导用户重装；未知时
+    // 页面走「TUN 状态读取失败」降级（托盘路径 helper_unknown 同例）
+    let (installed_opt, helper_running, helper_version) = tokio::join!(
+        async { helper_call_timeout(helper::installed, 3).await },
+        async { helper_call_timeout(helper::status, 3).await.flatten().unwrap_or(false) },
+        async { helper_call_timeout(helper::version, 3).await.flatten() },
+    );
+    let installed_unknown = installed_opt.is_none();
+    let installed = installed_opt.unwrap_or(false);
     // 链式模式双查：helper 在跑且核心活着才算运行中（核心死了不显示运行中）
     let native = *app.tun_native.lock().await;
     let core_alive = app.core.lock().await.as_mut().map(|c| c.running()).unwrap_or(false);
@@ -11233,7 +11348,7 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
     let install_step = app.install_step.lock().await.clone();
     // 守护升级只换 bin 里的守护进程，特权目录里的 helper 副本仍是装它时的版本；
     // 不查版本就会新守护配旧 helper 长期混跑，协议一变就静默失效
-    let helper_version = if installed { helper_call(helper::version).await.flatten() } else { None };
+    let helper_version = if installed { helper_version } else { None };
     let outdated = helper_outdated(installed, helper_version.as_deref(), env!("CARGO_PKG_VERSION"));
     // TUN 运行中其他软件又把系统代理打开时浏览器会双重代理：
     // 把外部代理状态一并报给页面，在 TUN 卡片上直接警告
@@ -11267,16 +11382,21 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
             "recovering": recovering,
         })
     };
-    // 显示归类单一口径：页面状态栏优先按 displayState 渲染，不再自行拼三态
-    let display_state = tun_display_state_name(tun_display_state(
-        installed,
-        running,
-        enabled,
-        restoring_display(&app).await.is_some(),
-        retry.get("recovering").and_then(|v| v.as_bool()).unwrap_or(false),
-        suppressed,
-    ));
-    ok(json!({"enabled": enabled, "installed": installed, "running": running, "suppressed": suppressed, "displayState": display_state, "installStep": install_step,
+    // 显示归类单一口径：页面状态栏优先按 displayState 渲染，不再自行拼三态。
+    // installed 未知时 displayState=unknown，页面走读取失败降级
+    let display_state = if installed_unknown {
+        "unknown"
+    } else {
+        tun_display_state_name(tun_display_state(
+            installed,
+            running,
+            enabled,
+            restoring_display(&app).await.is_some(),
+            retry.get("recovering").and_then(|v| v.as_bool()).unwrap_or(false),
+            suppressed,
+        ))
+    };
+    ok(json!({"enabled": enabled, "installed": installed, "installedUnknown": installed_unknown, "running": running, "suppressed": suppressed, "displayState": display_state, "installStep": install_step,
         "helperVersion": helper_version, "helperOutdated": outdated,
         "externalProxyOn": external_on, "externalProxyServer": external_server,
         "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip, "retry": retry}))
@@ -12270,6 +12390,13 @@ async fn tray_supervisor_loop(app: Shared) {
                 Ok(child) => {
                     log(&app, "托盘进程已启动（菜单栏/系统托盘快捷控制）".into()).await;
                     *app.tray_child.lock().await = Some(child);
+                    // 托盘崩溃重拉后恢复窗口（3.0.0-rc.1）：窗口随旧托盘
+                    // 进程一起没了，可见证据还在就置恢复待办；守护冷启
+                    // 首拉时可见证据为 false（接管恢复走意图路径），不误弹
+                    let visible = app.window_visible.load(std::sync::atomic::Ordering::SeqCst);
+                    if visible {
+                        pend_window_restore(&app, true).await;
+                    }
                     failures += 1;
                     stable_since = Some(std::time::Instant::now());
                 }
@@ -12413,6 +12540,9 @@ async fn tray_status_value(app: &Shared) -> Value {
         // 待办只由 GET /api/tray/status 取走（见 get_tray_status），
         // 动作接口返回的快照不消费待办
         show_window: false,
+        open_mode: hapfq_core::tray::normalized_page_open_mode(&app.state.lock().await.setting.page_open_mode).to_string(),
+        hide_window: false,
+        open_browser: false,
     };
     serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
 }
@@ -12423,12 +12553,38 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
     // 过期待办直接丢弃（alpha.3 D4）：托盘启动超过时效时桌面入口
     // 已回退浏览器，迟到消费会双开；退出托盘时 post_tray_quit 也清。
     let pending = app.show_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
-    let show = pending && hapfq_core::tray::show_window_fresh(app.window_req_at.load(std::sync::atomic::Ordering::SeqCst), now_ms());
-    if pending && !show {
+    let fresh = pending && hapfq_core::tray::show_window_fresh(app.window_req_at.load(std::sync::atomic::Ordering::SeqCst), now_ms());
+    if pending && !fresh {
         log(&app, "显示窗口待办已过期，丢弃（桌面入口已回退浏览器）".into()).await;
     }
+    // 接管恢复待办（3.0.0-rc.1）：无时效（托盘启动时机不定），
+    // 取走即显示；与 show 待办同轮只显示一次（托盘侧 show 幂等）。
+    // 交付按当前打开方式判定（rc.4，判定见 RestorePending）：
+    // 浏览器模式下恢复待办只交付隐藏（接管不得复活应用窗口、
+    // 也不无故开浏览器标签），切回应用模式后恢复照常显示
+    let restore = app.restore_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let hide = app.hide_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let open_browser = app.open_browser_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let open_mode = v.get("openMode").and_then(|x| x.as_str()).unwrap_or("window").to_string();
+    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
+        hapfq_core::tray::WindowPresence::Visible
+    } else {
+        hapfq_core::tray::WindowPresence::Hidden
+    };
+    let restore_action = if restore {
+        hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending)
+    } else {
+        hapfq_core::tray::WindowAction::None
+    };
+    if restore_action == hapfq_core::tray::WindowAction::Show {
+        log(&app, "接管恢复：重新显示应用窗口".into()).await;
+    } else if restore {
+        log(&app, "接管恢复：打开方式为浏览器，应用窗口保持隐藏".into()).await;
+    }
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("showWindow".into(), json!(show));
+        obj.insert("showWindow".into(), json!(fresh || restore_action == hapfq_core::tray::WindowAction::Show));
+        obj.insert("hideWindow".into(), json!(hide || restore_action == hapfq_core::tray::WindowAction::HideOnly));
+        obj.insert("openBrowser".into(), json!(open_browser));
     }
     ok(v)
 }
@@ -12449,17 +12605,117 @@ async fn post_tray_show_window(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"requestedAt": at}))
 }
 
+/// 隐藏应用窗口请求（3.0.0-rc.4）：桌面入口浏览器路径置位——
+/// 浏览器模式打开页面、或等窗口确认超时回退浏览器时，应用
+/// 窗口不得与浏览器页面双开。同时清 show 待办并回确认失败
+/// （浏览器已由桌面入口打开，托盘不必再开），托盘下轮轮询
+/// 取走隐藏待办隐藏窗口（落盘几何+上报显隐）。
+async fn post_tray_hide_window(AxState(app): AxState<Shared>) -> Response {
+    app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_ack_shown.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    pend_window_hide(&app, false);
+    log(&app, "隐藏应用窗口待办已置（桌面入口浏览器路径）".into()).await;
+    ok(json!({"hidePending": true}))
+}
+
 #[derive(Deserialize)]
 struct WindowAckBody {
     shown: bool,
+    /// 创建失败原因（托盘侧原始错误）：守护日志留痕，页面明示
+    /// 文案按平台归类（见 window_create_failure_notice）
+    #[serde(default)]
+    reason: String,
 }
 
 /// 托盘窗口确认回执：窗口已显示或创建失败（已回退浏览器）后回报，
-/// 桌面入口凭确认时刻判定是否还需自己开浏览器。
+/// 桌面入口凭确认时刻判定是否还需自己开浏览器。创建失败时经核心
+/// 通知通道向页面明示原因（3.0.0-rc.1，Windows 缺 WebView2 时
+/// 说明出路），并清除接管恢复待办（已回退浏览器，不再重试弹窗）。
 async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<WindowAckBody>) -> Response {
     app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    if !b.shown {
+        app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        write_window_visible_meta(false);
+        if b.reason.trim() == "open-mode=browser" {
+            // 浏览器模式在途待办（rc.2）：托盘已改开浏览器，不是
+            // 创建失败——只留痕，不弹失败通知
+            log(&app, "打开方式为浏览器：显示窗口待办已改开浏览器".into()).await;
+        } else {
+            let reason = if b.reason.trim().is_empty() { "（托盘未带原因）".to_string() } else { b.reason.clone() };
+            log(&app, format!("应用窗口创建失败，已回退浏览器：{reason}")).await;
+            set_core_notice(&app, hapfq_core::tray::window_create_failure_notice(cfg!(target_os = "windows")), "err").await;
+        }
+    }
     ok(json!({"ackAt": app.window_ack_at.load(std::sync::atomic::Ordering::SeqCst)}))
+}
+
+#[derive(Deserialize)]
+struct WindowVisibilityBody {
+    visible: bool,
+}
+
+/// 应用窗口显隐上报（3.0.0-rc.1）：托盘每次显示/隐藏/销毁窗口后
+/// 上报，守护内存 + 落盘双写；写恢复意图时快照此值，更新/重启
+/// 接管后据此自动恢复显示窗口。
+async fn post_tray_window_visibility(AxState(app): AxState<Shared>, Json(b): Json<WindowVisibilityBody>) -> Response {
+    app.window_visible.store(b.visible, std::sync::atomic::Ordering::SeqCst);
+    if b.visible {
+        // 窗口已在显示：恢复待办使命完成，清掉防重复弹窗
+        app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    write_window_visible_meta(b.visible);
+    ok(json!({"visible": b.visible}))
+}
+
+/// 窗口可见状态落盘（守护崩溃后隐式恢复的证据；原子写同 write_meta）
+fn write_window_visible_meta(visible: bool) {
+    write_meta("window-visible.json", &json!({"visible": visible, "at": now_secs()}));
+}
+
+/// 置隐藏应用窗口待办（3.0.0-rc.4）：托盘下轮状态轮询取走后
+/// 隐藏窗口（落盘几何+上报显隐）。置位同步清恢复待办并把
+/// 显隐证据写为不可见——浏览器模式下更新接管凭证据判定，
+/// 证据先落对，接管窗口期内也不会把应用窗口复活；托盘实际
+/// 隐藏后再上报一次不可见刷新证据时刻。open_browser=true
+/// 时托盘隐藏后另开浏览器标签（设置切换落点）。
+fn pend_window_hide(app: &Shared, open_browser: bool) {
+    app.hide_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    if open_browser {
+        app.open_browser_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+    write_window_visible_meta(false);
+}
+
+/// 读窗口可见证据：visible 且 30 分钟内（与恢复意图同 TTL，
+/// 过期证据不擅自弹窗）
+fn read_window_visible_meta() -> bool {
+    let v = read_meta("window-visible.json");
+    let visible = v.get("visible").and_then(|x| x.as_bool()).unwrap_or(false);
+    let at = v.get("at").and_then(|x| x.as_i64()).unwrap_or(0);
+    visible && at > 0 && !intent_expired(at, now_secs())
+}
+
+/// 置接管恢复窗口待办（3.0.0-rc.1）：判定见
+/// hapfq_core::tray::window_restore_should_pend；置位后托盘下轮
+/// 状态轮询取走并显示窗口。返回是否置位（供日志）。
+async fn pend_window_restore(app: &Shared, intent_window_visible: bool) -> bool {
+    let (tray_enabled, open_mode) = {
+        let st = app.state.lock().await;
+        (st.setting.tray_enabled, st.setting.page_open_mode.clone())
+    };
+    let show_pending = app.show_window_pending.load(std::sync::atomic::Ordering::SeqCst);
+    if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, &open_mode, show_pending) {
+        app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        log(app, "接管恢复：更新/重启前应用窗口开着，托盘起来后自动重新显示".into()).await;
+        true
+    } else {
+        false
+    }
 }
 
 /// 窗口待办/确认状态（桌面入口轮询用）
@@ -12468,7 +12724,38 @@ async fn get_tray_window_state(AxState(app): AxState<Shared>) -> Response {
         "requestedAt": app.window_req_at.load(std::sync::atomic::Ordering::SeqCst),
         "ackAt": app.window_ack_at.load(std::sync::atomic::Ordering::SeqCst),
         "ackShown": app.window_ack_shown.load(std::sync::atomic::Ordering::SeqCst),
+        "windowVisible": app.window_visible.load(std::sync::atomic::Ordering::SeqCst),
+        "restorePending": app.restore_window_pending.load(std::sync::atomic::Ordering::SeqCst),
+        "hidePending": app.hide_window_pending.load(std::sync::atomic::Ordering::SeqCst),
+        "openBrowserPending": app.open_browser_pending.load(std::sync::atomic::Ordering::SeqCst),
     }))
+}
+
+/// 页面顶栏「托盘已关闭 · 点击恢复」入口（3.0.0-rc.1）：会话鉴权
+/// （托盘接口是 tray-token 双门，页面 token 进不去，故走独立路径）。
+/// 恢复托盘开关；打开方式为应用窗口时顺带置显示窗口待办，托盘
+/// 起来后窗口与图标一起回来；浏览器模式只恢复托盘。
+async fn post_page_restore_tray(AxState(app): AxState<Shared>) -> Response {
+    let open_mode = {
+        let mut st = app.state.lock().await;
+        st.setting.tray_enabled = true;
+        let _ = save_state(&st);
+        st.setting.page_open_mode.clone()
+    };
+    let uses_window = hapfq_core::tray::open_entry_uses_window(&open_mode);
+    if uses_window {
+        // 无 TTL 恢复待办（rc.2）：托盘 spawn 连续失败退避可达
+        // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
+        // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
+        app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    } else {
+        // 浏览器模式（rc.4）：托盘回来后确保应用窗口隐藏，
+        // 不与当前浏览器页面双开（托盘关闭期间窗口本不存在，
+        // 隐藏待办是兜底确保，证据同步写不可见）
+        pend_window_hide(&app, false);
+    }
+    log(&app, "托盘已重新打开（页面恢复提示请求）".into()).await;
+    ok(json!({"trayEnabled": true, "openMode": hapfq_core::tray::normalized_page_open_mode(&open_mode)}))
 }
 
 #[derive(Deserialize)]
@@ -12642,6 +12929,12 @@ async fn post_tray_restart(AxState(app): AxState<Shared>) -> Response {
 /// 托盘后不能凭旧待办无故弹窗。
 async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    // 退出托盘即关窗口：恢复待办与可见证据一并清，恢复托盘后不无故弹窗
+    app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
+    write_window_visible_meta(false);
     {
         let mut st = app.state.lock().await;
         st.setting.tray_enabled = false;
@@ -12777,8 +13070,12 @@ fn router(app: Shared) -> Router {
         .route("/api/tray/quit", post(post_tray_quit))
         .route("/api/tray/enable", post(post_tray_enable))
         .route("/api/tray/show-window", post(post_tray_show_window))
+        .route("/api/tray/hide-window", post(post_tray_hide_window))
         .route("/api/tray/window-ack", post(post_tray_window_ack))
+        .route("/api/tray/window-visibility", post(post_tray_window_visibility))
         .route("/api/tray/window-state", get(get_tray_window_state))
+        // 页面会话鉴权的托盘恢复入口（3.0.0-rc.1）：与托盘 token 接口分开
+        .route("/api/page/restore-tray", post(post_page_restore_tray))
         .layer(middleware::from_fn_with_state(app.clone(), auth_mw))
         // 不设 CORS 放行：UI 是同源相对请求不需要 CORS；跨源页面读不到响应
         .with_state(app)
@@ -13240,6 +13537,23 @@ fn local_http(port: u16, method: &str, path: &str, tray_token: Option<&str>) -> 
     Some(buf)
 }
 
+/// 浏览器打开防抖（3.0.0-rc.6）：与托盘共用
+/// ~/.hapfq/open-page-last.json 同一判定
+/// （hapfq_core::tray::open_page_debounced）——桌面入口
+/// 连点/.app 连开不重复堆标签；允许时先写时刻再开。
+/// 被防抖时 daemon.log 记一行 open-page debounced。
+fn open_page_debounce_allows() -> bool {
+    let path = data_dir().join("open-page-last.json");
+    let last = std::fs::read_to_string(&path).ok().and_then(|raw| json_u64_field(&raw, "at")).unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    if hapfq_core::tray::open_page_debounced(last, now) {
+        append_daemon_log("open-page debounced");
+        return false;
+    }
+    let _ = std::fs::write(&path, format!("{{\"at\":{now}}}"));
+    true
+}
+
 fn open_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -13312,9 +13626,23 @@ fn open_page_cmd() {
             }
         }
     }
+    // 打开方式（3.0.0-rc.1）：浏览器模式回到 2.6.x 行为——恢复托盘
+    // 后直接开浏览器，不置窗口待办（托盘菜单与恢复 pill 同判定）。
+    // rc.4：同时置隐藏窗口待办，原来开着的应用窗口由托盘隐藏
+    // （落盘几何+上报显隐），不与浏览器页面双开
+    let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if !hapfq_core::tray::open_entry_uses_window(&state.setting.page_open_mode) {
+        if !token.is_empty() {
+            let _ = local_http(port, "POST", "/api/tray/enable", Some(&token));
+            let _ = local_http(port, "POST", "/api/tray/hide-window", Some(&token));
+        }
+        if open_page_debounce_allows() {
+            open_browser(&format!("http://127.0.0.1:{port}/"));
+        }
+        return;
+    }
     // 显示应用窗口：置待办（接口顺带恢复托盘开关，退出托盘后点图标托盘
     // 与窗口一起回来），等托盘确认；守护仍不可达/接口失败直接回退浏览器
-    let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
     let mut shown = false;
     if !token.is_empty() {
         if let Some(resp) = local_http(port, "POST", "/api/tray/show-window", Some(&token)) {
@@ -13344,7 +13672,15 @@ fn open_page_cmd() {
         }
     }
     if !shown {
-        open_browser(&format!("http://127.0.0.1:{port}/"));
+        // 等确认超时回退浏览器（rc.4）：先置隐藏窗口待办清掉
+        // 在途 show 待办——托盘迟到消费 show 待办显示窗口会与
+        // 这里开的浏览器双开；窗口已迟到显示的也由隐藏待办收起
+        if !token.is_empty() {
+            let _ = local_http(port, "POST", "/api/tray/hide-window", Some(&token));
+        }
+        if open_page_debounce_allows() {
+            open_browser(&format!("http://127.0.0.1:{port}/"));
+        }
     }
 }
 
@@ -13478,6 +13814,10 @@ async fn daemon_main() {
         window_req_at: std::sync::atomic::AtomicU64::new(0),
         window_ack_at: std::sync::atomic::AtomicU64::new(0),
         window_ack_shown: std::sync::atomic::AtomicBool::new(false),
+        window_visible: std::sync::atomic::AtomicBool::new(false),
+        restore_window_pending: std::sync::atomic::AtomicBool::new(false),
+        hide_window_pending: std::sync::atomic::AtomicBool::new(false),
+        open_browser_pending: std::sync::atomic::AtomicBool::new(false),
         shutting_down: std::sync::atomic::AtomicBool::new(false),
         core_update_busy: std::sync::atomic::AtomicBool::new(false),
         sub_inflight: Mutex::new(std::collections::HashSet::new()),
@@ -14078,14 +14418,15 @@ mod tests {
     #[test]
     fn restart_intent_snapshot_fields() {
         // SIGTERM 停机/在线更新/守护重启三处共用的意图快照：字段与恢复读取端对齐
-        let v = super::restart_intent_json(true, true, false, true, "rule", 12345);
+        let v = super::restart_intent_json(true, true, false, true, "rule", true, 12345);
         assert_eq!(v["coreRunning"], true);
         assert_eq!(v["tunEnabled"], true);
         assert_eq!(v["gatewayEnabled"], false);
         assert_eq!(v["sysProxyOn"], true);
         assert_eq!(v["sysProxyMode"], "rule");
+        assert_eq!(v["windowVisible"], true);
         assert_eq!(v["at"], 12345);
-        let v2 = super::restart_intent_json(false, false, false, false, "global", 1);
+        let v2 = super::restart_intent_json(false, false, false, false, "global", false, 1);
         assert_eq!(v2["coreRunning"], false);
     }
 
@@ -14123,26 +14464,27 @@ mod tests {
     #[test]
     fn implicit_restart_intent_construction() {
         // TUN 开：意图 coreRunning=true、TUN 与网关随偏好、系统代理关
-        let v = super::implicit_restart_intent(true, true, false, "global", 777).unwrap();
+        let v = super::implicit_restart_intent(true, true, false, "global", true, 777).unwrap();
         assert_eq!(v["coreRunning"], true);
         assert_eq!(v["tunEnabled"], true);
         assert_eq!(v["gatewayEnabled"], true);
         assert_eq!(v["sysProxyOn"], false);
+        assert_eq!(v["windowVisible"], true);
         assert_eq!(v["at"], 777);
         // 纯系统代理：网关不随（网关只随 TUN），模式原样带回
-        let v = super::implicit_restart_intent(false, true, true, "rule", 778).unwrap();
+        let v = super::implicit_restart_intent(false, true, true, "rule", false, 778).unwrap();
         assert_eq!(v["tunEnabled"], false);
         assert_eq!(v["gatewayEnabled"], false);
         assert_eq!(v["sysProxyOn"], true);
         assert_eq!(v["sysProxyMode"], "rule");
         // 两者都开：TUN 优先归一（意图不带系统代理，实际恢复模式是 TUN）；空模式归一 global
-        let v = super::implicit_restart_intent(true, false, true, "", 779).unwrap();
+        let v = super::implicit_restart_intent(true, false, true, "", false, 779).unwrap();
         assert_eq!(v["tunEnabled"], true);
         assert_eq!(v["sysProxyOn"], false, "TUN 与系统代理互斥：TUN 开时意图不带系统代理");
         assert_eq!(v["sysProxyMode"], "global");
         // 两者都关：无隐式意图
-        assert!(super::implicit_restart_intent(false, false, false, "global", 780).is_none());
-        assert!(super::implicit_restart_intent(false, true, false, "global", 780).is_none());
+        assert!(super::implicit_restart_intent(false, false, false, "global", true, 780).is_none());
+        assert!(super::implicit_restart_intent(false, true, false, "global", false, 780).is_none());
     }
 
     #[test]

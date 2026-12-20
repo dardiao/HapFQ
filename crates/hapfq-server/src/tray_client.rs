@@ -77,8 +77,11 @@ mod imp {
         /// 显示应用窗口（3.0.0-alpha）：置守护 show_window 待办，
         /// 守护停着时先拉起守护再置（窗口本地已先显示加载页）
         ShowWindow,
-        /// 窗口确认回执：已显示/创建失败（桌面入口凭此决定是否回退浏览器）
-        WindowAck(bool),
+        /// 窗口确认回执：已显示/创建失败（桌面入口凭此决定是否回退浏览器）；
+        /// 失败带原始原因，守护日志留痕并向页面明示（3.0.0-rc.1）
+        WindowAck(bool, String),
+        /// 窗口显隐上报（3.0.0-rc.1）：守护据此在更新/重启接管后恢复窗口
+        WindowVisibility(bool),
     }
 
     /// worker → 主线程的快照
@@ -95,7 +98,38 @@ mod imp {
         Icon::from_rgba(img.into_raw(), w, h).ok()
     }
 
+    fn epoch_ms_now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+
+    /// 浏览器打开防抖（3.0.0-rc.6）：上次打开时刻落盘
+    /// ~/.hapfq/open-page-last.json，托盘与桌面入口
+    /// （open_page_cmd）共用同一文件同一判定
+    /// （hapfq_core::tray::open_page_debounced），连点不重复
+    /// 堆标签。允许打开时先写时刻再开（并发触发只放行一个）。
+    fn open_page_debounce_allows() -> bool {
+        let path = data_dir().join("open-page-last.json");
+        let last = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| {
+                let key = "\"at\":";
+                let start = raw.find(key)? + key.len();
+                raw[start..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().ok()
+            })
+            .unwrap_or(0);
+        let now = epoch_ms_now();
+        if hapfq_core::tray::open_page_debounced(last, now) {
+            log_window("open-page debounced");
+            return false;
+        }
+        let _ = std::fs::write(&path, format!("{{\"at\":{now}}}"));
+        true
+    }
+
     fn open_page() {
+        if !open_page_debounce_allows() {
+            return;
+        }
         open_url(&daemon_base());
     }
 
@@ -314,8 +348,11 @@ mod imp {
                     }
                     send(&mut client, false, &snap_tx);
                 }
-                Ok(Cmd::WindowAck(shown)) => {
-                    client.post("/api/tray/window-ack", serde_json::json!({"shown": shown}));
+                Ok(Cmd::WindowAck(shown, reason)) => {
+                    client.post("/api/tray/window-ack", serde_json::json!({"shown": shown, "reason": reason}));
+                }
+                Ok(Cmd::WindowVisibility(visible)) => {
+                    client.post("/api/tray/window-visibility", serde_json::json!({"visible": visible}));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => send(&mut client, false, &snap_tx),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -368,19 +405,11 @@ mod imp {
         }
     }
 
-    /// 「核心」圆点呈现方式（3.0.0-alpha）：默认走图片列（macOS 经
-    /// swizzle 设 preferredImageVisibility=.visible 正道修复，见
-    /// menu_imgvis；Windows 图片列本就正常）。真机实验不过时回 emoji
-    /// 变通（macOS 标题文字后圆点）：macOS 上状态列实验生效时
-    /// 「核心」走 CheckMenuItem 路径、忽略本常量，必须同时把
-    /// DOT_IN_STATE_COLUMN 改 false 才真正回 emoji（只改本常量在
-    /// 状态列路径下无效）；Windows 改本常量即生效。均无需改逻辑。
-    const CORE_EMOJI_DOT: bool = false;
-
-    /// macOS 状态列圆点实验（3.0.0-alpha.4，用户拍板与勾选列同列）：
-    /// true 时「核心」改 CheckMenuItem + setState swizzle 注入状态图
-    /// （图片列空置）；false 回 alpha.3 图片列路径。setState 交换装
-    /// 不上时同样回图片列（见 core_state_column_active）。
+    /// macOS 状态列圆点（3.0.0-alpha.4 用户拍板与勾选列同列，
+    /// alpha.5 真机成立）：true 时「核心」改 CheckMenuItem + setState
+    /// swizzle 注入状态图（图片列空置）；false 回图片列路径。setState
+    /// 交换装不上时同样回图片列（见 core_state_column_active）。
+    /// emoji 圆点变通已于 3.0.0-rc.1 删除，不再保留。
     #[cfg(target_os = "macos")]
     const DOT_IN_STATE_COLUMN: bool = true;
 
@@ -397,8 +426,7 @@ mod imp {
 
     /// 核心圆点呈现（建项与原地更新共用）：颜色跟随托盘图标四态
     /// （灰/蓝/黄/绿）。状态列路径先写全局上下文再 set_checked，
-    /// setState swizzle 据此补状态图；emoji 回退开启时写标题并清
-    /// 图标；否则设 RGBA 图标（图片列）。
+    /// setState swizzle 据此补状态图；图片列路径设 RGBA 图标。
     fn set_core_dot(item: &CoreHandle, core_running: bool, icon_state: TrayIconState) {
         #[cfg(not(target_os = "macos"))]
         let _ = core_running;
@@ -406,18 +434,13 @@ mod imp {
             #[cfg(target_os = "macos")]
             CoreHandle::Check(check) => {
                 crate::menu_imgvis::set_core_state_context(icon_state, core_running);
-                check.set_text(core_item_title(icon_state, false));
+                check.set_text(core_item_title());
                 check.set_checked(core_menu_checked(core_running));
             }
             CoreHandle::Icon(icon_item) => {
-                if CORE_EMOJI_DOT {
-                    icon_item.set_text(core_item_title(icon_state, true));
-                    icon_item.set_icon(None);
-                } else {
-                    icon_item.set_text(core_item_title(icon_state, false));
-                    let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
-                    icon_item.set_icon(icon);
-                }
+                icon_item.set_text(core_item_title());
+                let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
+                icon_item.set_icon(icon);
             }
         }
     }
@@ -425,12 +448,8 @@ mod imp {
     /// 图片列「核心」项（Windows 恒定、macOS 回退形态）：建项传入后
     /// append 完成再 set 一次（走活 NSMenuItem/HMENU 更新路径），双保险。
     fn build_core_icon_item(menu: &Menu, id: &str, enabled: bool, core_running: bool, icon_state: TrayIconState) -> CoreHandle {
-        let icon = if CORE_EMOJI_DOT {
-            None
-        } else {
-            MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok()
-        };
-        let item = IconMenuItem::with_id(id, core_item_title(icon_state, CORE_EMOJI_DOT), enabled, icon.clone(), None);
+        let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
+        let item = IconMenuItem::with_id(id, core_item_title(), enabled, icon.clone(), None);
         let _ = menu.append(&item);
         let handle = CoreHandle::Icon(item);
         set_core_dot(&handle, core_running, icon_state);
@@ -512,7 +531,7 @@ mod imp {
         // 表达，不用勾选；点击仍按守护状态取反。圆点跟随托盘图标四态同色
         // （灰/蓝/黄/绿）。macOS 状态列实验（alpha.4）：CheckMenuItem +
         // setState swizzle 状态图，圆点与 TUN 的 ✓ 同列、图片列空置；
-        // 交换装不上或常量关闭时回图片列（swizzle 正道修复/emoji 回退）。
+        // 交换装不上或常量关闭时回图片列（swizzle 正道修复）。
         let icon_state = tray_icon_state(st.core_running, st.tun_state);
         let dot = core_dot(icon_state);
         #[cfg(target_os = "macos")]
@@ -521,7 +540,7 @@ mod imp {
             // swizzle 需当场拿到当前颜色；append 后再 set 一次覆盖
             // checked=false 建项不触发 setState 的情形（灰点靠这次补上）
             crate::menu_imgvis::set_core_state_context(icon_state, st.core_running);
-            let item = CheckMenuItem::with_id(&ids.core, core_item_title(icon_state, false), en.core, core_menu_checked(st.core_running), None);
+            let item = CheckMenuItem::with_id(&ids.core, core_item_title(), en.core, core_menu_checked(st.core_running), None);
             let _ = menu.append(&item);
             let handle = CoreHandle::Check(item);
             set_core_dot(&handle, st.core_running, icon_state);
@@ -576,19 +595,15 @@ mod imp {
     /// 记录核心状态、圆点种类与本平台选图路径，供真机复验时核对。
     fn log_menu_build(core_running: bool, icon_state: TrayIconState, dot: CoreDot) {
         use std::io::Write;
-        let path_desc = match (core_state_column_active(), CORE_EMOJI_DOT, dot) {
-            (true, _, CoreDot::Gray) => "state:gray",
-            (true, _, CoreDot::Blue) => "state:blue",
-            (true, _, CoreDot::Yellow) => "state:yellow",
-            (true, _, CoreDot::Green) => "state:green",
-            (false, true, CoreDot::Gray) => "emoji:gray",
-            (false, true, CoreDot::Blue) => "emoji:blue",
-            (false, true, CoreDot::Yellow) => "emoji:yellow",
-            (false, true, CoreDot::Green) => "emoji:green",
-            (false, false, CoreDot::Gray) => "rgba:gray",
-            (false, false, CoreDot::Blue) => "rgba:blue",
-            (false, false, CoreDot::Yellow) => "rgba:yellow",
-            (false, false, CoreDot::Green) => "rgba:green",
+        let path_desc = match (core_state_column_active(), dot) {
+            (true, CoreDot::Gray) => "state:gray",
+            (true, CoreDot::Blue) => "state:blue",
+            (true, CoreDot::Yellow) => "state:yellow",
+            (true, CoreDot::Green) => "state:green",
+            (false, CoreDot::Gray) => "rgba:gray",
+            (false, CoreDot::Blue) => "rgba:blue",
+            (false, CoreDot::Yellow) => "rgba:yellow",
+            (false, CoreDot::Green) => "rgba:green",
         };
         let line = format!(
             "menu-build version={} core_running={} icon_state={:?} dot={:?} icon={}{}\n",
@@ -648,8 +663,13 @@ mod imp {
         }
     }
 
-    /// macOS 激活策略：窗口显示切 Regular（Dock 出图标、⌘Tab 可切），
-    /// 隐藏切回 Accessory（托盘形态，不占 Dock）。
+    /// macOS 激活策略（3.0.0-rc.6 定版）：全程 Accessory，
+    /// 永不切 Regular。托盘/窗口进程是裸二进制
+    /// /usr/local/hapfq/hapfq（无 bundle），Regular 形态下
+    /// Dock 显示通用黑色 exec 图标（rc.5 真机）；Accessory
+    /// 下窗口照常显示聚焦、菜单栏照常（app menu 在 alpha
+    /// 已建），Dock 不出图标。显示抢前台靠 app_window
+    /// show() 的 activateIgnoringOtherApps，不靠 Regular。
     fn set_activation(target: &tao::event_loop::EventLoopWindowTarget<()>, regular: bool) {
         #[cfg(target_os = "macos")]
         {
@@ -675,25 +695,72 @@ mod imp {
                 Err(e) => {
                     log_window(&format!("create-failed {e} fallback=browser"));
                     open_page();
-                    let _ = cmd_tx.send(Cmd::WindowAck(false));
+                    let _ = cmd_tx.send(Cmd::WindowAck(false, e));
+                    let _ = cmd_tx.send(Cmd::WindowVisibility(false));
                     return;
                 }
             }
         }
-        // 先切 Regular 再显示聚焦：Accessory 形态下先 show 可能不抢前台
-        set_activation(target, true);
+        // 保持 Accessory 显示（rc.6）：切 Regular 会让裸二进制
+        // 进程在 Dock 出通用 exec 图标；抢前台由 show() 内
+        // activateIgnoringOtherApps 完成
+        set_activation(target, false);
         if let Some(w) = win {
             w.show();
         }
-        let _ = cmd_tx.send(Cmd::WindowAck(true));
+        let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
+        let _ = cmd_tx.send(Cmd::WindowVisibility(true));
     }
 
-    /// 关窗=隐藏（页面保持加载、登录态在），激活策略切回托盘形态。
-    fn hide_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &Option<crate::app_window::AppWindow>) {
+    /// 关窗=隐藏（页面保持加载、登录态在），激活策略切回托盘形态；
+    /// 隐藏前落盘窗口几何（窗口记忆），并上报守护窗口已不可见。
+    fn hide_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>) {
         if let Some(w) = win {
+            w.save_geometry_now("hide");
             w.hide();
         }
         set_activation(target, false);
+        let _ = cmd_tx.send(Cmd::WindowVisibility(false));
+    }
+
+    /// 窗口存在状态（3.0.0-rc.4 显隐决策输入）：未创建/已隐藏/可见
+    fn window_presence(win: &Option<crate::app_window::AppWindow>) -> hapfq_core::tray::WindowPresence {
+        match win {
+            None => hapfq_core::tray::WindowPresence::NotCreated,
+            Some(w) if w.is_visible() => hapfq_core::tray::WindowPresence::Visible,
+            Some(_) => hapfq_core::tray::WindowPresence::Hidden,
+        }
+    }
+
+    /// 执行窗口显隐动作（3.0.0-rc.4，判定见
+    /// hapfq_core::tray::window_visibility_action）：浏览器模式
+    /// 下开浏览器前先隐藏应用窗口（隐藏前落盘几何、上报显隐
+    /// 证据），不与浏览器页面双开。ack_shown 为 Some 时动作后
+    /// 回窗口确认（show 待办在途时桌面入口凭确认收尾）；Show
+    /// 的确认由 show_app_window 内部回（创建失败回退浏览器）。
+    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, ack_shown: Option<bool>) {
+        use hapfq_core::tray::WindowAction;
+        match action {
+            WindowAction::Show => {
+                show_app_window(target, win, cmd_tx);
+            }
+            WindowAction::HideAndOpenBrowser | WindowAction::OpenBrowser => {
+                log_window(&format!("hide-open-browser action={action:?}"));
+                hide_app_window(target, win, cmd_tx);
+                open_page();
+                if let Some(shown) = ack_shown {
+                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
+                }
+            }
+            WindowAction::HideOnly => {
+                log_window("hide-only");
+                hide_app_window(target, win, cmd_tx);
+                if let Some(shown) = ack_shown {
+                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
+                }
+            }
+            WindowAction::None => {}
+        }
     }
 
     pub fn run() {
@@ -753,13 +820,33 @@ mod imp {
         event_loop.run(move |event, target, control_flow| {
             *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(150));
             if quit_rx.try_recv().is_ok() {
+                // 退出托盘前落盘窗口几何（rc.2）：拖动后防抖窗口内
+                // 退出不再丢最后一段位置
+                if let Some(w) = &mut app_win {
+                    w.save_geometry_now("quit");
+                }
                 *control_flow = ControlFlow::Exit;
                 return;
             }
             // 0) 窗口事件：关窗=隐藏（不销毁、不退进程），页面与登录态保留
             if let tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } = event {
                 if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
-                    hide_app_window(target, &app_win);
+                    hide_app_window(target, &mut app_win, &cmd_tx);
+                }
+            }
+            // 窗口移动/缩放：窗口记忆落盘（防抖在 AppWindow 内）
+            // 事件只作触发、几何现读（rc.7）：来源分 resize/move
+            // 写进落盘日志，真机拉大后看 src=resize 行 w/h 是否已变
+            let geometry_src = match &event {
+                tao::event::Event::WindowEvent { event: tao::event::WindowEvent::Resized(_), .. } => Some("resize"),
+                tao::event::Event::WindowEvent { event: tao::event::WindowEvent::Moved(_), .. } => Some("move"),
+                _ => None,
+            };
+            if let (Some(src), tao::event::Event::WindowEvent { window_id, .. }) = (geometry_src, &event) {
+                if let Some(w) = &mut app_win {
+                    if w.window_id() == *window_id {
+                        w.on_geometry_changed(src);
+                    }
                 }
             }
             // 窗口被销毁（异常路径）：清掉句柄并切回托盘形态，下次
@@ -768,17 +855,27 @@ mod imp {
                 if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
                     app_win = None;
                     set_activation(target, false);
+                    let _ = cmd_tx.send(Cmd::WindowVisibility(false));
                     log_window("destroyed");
                 }
             }
-            // 窗口 tick：守护探活通了跳真实页面；加载页浏览器按钮走既有路径；
-            // 页面外链被拦截后交系统浏览器（窗口不被带走）
-            if let Some(w) = &mut app_win {
-                match w.tick() {
-                    crate::app_window::WindowTick::OpenBrowser => open_page(),
-                    crate::app_window::WindowTick::OpenExternal(url) => open_url(&url),
-                    crate::app_window::WindowTick::None => {}
-                }
+            // 窗口 tick：守护探活通了跳真实页面；加载页浏览器按钮隐藏
+            // 窗口后开浏览器（rc.4：只开浏览器会与窗口双开，窗口稍后
+            // 加载真实页状态打架）；页面外链被拦截后交系统浏览器
+            let tick_presence = window_presence(&app_win);
+            let tick_action = match &mut app_win {
+                Some(w) => match w.tick() {
+                    crate::app_window::WindowTick::OpenBrowser => Some(hapfq_core::tray::window_visibility_action("browser", tick_presence, hapfq_core::tray::WindowTrigger::BrowserButton)),
+                    crate::app_window::WindowTick::OpenExternal(url) => {
+                        open_url(&url);
+                        None
+                    }
+                    crate::app_window::WindowTick::None => None,
+                },
+                None => None,
+            };
+            if let Some(action) = tick_action {
+                execute_window_action(target, &mut app_win, &cmd_tx, action, None);
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -815,11 +912,22 @@ mod imp {
                 let Some(ids) = &ids else { continue };
                 let last_status = last_snap.as_ref().and_then(|s| s.status.as_ref());
                 if id == ids.open {
-                    // 打开应用窗口（3.0.0-alpha）：本地立即显示（守护未起
-                    // 先出加载页），同时置守护待办统一三条入口并回报确认；
-                    // 窗口创建失败在 show_app_window 内回退浏览器
-                    show_app_window(target, &mut app_win, &cmd_tx);
-                    let _ = cmd_tx.send(Cmd::ShowWindow);
+                    // 打开方式（3.0.0-rc.1）：窗口模式本地立即显示
+                    // （守护未起先出加载页），同时置守护待办统一
+                    // 三条入口并回报确认；浏览器模式开浏览器标签
+                    // 并隐藏应用窗口（rc.4：此前只开浏览器，原来
+                    // 开着的应用窗口还开着，双开状态打架）。窗口
+                    // 创建失败在 show_app_window 内回退浏览器。
+                    // 打开方式读磁盘 setting（rc.4）：设置保存同步
+                    // 落盘，磁盘比轮询快照新，模式刚切换时菜单
+                    // 不按旧快照误开窗口；守护未起时同理（rc.2）
+                    let open_mode = hapfq_core::state::read_page_open_mode();
+                    let action = hapfq_core::tray::window_visibility_action(&open_mode, window_presence(&app_win), hapfq_core::tray::WindowTrigger::TrayOpenPage);
+                    log_window(&format!("tray-open mode={} action={action:?}", hapfq_core::tray::normalized_page_open_mode(&open_mode)));
+                    execute_window_action(target, &mut app_win, &cmd_tx, action, None);
+                    if action == hapfq_core::tray::WindowAction::Show {
+                        let _ = cmd_tx.send(Cmd::ShowWindow);
+                    }
                 } else if id == ids.core {
                     if let Some(s) = last_status {
                         let _ = cmd_tx.send(Cmd::Core(!s.core_running));
@@ -840,8 +948,18 @@ mod imp {
                         }
                     }
                 } else if id == ids.restart {
+                    // 重启守护前同步落盘窗口几何（rc.3）：守护重启
+                    // 会杀旧托盘进程，节流 trailing 未写完的拖动
+                    // 必须在重启请求发出前已落盘（rc.1 真机：拉大
+                    // 后马上点重启，窗口恢复成默认尺寸）
+                    if let Some(w) = &mut app_win {
+                        w.save_geometry_now("restart");
+                    }
                     let _ = cmd_tx.send(Cmd::RestartDaemon);
                 } else if id == ids.quit {
+                    if let Some(w) = &mut app_win {
+                        w.save_geometry_now("quit");
+                    }
                     let _ = cmd_tx.send(Cmd::Quit);
                 } else if let Some(loc) = ids.connect.get(id) {
                     let _ = cmd_tx.send(Cmd::Connect(loc.clone()));
@@ -896,10 +1014,24 @@ mod imp {
                         rebuild_menu(&tray, snap, &mut ids, &mut handles);
                     }
                 }
-                // 显示窗口待办（3.0.0-alpha）：守护状态接口取走的待办
-                // 随快照到达（桌面入口/托盘菜单置位），显示窗口并回报确认
-                if last_snap.as_ref().and_then(|s| s.status.as_ref()).map(|s| s.show_window).unwrap_or(false) {
-                    show_app_window(target, &mut app_win, &cmd_tx);
+                // 窗口待办（3.0.0-alpha/rc.4）：守护状态接口取走的
+                // show/hide/open_browser 待办随快照到达，合并成
+                // 单个动作执行（判定见 snapshot_window_action）：
+                // 窗口模式显示窗口；浏览器模式隐藏窗口并开浏览器
+                // （rc.4：此前在途 show 待办只开浏览器不隐藏，
+                // 与已开的应用窗口双开）；设置切换的 open_browser
+                // 待办让用户落到浏览器页面；hide 待办只隐藏。
+                // show 待办在途时回确认（桌面入口凭确认收尾，
+                // 浏览器模式回 ack(false) 不再等满约 8 秒超时，
+                // 守护对该 reason 不报创建失败通知）
+                if let Some(st) = last_snap.as_ref().and_then(|s| s.status.as_ref()) {
+                    let (show_p, hide_p, open_p) = (st.show_window, st.hide_window, st.open_browser);
+                    if show_p || hide_p || open_p {
+                        let action = hapfq_core::tray::snapshot_window_action(&st.open_mode, window_presence(&app_win), show_p, hide_p, open_p);
+                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} open_browser={open_p} mode={}", hapfq_core::tray::normalized_page_open_mode(&st.open_mode)));
+                        let ack = if show_p && action != hapfq_core::tray::WindowAction::Show { Some(false) } else { None };
+                        execute_window_action(target, &mut app_win, &cmd_tx, action, ack);
+                    }
                 }
                 // 原地更新：Live 用新快照；Stale 用上一份好状态 + 同步中
                 // 标记且动作项禁用；Down 已由结构重建切到断开菜单。

@@ -129,6 +129,10 @@ pub struct Setting {
     /// 菜单栏（macOS）/系统托盘（Windows），可快速开关核心/TUN/系统代理、
     /// 切换节点；false 时守护终止托盘进程。托盘菜单「退出托盘」即关此开关。
     pub tray_enabled: bool,
+    /// 页面打开方式（3.0.0-rc.1）：window（默认，应用窗口）| browser
+    /// （系统浏览器）。托盘菜单/桌面入口/恢复 pill 三入口统一按此判定；
+    /// 浏览器模式即 2.6.x 行为。改此项不重启核心。
+    pub page_open_mode: String,
 }
 
 impl Setting {
@@ -166,6 +170,9 @@ impl Setting {
         }
         if !matches!(self.dns_hijack.as_str(), "yes" | "no" | "") {
             return Err(format!("DNS 劫持设置不合法：{}", self.dns_hijack));
+        }
+        if !matches!(self.page_open_mode.as_str(), "window" | "browser" | "") {
+            return Err(format!("页面打开方式不合法：{}", self.page_open_mode));
         }
         Ok(())
     }
@@ -296,6 +303,7 @@ impl Default for Setting {
             app_proxy_password: String::new(),
             auto_update_download: false,
             tray_enabled: true,
+            page_open_mode: "window".into(),
         }
     }
 }
@@ -334,6 +342,14 @@ mod tests {
         assert_eq!(v["trayEnabled"], true);
         let s2: Setting = serde_json::from_str(r#"{"trayEnabled":false}"#).unwrap();
         assert!(!s2.tray_enabled);
+        // 3.0.0-rc.1 页面打开方式：旧 JSON 缺失时默认应用窗口
+        assert_eq!(s.page_open_mode, "window");
+        assert_eq!(v["pageOpenMode"], "window");
+        let s3: Setting = serde_json::from_str(r#"{"pageOpenMode":"browser"}"#).unwrap();
+        assert_eq!(s3.page_open_mode, "browser");
+        assert!(s3.validate_enums().is_ok());
+        let s4: Setting = serde_json::from_str(r#"{"pageOpenMode":"popup"}"#).unwrap();
+        assert!(s4.validate_enums().is_err());
     }
 
     #[test]

@@ -1040,6 +1040,26 @@ pub fn load_state() -> State {
     load_state_from(&data_dir())
 }
 
+/// 只读打开方式（3.0.0-rc.2）：托盘在无守护状态快照时（守护未
+/// 起/首份快照未到）据此判定打开入口走窗口还是浏览器。只读主库
+/// 与旧 state.json，不做迁移、不改名损坏库（那些是守护 load_state
+/// 的事）；读不到回默认窗口（与 Setting 默认一致）。
+pub fn read_page_open_mode() -> String {
+    read_page_open_mode_from(&data_dir())
+}
+
+fn read_page_open_mode_from(dir: &std::path::Path) -> String {
+    if let DbStateRead::Ok(st) = read_state_from_db_file(&dir.join("hapfq.db")) {
+        return st.setting.page_open_mode;
+    }
+    if let Ok(s) = std::fs::read_to_string(dir.join("state.json")) {
+        if let Ok(st) = serde_json::from_str::<State>(&s) {
+            return st.setting.page_open_mode;
+        }
+    }
+    "window".to_string()
+}
+
 fn load_state_from(dir: &std::path::Path) -> State {
     // 优先读 SQLite；库里没有时从旧 state.json 迁移（原文件改名 .bak 留作备份）
     let mut st = match db_read_state(dir) {

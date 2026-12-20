@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tao::dpi::LogicalSize;
+use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebContext, WebView, WebViewBuilder};
@@ -45,6 +45,10 @@ pub struct AppWindow {
     /// macOS 内容进程被回收标记：tick 里按守护就绪状态重载/回加载页
     content_terminated: Arc<AtomicBool>,
     browser_requested: Arc<AtomicBool>,
+    /// 页面右键「粘贴」经 ipc 请求原生剪贴板读（rc.2）：WKWebView/
+    /// WebView2 的 clipboard.readText 无宿主授权大概率被拒，托盘
+    /// 进程读系统剪贴板后经 evaluate_script 回填页面
+    clipboard_requested: Arc<AtomicBool>,
     probe_stop: Arc<AtomicBool>,
     /// 导航拦截队列：外链交浏览器、同源新窗请求在本窗口加载
     nav_queue: Arc<std::sync::Mutex<Vec<NavAction>>>,
@@ -55,6 +59,36 @@ pub struct AppWindow {
     /// macOS 应用菜单「退出 HapFQ」项 id（托盘侧据此走退出托盘语义；
     /// 预定义 quit 会直接 terminate 进程、被守护看护误判拉起）
     pub quit_id: String,
+    /// 窗口记忆（3.0.0-rc.1）：数据目录与当前几何（非最大化矩形 +
+    /// 最大化标记）；移动/缩放防抖落盘，隐藏时强制落盘
+    data_dir: PathBuf,
+    geometry: hapfq_core::tray::WindowGeometry,
+    /// 已落盘几何（rc.3）：与当前几何相同则不重复写，建窗初始
+    /// Moved/Resized 事件不会把保存值回写成钳制值覆盖
+    persisted_geometry: hapfq_core::tray::WindowGeometry,
+    /// 几何落盘节流（rc.3 leading+trailing 200ms）：首事件立即
+    /// 写、后续合并、静默满窗 tick 写最终值（判定纯函数见
+    /// hapfq_core::tray::GeometrySaveThrottle）
+    geometry_throttle: hapfq_core::tray::GeometrySaveThrottle,
+    /// 节流单调时钟起点
+    created_at: std::time::Instant,
+    /// 几何已变更未落盘（trailing 待写）
+    geometry_dirty: bool,
+    /// 窗口边框差（逻辑 px，rc.7）：建窗后、wry 换 contentView
+    /// 前测得的 outer-inner（macOS 为标题栏高、Windows 为边框+
+    /// 标题栏）。保存时现读 outer_size 减此差得内尺寸——macOS
+    /// 上 wry setContentView 换掉 tao 的 ns_view 后 inner_size()
+    /// 读已脱离窗口的旧 view 帧、恒为建窗尺寸（rc.5 真机：
+    /// 位置在存、尺寸永远 1100×760），outer_size 读 NSWindow
+    /// 帧实时值不受影响
+    chrome_delta: (f64, f64),
+    /// 最近一次几何变更来源（resize/move/hide/restart/quit），
+    /// 落盘日志带 src 便于真机核对
+    geometry_src: &'static str,
+    /// 当前是否可见（3.0.0-rc.4 显隐决策输入）：show/hide 时
+    /// 同步维护，不读 tao is_visible（最小化时各平台口径不一，
+    /// 最小化窗口仍算「开着」，浏览器模式下要一并隐藏）
+    visible: bool,
 }
 
 enum NavAction {
@@ -62,10 +96,12 @@ enum NavAction {
     LoadSame(String),
 }
 
-struct DownloadEvent {
-    url: String,
-    path: Option<PathBuf>,
-    success: bool,
+/// 原生下载事件（rc.5）：started 也入队，tick 里喂给页面下载
+/// 提示状态机更新同一提示元素（目标路径文案），不再只有完成
+/// 时另建一条 toast、把「正在下载」进度条悬空
+enum DownloadEvent {
+    Started { path: PathBuf },
+    Completed { url: String, path: Option<PathBuf>, success: bool },
 }
 
 /// 窗口侧诊断日志（与托盘菜单日志同文件）：本模块拿不到托盘侧
@@ -221,16 +257,59 @@ impl AppWindow {
     /// 创建窗口（主线程调用）：建窗 + webview（先加载页）+ 探活线程。
     /// 任一步失败返回 Err，调用方回退浏览器。
     pub fn create(target: &EventLoopWindowTarget<()>, base_url: &str, data_dir: &Path) -> Result<Self, String> {
+        // 窗口记忆（3.0.0-rc.1）：读上次几何并钳回可见区（多屏拔掉
+        // 后窗口不丢到屏外，钳制纯函数见 hapfq_core::tray）
+        let monitors: Vec<(f64, f64, f64, f64)> = target
+            .available_monitors()
+            .map(|m| {
+                let scale = m.scale_factor();
+                let pos = m.position();
+                let size = m.size();
+                (pos.x as f64 / scale, pos.y as f64 / scale, size.width as f64 / scale, size.height as f64 / scale)
+            })
+            .collect();
+        let geometry_path = data_dir.join("webview").join("window.json");
+        let saved: Option<hapfq_core::tray::WindowGeometry> = std::fs::read_to_string(&geometry_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let geometry_file_exists = geometry_path.exists();
+        let geometry = hapfq_core::tray::clamp_window_geometry(saved, &monitors);
+        // 建窗落盘规则（rc.3）：window.json 不存在时写默认（钳制后）
+        // 几何；存在则只读不回写，防建窗把用户保存的几何覆盖成
+        // 默认值。实际写盘在结构体建成后由 write_geometry 统一做
+        // （原子写+日志），这里只记是否需要补写默认
         // 建窗先隐藏（alpha.3 D1）：tao 默认 visible+focused 会在应用
         // 仍是 Accessory 时就 orderFront，首次打开可能不置前；显示
         // 由 show_app_window 先切 Regular 再 show() 统一处理
         let window = WindowBuilder::new()
             .with_title("HapFQ")
-            .with_inner_size(LogicalSize::new(1100.0, 760.0))
-            .with_min_inner_size(LogicalSize::new(900.0, 600.0))
+            .with_inner_size(LogicalSize::new(geometry.width, geometry.height))
+            .with_min_inner_size(LogicalSize::new(hapfq_core::tray::WINDOW_MIN_WIDTH, hapfq_core::tray::WINDOW_MIN_HEIGHT))
+            .with_position(LogicalPosition::new(geometry.x, geometry.y))
             .with_visible(false)
             .build(target)
             .map_err(|e| format!("窗口创建失败: {e}"))?;
+        // 边框差（rc.7）：必须在 wry 建 webview（setContentView
+        // 换掉 tao 的 ns_view）之前测，此时 inner_size 还是真
+        // 内容区尺寸；之后 macOS inner_size 恒为建窗值不可用，
+        // 保存改现读 outer_size 减此差。测不到（尺寸为零）回
+        // (0,0)，保存退化为外框尺寸、仅差一个标题栏高
+        let chrome_delta = {
+            let scale = window.scale_factor();
+            let outer = window.outer_size();
+            let inner = window.inner_size();
+            if scale > 0.0 && inner.width > 0 && inner.height > 0 {
+                (
+                    (outer.width as f64 - inner.width as f64) / scale,
+                    (outer.height as f64 - inner.height as f64) / scale,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        if geometry.maximized {
+            window.set_maximized(true);
+        }
         let webview_dir: PathBuf = data_dir.join("webview");
         if let Err(e) = std::fs::create_dir_all(&webview_dir) {
             // macOS 该目录实际未被 WKWebView 使用，失败只留痕不阻塞建窗；
@@ -240,6 +319,8 @@ impl AppWindow {
         let mut context = WebContext::new(Some(webview_dir));
         let browser_requested = Arc::new(AtomicBool::new(false));
         let ipc_flag = browser_requested.clone();
+        let clipboard_requested = Arc::new(AtomicBool::new(false));
+        let ipc_clip = clipboard_requested.clone();
         // 导航拦截（alpha.2）：窗口只承载守护页面；外链交系统浏览器，
         // 同源 target=_blank 在本窗口加载——窗口无前进/后退，外链
         // 带走即困死（判定纯函数见 hapfq_core::tray::webview_nav_decision）
@@ -255,6 +336,7 @@ impl AppWindow {
         let download_events: Arc<std::sync::Mutex<Vec<DownloadEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let dl_started = download_started.clone();
         let dl_events = download_events.clone();
+        let dl_events_started = download_events.clone();
         // macOS 内容进程被回收标记（alpha.3 D2）：tick 里重载/回加载页
         let content_terminated = Arc::new(AtomicBool::new(false));
         let content_flag = content_terminated.clone();
@@ -262,18 +344,23 @@ impl AppWindow {
             .with_html(loading_html())
             .with_download_started_handler(move |url, path| {
                 if let Ok(mut v) = dl_started.lock() {
-                    v.push((url, path.clone()));
+                    v.push((url.clone(), path.clone()));
+                }
+                if let Ok(mut v) = dl_events_started.lock() {
+                    v.push(DownloadEvent::Started { path: path.clone() });
                 }
                 true
             })
             .with_download_completed_handler(move |url, path, success| {
                 if let Ok(mut v) = dl_events.lock() {
-                    v.push(DownloadEvent { url, path, success });
+                    v.push(DownloadEvent::Completed { url, path, success });
                 }
             })
             .with_ipc_handler(move |req| {
                 if req.body() == "open-browser" {
                     ipc_flag.store(true, Ordering::SeqCst);
+                } else if req.body() == "clipboard-read" {
+                    ipc_clip.store(true, Ordering::SeqCst);
                 }
             })
             .with_navigation_handler(move |url| {
@@ -316,7 +403,7 @@ impl AppWindow {
         let daemon_ready = Arc::new(AtomicBool::new(false));
         let probe_stop = Arc::new(AtomicBool::new(false));
         spawn_probe(base_url.to_string(), daemon_ready.clone(), probe_stop.clone());
-        Ok(Self {
+        let mut app_window = Self {
             window,
             webview,
             _context: context,
@@ -326,19 +413,33 @@ impl AppWindow {
             daemon_ready,
             content_terminated,
             browser_requested,
+            clipboard_requested,
             probe_stop,
             nav_queue,
             download_started,
             download_events,
             quit_id,
-        })
+            data_dir: data_dir.to_path_buf(),
+            geometry,
+            persisted_geometry: geometry,
+            geometry_throttle: hapfq_core::tray::GeometrySaveThrottle::new(),
+            created_at: std::time::Instant::now(),
+            geometry_dirty: false,
+            chrome_delta,
+            geometry_src: "create",
+            visible: false,
+        };
+        if !geometry_file_exists {
+            app_window.write_geometry("create");
+        }
+        Ok(app_window)
     }
 
     pub fn window_id(&self) -> WindowId {
         self.window.id()
     }
 
-    pub fn show(&self) {
+    pub fn show(&mut self) {
         // 最小化窗口先 deminiaturize（alpha.3 D1）：tao set_focus 对
         // miniaturized 窗口跳过激活、set_visible 不保证恢复，黄点
         // 最小化后托盘打开必须显式取消最小化再显示聚焦
@@ -346,12 +447,131 @@ impl AppWindow {
             self.window.set_minimized(false);
         }
         self.window.set_visible(true);
+        // macOS 抢前台（3.0.0-rc.6）：进程全程 Accessory（裸
+        // 二进制切 Regular 会在 Dock 出通用 exec 图标），靠
+        // activateIgnoringOtherApps 把窗口带到前台并成为当前
+        // 应用（菜单栏 HapFQ 菜单照常出现）；顺带重申
+        // activationPolicy=accessory（原始值 1）防任何路径
+        // 把策略切回 Regular
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                let _: () = unsafe { objc2::msg_send![&*app, setActivationPolicy: 1isize] };
+                let _: () = unsafe { objc2::msg_send![&*app, activateIgnoringOtherApps: true] };
+            }
+        }
         self.window.set_focus();
         let _ = self.webview.focus();
+        self.visible = true;
     }
 
-    pub fn hide(&self) {
+    pub fn hide(&mut self) {
         self.window.set_visible(false);
+        self.visible = false;
+    }
+
+    /// 当前是否可见（3.0.0-rc.4）：托盘显隐决策的窗口状态输入
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn geometry_now_ms(&self) -> u64 {
+        self.created_at.elapsed().as_millis() as u64
+    }
+
+    /// 窗口移动/缩放事件（窗口记忆）：更新几何并即时节流落盘
+    /// （rc.3 leading+trailing 200ms：首事件立即写、后续合并、
+    /// 静默满窗 tick 写最终值，拖完 200ms 内最终几何已落盘）。
+    /// 几何与已落盘值相同（建窗初始事件）不写。最大化时只记
+    /// 标记、保留上次非最大化矩形，取消最大化后回到原位置尺寸。
+    pub fn on_geometry_changed(&mut self, src: &'static str) {
+        self.geometry_src = src;
+        self.refresh_geometry();
+        if self.geometry == self.persisted_geometry {
+            self.geometry_dirty = false;
+            return;
+        }
+        self.geometry_dirty = true;
+        let now_ms = self.geometry_now_ms();
+        if self.geometry_throttle.on_event(now_ms) == hapfq_core::tray::GeometrySaveAction::WriteNow {
+            self.write_geometry(src);
+        }
+    }
+
+    /// 立即落盘窗口几何（隐藏/关窗/重启守护/退出托盘前调用）：
+    /// 同步现读当前尺寸位置后写盘，不依赖节流与 tick——守护
+    /// 重启会杀旧托盘进程，重启请求发出前必须已落盘（rc.3）。
+    pub fn save_geometry_now(&mut self, src: &'static str) {
+        self.geometry_src = src;
+        self.refresh_geometry();
+        if self.geometry != self.persisted_geometry || self.geometry_dirty {
+            self.write_geometry(src);
+        }
+    }
+
+    /// 现读窗口矩形并合并（rc.7）：Resized/Moved 事件只作触发，
+    /// 尺寸位置一律从窗口句柄现读 outer_size/outer_position
+    /// （NSWindow/窗口帧实时值），不读 inner_size——macOS 上
+    /// wry setContentView 换掉 tao 的 ns_view 后 inner_size 读
+    /// 已脱离窗口的旧 view 帧、恒为建窗尺寸（rc.5 真机：位置
+    /// 在存、尺寸永远 1100×760）。内尺寸 = outer 减建窗时测
+    /// 得的边框差；maximized/minimized 现读判定，合并规则见
+    /// hapfq_core::tray::merge_window_geometry（最小化不写、
+    /// 最大化保留正常矩形，rc.2 的 Windows 最小化防护由此
+    /// 覆盖：最小化时合并直接返回现值）。
+    fn refresh_geometry(&mut self) {
+        let minimized = self.window.is_minimized();
+        let maximized = self.window.is_maximized();
+        let live = if minimized || maximized {
+            None
+        } else {
+            let scale = self.window.scale_factor();
+            let outer = self.window.outer_size();
+            if scale > 0.0 && outer.width > 0 && outer.height > 0 {
+                self.window.outer_position().ok().map(|pos| hapfq_core::tray::LiveWindowRect {
+                    x: pos.x as f64 / scale,
+                    y: pos.y as f64 / scale,
+                    width: outer.width as f64 / scale - self.chrome_delta.0,
+                    height: outer.height as f64 / scale - self.chrome_delta.1,
+                })
+            } else {
+                None
+            }
+        };
+        self.geometry = hapfq_core::tray::merge_window_geometry(self.geometry, live, maximized, minimized);
+    }
+
+    fn write_geometry(&mut self, src: &'static str) {
+        let dir = self.data_dir.join("webview");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = dir.join("window.json.tmp-hapfq");
+        if let Ok(text) = serde_json::to_string(&self.geometry) {
+            // 原子写：临时文件 + rename，托盘被杀在写盘中途也不
+            // 留半截 window.json
+            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, dir.join("window.json")).is_ok() {
+                self.geometry_dirty = false;
+                self.persisted_geometry = self.geometry;
+                let now_ms = self.geometry_now_ms();
+                self.geometry_throttle.mark_written(now_ms);
+                // 日志带来源与现读外框值（rc.7）：真机拉大后看
+                // src=resize 行的 w/h 是否已变、outer 是否同步变
+                let scale = self.window.scale_factor();
+                let outer = self.window.outer_size();
+                let (outer_w, outer_h) = if scale > 0.0 {
+                    (outer.width as f64 / scale, outer.height as f64 / scale)
+                } else {
+                    (0.0, 0.0)
+                };
+                log_window_line(
+                    &self.data_dir,
+                    &format!(
+                        "geometry saved src={} w={:.0} h={:.0} x={:.0} y={:.0} maximized={} outer_w={:.0} outer_h={:.0}",
+                        src, self.geometry.width, self.geometry.height, self.geometry.x, self.geometry.y, self.geometry.maximized, outer_w, outer_h
+                    ),
+                );
+            }
+        }
     }
 
     /// 主线程每 tick 调用：按探活就绪状态与内容进程回收标记做
@@ -380,15 +600,40 @@ impl AppWindow {
             hapfq_core::tray::WebviewRecovery::None => {}
         }
         self.was_ready = ready;
-        // 下载完成：started 捕获路径与 completed 路径归并后才报成功
+        // 下载事件（rc.5）：started 把目标路径喂给页面状态机更新
+        // 同一提示元素；completed 归并路径后在同一元素上报完成/
+        // 失败并自动消失——不再另建 toast 把「正在下载」悬空
         let events: Vec<DownloadEvent> = self.download_events.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default();
         for ev in events {
-            let resolved = self
-                .download_started
-                .lock()
-                .ok()
-                .and_then(|mut started| hapfq_core::tray::resolve_download_path(&mut started, &ev.url, ev.path.clone()));
-            let script = hapfq_core::tray::download_toast_script(resolved.as_deref().and_then(|p| p.to_str()), ev.success);
+            let script = match ev {
+                DownloadEvent::Started { path, .. } => hapfq_core::tray::download_event_script("progress", path.to_str()),
+                DownloadEvent::Completed { url, path, success } => {
+                    let resolved = self
+                        .download_started
+                        .lock()
+                        .ok()
+                        .and_then(|mut started| hapfq_core::tray::resolve_download_path(&mut started, &url, path));
+                    if success {
+                        hapfq_core::tray::download_event_script("done", resolved.as_deref().and_then(|p| p.to_str()))
+                    } else {
+                        hapfq_core::tray::download_event_script("failed", None)
+                    }
+                }
+            };
+            let _ = self.webview.evaluate_script(&script);
+        }
+        // 几何 trailing flush（rc.3）：节流窗内合并的最后一段拖动
+        // 在静默满 200ms 后由 tick 写最终值（判定见节流状态机）
+        if self.geometry_dirty && self.geometry_throttle.on_tick(self.geometry_now_ms()) {
+            let src = self.geometry_src;
+            self.write_geometry(src);
+        }
+        // 原生剪贴板粘贴（rc.2）：页面右键「粘贴」经 ipc 请求，
+        // 托盘进程读系统剪贴板文本回填页面 __hapfqPaste；读不到
+        // （空/非文本）回空串，页面据此提示
+        if self.clipboard_requested.swap(false, Ordering::SeqCst) {
+            let text = read_native_clipboard_text().unwrap_or_default();
+            let script = hapfq_core::tray::paste_text_script(&text);
             let _ = self.webview.evaluate_script(&script);
         }
         if self.browser_requested.swap(false, Ordering::SeqCst) {
@@ -412,4 +657,54 @@ impl AppWindow {
         }
         WindowTick::None
     }
+}
+
+/// 读系统剪贴板文本（rc.2 原生粘贴）：macOS NSPasteboard /
+/// Windows CF_UNICODETEXT。剪贴板无文本或读取失败返回 None，
+/// 页面据此提示用 ⌘V/Ctrl+V。只读文本格式，不碰其它格式。
+#[cfg(target_os = "macos")]
+fn read_native_clipboard_text() -> Option<String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+    let pb = NSPasteboard::generalPasteboard();
+    let s = pb.stringForType(unsafe { NSPasteboardTypeString })?;
+    Some(s.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn read_native_clipboard_text() -> Option<String> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let text = (|| {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT) as HANDLE;
+            if handle == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = GlobalSize(handle) / 2;
+            let slice = std::slice::from_raw_parts(ptr, units);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(units);
+            let s = String::from_utf16_lossy(&slice[..end]);
+            let _ = GlobalUnlock(handle);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_native_clipboard_text() -> Option<String> {
+    None
 }

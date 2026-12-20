@@ -231,9 +231,28 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   else
     echo "WARN: 桌面恢复入口写入失败（在线更新时 TCC 拒绝属预期，保底入口在 /Applications，守护启动后自检补写）"
   fi
+  # 刷新 HapFQ.app 的 LaunchServices/Spotlight 索引（升级换包后图标与版本跟随；与守护健康无关，无条件执行）
+  touch /Applications/HapFQ.app 2>/dev/null || true
+  # lsregister 强制注册（rc.4：rc.1 真机 Spotlight 搜 HapFQ 只出源码
+  # 文件夹、app 排不出；touch 只刷 mtime 不保证 LaunchServices 收录）。
+  # 以控制台用户身份注册进其 LS 数据库，失败只记录不阻断安装
+  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+  if [ -x "$LSREGISTER" ]; then
+    if launchctl asuser "$UID_NUM" "$LSREGISTER" -f /Applications/HapFQ.app >/dev/null 2>&1; then
+      echo "HapFQ.app 已强制注册 LaunchServices（lsregister -f）"
+    else
+      echo "WARN: lsregister 注册 HapFQ.app 失败（Spotlight 可能排不出应用，不阻断安装）"
+    fi
+  else
+    echo "WARN: lsregister 不存在，跳过 LaunchServices 强制注册"
+  fi
   if [ -n "$OK" ]; then
     echo "daemon $EXPECTED up（健康检查 ${_elapsed}s，kickstart ${_kicks} 次）"
-    launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+    # 按打开方式设置打开页面（应用窗口或浏览器）；失败兜底开浏览器地址
+    if ! launchctl asuser "$UID_NUM" "$APP/hapfq" open; then
+      echo "WARN: hapfq open 失败，兜底用浏览器打开页面"
+      launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+    fi
     copy_install_log_durable
     echo "== postinstall done =="
     exit 0

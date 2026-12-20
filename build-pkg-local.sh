@@ -100,6 +100,8 @@ cp -R -X "$STAGE"/* "$PKGROOT/usr/local/hapfq/"
 cp -X packaging/macos/uninstall.sh "$PKGROOT/usr/local/hapfq/"
 echo "$VERSION" > "$PKGROOT/usr/local/hapfq/VERSION"
 chmod +x "$PKGROOT/usr/local/hapfq/uninstall.sh"
+# HapFQ.app 入口壳（Spotlight/Launchpad 可见，双击开窗；与 CI 共用同一脚本）
+sh packaging/macos/make-app.sh "$PKGROOT" "$VERSION"
 # 去掉隔离等扩展属性，避免 pkgbuild 写属性时报 write: Permission denied
 xattr -cr "$PKGROOT" 2>/dev/null || true
 SCRIPTS="$WORK/scripts"
