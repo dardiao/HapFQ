@@ -1,5 +1,7 @@
 # HapFQ
 
+> **2.6.x 已存档。** v2.6.17 为浏览器形态的最终版；3.0.0 起窗口改为内嵌 webview（守护与 Web UI 不变）。2.6.x 的行为契约与收官修复见 [docs/ARCHIVE-2.6.md](docs/ARCHIVE-2.6.md)。
+
 HapFQ 是在 macOS 与 Windows 上以服务方式运行、浏览器里用的代理客户端：管理外部 Xray / sing-box 核心，
 支持订阅与分享链接导入、节点分组、自动选最快节点、自研分流规则与 TUN 全机代理。
 
