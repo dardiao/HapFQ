@@ -9,8 +9,8 @@
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use hapfq_core::tray::{core_dot, current_mode, tray_icon_state, tray_status_line, CoreDot, MenuRefreshGate, TrayIconState, TrayMode, TrayNodeList, TrayStatus};
-#[cfg(target_os = "windows")]
-use hapfq_core::tray::{core_dot_icon_rgba, CORE_DOT_ICON_SIZE};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use hapfq_core::tray::{core_dot_icon_rgba, core_item_title, CORE_DOT_ICON_SIZE};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn run() {
@@ -55,9 +55,6 @@ mod imp {
     use std::time::Duration;
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
     use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-    #[cfg(target_os = "macos")]
-    use tray_icon::menu::NativeIcon;
-    #[cfg(target_os = "windows")]
     use tray_icon::menu::Icon as MenuIcon;
     use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
@@ -317,24 +314,21 @@ mod imp {
         node_items: Vec<CheckMenuItem>,
     }
 
-    /// 核心圆点选图（建项与原地更新共用）：macOS 系统状态图，
-    /// Windows 自绘位图。判定来自 core_dot 纯逻辑，与守护状态同源。
-    fn set_core_dot(item: &IconMenuItem, core_running: bool) {
-        let dot = core_dot(core_running);
-        #[cfg(target_os = "macos")]
-        {
-            let native = match dot {
-                CoreDot::Green => NativeIcon::StatusAvailable,
-                CoreDot::Gray => NativeIcon::StatusUnavailable,
-            };
-            item.set_native_icon(Some(native));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let icon = MenuIcon::from_rgba(core_dot_icon_rgba(core_running), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
+    /// 「核心」圆点呈现方式：macOS 27 状态菜单不渲染菜单项图片
+    /// （系统图与自绘 RGBA 均真机无图，2026-12-20），改标题内嵌 emoji
+    /// 圆点；Windows 图片渲染正常，继续图标圆点。
+    const CORE_EMOJI_DOT: bool = cfg!(target_os = "macos");
+
+    /// 核心圆点呈现（建项与原地更新共用）：颜色跟随托盘图标四态
+    /// （灰/蓝/黄/绿）。macOS 写标题 emoji 并清图标；Windows 设 RGBA 图标。
+    fn set_core_dot(item: &IconMenuItem, icon_state: TrayIconState) {
+        if CORE_EMOJI_DOT {
+            item.set_text(core_item_title(icon_state, true));
+            item.set_icon(None);
+        } else {
+            let icon = MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
             item.set_icon(icon);
         }
-        let _ = dot;
     }
 
     fn build_menu(snap: &Snapshot) -> (Menu, MenuIds, Option<MenuHandles>) {
@@ -408,34 +402,25 @@ mod imp {
         }
         let _ = menu.append(&sub);
         let _ = menu.append(&PredefinedMenuItem::separator());
-        // 「核心」在分隔线下、重启守护上方（2.6.1 真机标注调整）；状态用圆点图标
-        // 表达（开=绿点、关=灰点），不用勾选；点击仍按守护状态取反，
-        // 核心开关变化已在菜单签名内，圆点随刷新门更新。TUN/系统代理保持勾选。
-        // 2.6.2：2.6.1 自绘 RGBA 圆点在 macOS 真机菜单里不渲染（图标列宽为零），
-        // macOS 改用系统状态图（绿=StatusAvailable、灰=StatusUnavailable），
-        // Windows 无对应系统圆点图，保留自绘位图。建项传入后 append 完成再
-        // set 一次（走活 NSMenuItem/HMENU 更新路径），双保险防建时路径丢失。
-        let dot = core_dot(st.core_running);
-        #[cfg(target_os = "macos")]
+        // 「核心」在分隔线下、重启守护上方（2.6.1 真机标注调整）；状态用圆点
+        // 表达，不用勾选；点击仍按守护状态取反。圆点跟随托盘图标四态同色
+        // （灰/蓝/黄/绿）：macOS 标题内嵌 emoji（菜单图片在 macOS 27 不渲染），
+        // Windows 自绘 RGBA 图标。建项传入后 append 完成再 set 一次
+        // （走活 NSMenuItem/HMENU 更新路径），双保险。
+        let icon_state = tray_icon_state(st.core_running, st.tun_state);
+        let dot = core_dot(icon_state);
         let core_item = {
-            let native = match dot {
-                CoreDot::Green => NativeIcon::StatusAvailable,
-                CoreDot::Gray => NativeIcon::StatusUnavailable,
+            let icon = if CORE_EMOJI_DOT {
+                None
+            } else {
+                MenuIcon::from_rgba(core_dot_icon_rgba(icon_state), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok()
             };
-            let item = IconMenuItem::with_id_and_native_icon(&ids.core, "核心", en.core, Some(native.clone()), None);
+            let item = IconMenuItem::with_id(&ids.core, core_item_title(icon_state, CORE_EMOJI_DOT), en.core, icon.clone(), None);
             let _ = menu.append(&item);
-            item.set_native_icon(Some(native));
+            set_core_dot(&item, icon_state);
             item
         };
-        #[cfg(target_os = "windows")]
-        let core_item = {
-            let icon = MenuIcon::from_rgba(core_dot_icon_rgba(st.core_running), CORE_DOT_ICON_SIZE, CORE_DOT_ICON_SIZE).ok();
-            let item = IconMenuItem::with_id(&ids.core, "核心", en.core, icon.clone(), None);
-            let _ = menu.append(&item);
-            item.set_icon(icon);
-            item
-        };
-        log_menu_build(st.core_running, dot);
+        log_menu_build(st.core_running, icon_state, dot);
         let restart_item = MenuItem::with_id(&ids.restart, "重启守护", en.restart, None);
         let _ = menu.append(&restart_item);
         let _ = menu.append(&MenuItem::with_id(&ids.quit, "退出托盘", true, None));
@@ -463,7 +448,7 @@ mod imp {
         handles.tun.set_enabled(en.tun);
         handles.sysproxy.set_checked(mode == Some(TrayMode::SysProxy));
         handles.sysproxy.set_enabled(en.sysproxy);
-        set_core_dot(&handles.core, st.core_running);
+        set_core_dot(&handles.core, tray_icon_state(st.core_running, st.tun_state));
         handles.core.set_enabled(en.core);
         handles.restart.set_enabled(en.restart);
         // 节点子菜单父子同判据逐项跟随（2.6.7）：只动父项会让子项
@@ -478,22 +463,23 @@ mod imp {
     /// 菜单构建诊断日志（2.6.2）：托盘 stderr 被守护丢弃，圆点不显示时无从
     /// 取证；每次重建菜单往数据目录追加一行（刷新门保证重建稀少），
     /// 记录核心状态、圆点种类与本平台选图路径，供真机复验时核对。
-    fn log_menu_build(core_running: bool, dot: CoreDot) {
+    fn log_menu_build(core_running: bool, icon_state: TrayIconState, dot: CoreDot) {
         use std::io::Write;
-        #[cfg(target_os = "macos")]
-        let path_desc = match dot {
-            CoreDot::Green => "macos-native:StatusAvailable",
-            CoreDot::Gray => "macos-native:StatusUnavailable",
-        };
-        #[cfg(target_os = "windows")]
-        let path_desc = match dot {
-            CoreDot::Green => "windows-rgba:green",
-            CoreDot::Gray => "windows-rgba:gray",
+        let path_desc = match (CORE_EMOJI_DOT, dot) {
+            (true, CoreDot::Gray) => "emoji:gray",
+            (true, CoreDot::Blue) => "emoji:blue",
+            (true, CoreDot::Yellow) => "emoji:yellow",
+            (true, CoreDot::Green) => "emoji:green",
+            (false, CoreDot::Gray) => "rgba:gray",
+            (false, CoreDot::Blue) => "rgba:blue",
+            (false, CoreDot::Yellow) => "rgba:yellow",
+            (false, CoreDot::Green) => "rgba:green",
         };
         let line = format!(
-            "menu-build version={} core_running={} dot={:?} icon={}\n",
+            "menu-build version={} core_running={} icon_state={:?} dot={:?} icon={}\n",
             env!("CARGO_PKG_VERSION"),
             core_running,
+            icon_state,
             dot,
             path_desc
         );

@@ -1631,8 +1631,26 @@ pub fn run_update_run() -> anyhow::Result<()> {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let _ = std::fs::write(win_update_state_path(), json!({"state": state, "exitCode": code, "error": err, "at": at}).to_string());
     };
-    let text = std::fs::read_to_string(win_update_request_path()).map_err(|e| anyhow::anyhow!("读更新请求失败: {e}"))?;
-    let req: Value = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("更新请求解析失败: {e}"))?;
+    // 先写 running 再读请求：任务只要真启动就留痕，守护能区分「任务没启动」
+    // 与「任务启动后早期失败」；读/解析请求的失败也写 failed 带原因，不静默退出
+    // （2026-12-20 事故：setup 从未运行且状态文件无痕，子因无从判定）。
+    write_state("running", None, "");
+    let text = match std::fs::read_to_string(win_update_request_path()) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = format!("读更新请求失败: {e}");
+            write_state("failed", None, &msg);
+            return Err(anyhow::anyhow!(msg));
+        }
+    };
+    let req: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("更新请求解析失败: {e}");
+            write_state("failed", None, &msg);
+            return Err(anyhow::anyhow!(msg));
+        }
+    };
     let setup = req.get("setup").and_then(|v| v.as_str()).unwrap_or("");
     let override_dir = std::env::var("HAPFQ_UPDATE_DIR").ok().map(PathBuf::from);
     let canon = match hapfq_core::selfupdate::validate_installer_path(std::path::Path::new(setup), "exe", override_dir.as_deref()) {
@@ -1642,7 +1660,6 @@ pub fn run_update_run() -> anyhow::Result<()> {
             return Err(anyhow::anyhow!(e));
         }
     };
-    write_state("running", None, "");
     let log_path = helper_dir().join("update-install.log");
     let status = Command::new(&canon)
         .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])

@@ -73,32 +73,43 @@ pub fn tray_icon_state(core_running: bool, tun: TunState) -> TrayIconState {
 pub const CORE_DOT_ICON_SIZE: u32 = 32;
 
 /// 「核心」菜单项圆点种类（纯判定，菜单构建层据此选图）：
-/// 核心开=绿点、关=灰点（2.6.1 真机标注：核心项不用勾、改圆点）。
-/// macOS 映射系统状态图（StatusAvailable/StatusUnavailable），
-/// Windows 用 core_dot_icon_rgba 自绘位图；两条路径共用此判定。
+/// 与托盘图标同状态同色（2.6.15 用户标注：圆点跟随托盘图标颜色，
+/// Mac/Windows 一致）——灰=核心关、蓝=核心开 TUN 关、黄=TUN 恢复中、
+/// 绿=核心+TUN 都开。两平台统一用 core_dot_icon_rgba 自绘位图
+/// （macOS 系统状态图只有绿/灰且在 macOS 27 菜单里不渲染，已弃用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreDot {
-    Green,
     Gray,
+    Blue,
+    Yellow,
+    Green,
 }
 
-pub fn core_dot(core_running: bool) -> CoreDot {
-    if core_running { CoreDot::Green } else { CoreDot::Gray }
+pub fn core_dot(state: TrayIconState) -> CoreDot {
+    match state {
+        TrayIconState::Gray => CoreDot::Gray,
+        TrayIconState::Blue => CoreDot::Blue,
+        TrayIconState::Yellow => CoreDot::Yellow,
+        TrayIconState::Green => CoreDot::Green,
+    }
 }
 
-/// 圆点 RGB（系统绿/灰，深浅色菜单下均可辨）。
+/// 圆点 RGB：取托盘图标资产（assets/tray-*.png）的主色，
+/// 保证菜单圆点与菜单栏图标同色，深浅色菜单下均可辨。
 pub fn core_dot_rgb(dot: CoreDot) -> (u8, u8, u8) {
     match dot {
-        CoreDot::Green => (52, 199, 89),
-        CoreDot::Gray => (142, 142, 147),
+        CoreDot::Gray => (138, 138, 138),
+        CoreDot::Blue => (37, 99, 235),
+        CoreDot::Yellow => (202, 138, 4),
+        CoreDot::Green => (22, 163, 74),
     }
 }
 
 /// 「核心」菜单项圆点图标 RGBA（纯函数，代码生成不依赖图片文件）：
-/// 核心开=绿色实心圆、关=灰色实心圆，圆外透明、边缘抗锯齿。
-pub fn core_dot_icon_rgba(core_running: bool) -> Vec<u8> {
+/// 按托盘图标状态着色的实心圆，圆外透明、边缘抗锯齿。
+pub fn core_dot_icon_rgba(state: TrayIconState) -> Vec<u8> {
     let size = CORE_DOT_ICON_SIZE as usize;
-    let (r, g, b) = core_dot_rgb(core_dot(core_running));
+    let (r, g, b) = core_dot_rgb(core_dot(state));
     let center = (size as f32 - 1.0) / 2.0;
     let radius = size as f32 * 0.38; // 直径约占边长 76%，菜单槽内更醒目
     let mut rgba = vec![0u8; size * size * 4];
@@ -120,6 +131,29 @@ pub fn core_dot_icon_rgba(core_running: bool) -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// 「核心」菜单项标题内嵌圆点（macOS 用）：macOS 27 状态菜单不渲染
+/// NSMenuItem 图片（系统状态图与自绘 RGBA 均真机证实路径走通但无图，
+/// 2026-12-20），改把圆点画进标题文字，颜色与托盘图标同四态。
+/// Windows 菜单图片渲染正常，继续用图标圆点、标题不带 emoji。
+pub fn core_dot_emoji(state: TrayIconState) -> &'static str {
+    match core_dot(state) {
+        CoreDot::Gray => "⚪",
+        CoreDot::Blue => "🔵",
+        CoreDot::Yellow => "🟡",
+        CoreDot::Green => "🟢",
+    }
+}
+
+/// 「核心」菜单项标题：emoji_dot 为真时圆点跟在文字后（macOS，「核心」
+/// 与其他菜单项文字对齐），否则纯文字（Windows，圆点走图标列）。
+pub fn core_item_title(state: TrayIconState, emoji_dot: bool) -> String {
+    if emoji_dot {
+        format!("核心 {}", core_dot_emoji(state))
+    } else {
+        "核心".into()
+    }
 }
 
 /// 托盘状态快照（守护 GET /api/tray/status 的 data）。
@@ -615,7 +649,8 @@ pub fn tray_respawn_delay_secs(consecutive_failures: u32) -> u64 {
 /// 托盘图标点击动作（纯判定，平台无关）：左右键按下都弹菜单，页面只经菜单
 /// 「打开页面」打开。Windows 左键单击直接开页面会每点一次多一个浏览器标签
 /// （浏览器无法复用已有标签），且与托盘库默认的左键弹菜单叠加成双动作
-/// （2026-12-20 真机：没点菜单项也多出标签页）。
+/// （2026-12-20 真机：没点菜单项也多出标签页）。双击开页面同日评估后
+/// 用户决定不要（菜单里打开就够了，macOS 双击判定还会拖慢单击菜单）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayClickAction {
     /// 弹菜单（并刷新快照、立结构重建门）
@@ -662,27 +697,44 @@ mod tests {
     }
 
     #[test]
-    fn core_dot_kind_maps_core_state() {
-        // 菜单构建层断言：圆点种类只由核心开关决定，开=绿、关=灰，
-        // 且自绘位图中心色与种类 RGB 一致（macOS 系统图与 Windows 位图同判定）。
-        assert_eq!(core_dot(true), CoreDot::Green);
-        assert_eq!(core_dot(false), CoreDot::Gray);
-        assert_eq!(core_dot_rgb(CoreDot::Green), (52, 199, 89));
-        assert_eq!(core_dot_rgb(CoreDot::Gray), (142, 142, 147));
+    fn core_dot_kind_maps_icon_state() {
+        // 菜单构建层断言：圆点种类与托盘图标状态一一对应（四态同色），
+        // 且自绘位图中心色与种类 RGB 一致；RGB 取托盘图标资产主色。
+        assert_eq!(core_dot(TrayIconState::Gray), CoreDot::Gray);
+        assert_eq!(core_dot(TrayIconState::Blue), CoreDot::Blue);
+        assert_eq!(core_dot(TrayIconState::Yellow), CoreDot::Yellow);
+        assert_eq!(core_dot(TrayIconState::Green), CoreDot::Green);
+        assert_eq!(core_dot_rgb(CoreDot::Gray), (138, 138, 138));
+        assert_eq!(core_dot_rgb(CoreDot::Blue), (37, 99, 235));
+        assert_eq!(core_dot_rgb(CoreDot::Yellow), (202, 138, 4));
+        assert_eq!(core_dot_rgb(CoreDot::Green), (22, 163, 74));
         let size = CORE_DOT_ICON_SIZE as usize;
         let c = size / 2;
         let center_rgb = |buf: &[u8]| {
             let i = (c * size + c) * 4;
             (buf[i], buf[i + 1], buf[i + 2])
         };
-        assert_eq!(center_rgb(&core_dot_icon_rgba(true)), core_dot_rgb(core_dot(true)));
-        assert_eq!(center_rgb(&core_dot_icon_rgba(false)), core_dot_rgb(core_dot(false)));
+        for state in [TrayIconState::Gray, TrayIconState::Blue, TrayIconState::Yellow, TrayIconState::Green] {
+            assert_eq!(center_rgb(&core_dot_icon_rgba(state)), core_dot_rgb(core_dot(state)));
+        }
     }
 
     #[test]
-    fn core_dot_icon_green_when_running_gray_when_stopped() {
-        let on = core_dot_icon_rgba(true);
-        let off = core_dot_icon_rgba(false);
+    fn core_item_title_emoji_dot_per_state() {
+        // macOS 标题圆点跟在文字后（「核心」与其他菜单项对齐），四态与
+        // 托盘图标同色；Windows 纯文字（图标圆点）。
+        assert_eq!(core_item_title(TrayIconState::Green, true), "核心 🟢");
+        assert_eq!(core_item_title(TrayIconState::Blue, true), "核心 🔵");
+        assert_eq!(core_item_title(TrayIconState::Yellow, true), "核心 🟡");
+        assert_eq!(core_item_title(TrayIconState::Gray, true), "核心 ⚪");
+        assert_eq!(core_item_title(TrayIconState::Green, false), "核心");
+        assert_eq!(core_item_title(TrayIconState::Gray, false), "核心");
+    }
+
+    #[test]
+    fn core_dot_icon_colored_per_state() {
+        let on = core_dot_icon_rgba(TrayIconState::Green);
+        let off = core_dot_icon_rgba(TrayIconState::Gray);
         let size = CORE_DOT_ICON_SIZE as usize;
         assert_eq!(on.len(), size * size * 4);
         assert_eq!(off.len(), size * size * 4);
@@ -691,8 +743,8 @@ mod tests {
             [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
         };
         let c = size / 2;
-        assert_eq!(px(&on, c, c), [52, 199, 89, 255], "核心开中心为不透明绿");
-        assert_eq!(px(&off, c, c), [142, 142, 147, 255], "核心关中心为不透明灰");
+        assert_eq!(px(&on, c, c), [22, 163, 74, 255], "绿态中心为不透明绿");
+        assert_eq!(px(&off, c, c), [138, 138, 138, 255], "灰态中心为不透明灰");
         assert_eq!(px(&on, 0, 0)[3], 0, "圆外透明");
         assert_eq!(px(&off, size - 1, size - 1)[3], 0, "圆外透明");
         assert_ne!(on, off, "开/关图标必须不同");
@@ -1131,14 +1183,15 @@ mod tests {
 
     #[test]
     fn core_state_drives_menu_build_decisions() {
-        // core_running 真/假两种菜单构建判定：圆点、状态行、TUN 文案同源。
+        // core_running 真/假两种菜单构建判定：圆点、状态行、TUN 文案同源；
+        // 圆点经托盘图标状态判定（核心+TUN 开=绿、核心关=灰）。
         let on = status(true, TunState::Running);
-        assert_eq!(core_dot(on.core_running), CoreDot::Green);
+        assert_eq!(core_dot(tray_icon_state(on.core_running, on.tun_state)), CoreDot::Green);
         assert!(tray_status_line(&on).starts_with("核心运行中"));
         assert_eq!(tun_menu_label(on.tun_state), "TUN");
         let mut off = status(false, TunState::Off);
         off.connected = Some(TrayConnected { locator: "auto:sub:1".into(), label: "自动·CFNext（10 个候选）".into() });
-        assert_eq!(core_dot(off.core_running), CoreDot::Gray);
+        assert_eq!(core_dot(tray_icon_state(off.core_running, off.tun_state)), CoreDot::Gray);
         assert_eq!(tray_status_line(&off), "核心已停止 · 已选 自动·CFNext（10 个候选）");
         assert_eq!(tun_menu_label(TunState::Restoring), "TUN（恢复中）");
         assert_eq!(tun_menu_label(TunState::Recovering), "TUN（恢复重试中）");
