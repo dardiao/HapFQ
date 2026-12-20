@@ -281,8 +281,12 @@ impl AppWindow {
         // 建窗先隐藏（alpha.3 D1）：tao 默认 visible+focused 会在应用
         // 仍是 Accessory 时就 orderFront，首次打开可能不置前；显示
         // 由 show_app_window 先切 Regular 再 show() 统一处理
+        // 标题栏（rc.8）：Windows 清标题文字（页面内已有品牌头，
+        // 标题栏左上角图标+文字重复，真机红框要求去除），
+        // macOS 保持居中标题；判定见核心纯函数
+        let titlebar = hapfq_core::tray::window_titlebar_config(cfg!(target_os = "windows"));
         let window = WindowBuilder::new()
-            .with_title("HapFQ")
+            .with_title(titlebar.title)
             .with_inner_size(LogicalSize::new(geometry.width, geometry.height))
             .with_min_inner_size(LogicalSize::new(hapfq_core::tray::WINDOW_MIN_WIDTH, hapfq_core::tray::WINDOW_MIN_HEIGHT))
             .with_position(LogicalPosition::new(geometry.x, geometry.y))
@@ -309,6 +313,17 @@ impl AppWindow {
         };
         if geometry.maximized {
             window.set_maximized(true);
+        }
+        // Windows 标题栏小图标（rc.8）：WM_SETICON ICON_SMALL
+        // 设 1×1 全透明 HICON，标题栏左上角不再显示 FQ 图标；
+        // ICON_BIG 不动，任务栏/Alt-Tab 仍显示 exe 资源 FQ
+        // 图标。系统 decorations 保留，按钮/拖拽/双击最大化
+        // 不变。失败只留痕不阻塞建窗（退化为默认小图标）
+        #[cfg(target_os = "windows")]
+        if titlebar.small_icon == hapfq_core::tray::TitlebarSmallIcon::Transparent {
+            if !set_transparent_small_icon(&window) {
+                log_window_line(data_dir, "titlebar-small-icon-failed");
+            }
         }
         let webview_dir: PathBuf = data_dir.join("webview");
         if let Err(e) = std::fs::create_dir_all(&webview_dir) {
@@ -668,6 +683,48 @@ fn read_native_clipboard_text() -> Option<String> {
     let pb = NSPasteboard::generalPasteboard();
     let s = pb.stringForType(unsafe { NSPasteboardTypeString })?;
     Some(s.to_string())
+}
+
+/// Windows 标题栏小图标设透明（rc.8）：CreateIconIndirect 建
+/// 1×1 全透明 HICON（32bpp 颜色位图单像素 alpha=0 + 1bpp
+/// 掩码），WM_SETICON ICON_SMALL 挂到窗口。ICON_BIG 不动，
+/// 任务栏/Alt-Tab 大图标仍走 exe 资源 FQ 图标。HICON 与
+/// 窗口同寿（进程级单窗口），不 DestroyIcon；位图在建
+/// 图标后即可释放（系统已拷贝）。任一步失败返回 false，
+/// 调用方留痕、退化为默认小图标，不阻塞建窗。
+#[cfg(target_os = "windows")]
+fn set_transparent_small_icon(window: &Window) -> bool {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, SendMessageW, ICONINFO, ICON_SMALL, WM_SETICON};
+    unsafe {
+        // 颜色位图：1×1、32bpp、单像素 0x00000000（全透明）
+        let pixel: u32 = 0;
+        let color = CreateBitmap(1, 1, 1, 32, &pixel as *const u32 as *const core::ffi::c_void);
+        // 掩码位图：1×1、1bpp（带 alpha 的颜色位图下掩码不
+        // 参与合成，但 ICONINFO 要求非空）
+        let mask = CreateBitmap(1, 1, 1, 1, core::ptr::null());
+        if color == 0 || mask == 0 {
+            if color != 0 {
+                let _ = DeleteObject(color as HGDIOBJ);
+            }
+            if mask != 0 {
+                let _ = DeleteObject(mask as HGDIOBJ);
+            }
+            return false;
+        }
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info);
+        let _ = DeleteObject(color as HGDIOBJ);
+        let _ = DeleteObject(mask as HGDIOBJ);
+        if icon == 0 {
+            return false;
+        }
+        let hwnd = window.hwnd() as HWND;
+        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
+        true
+    }
 }
 
 #[cfg(target_os = "windows")]

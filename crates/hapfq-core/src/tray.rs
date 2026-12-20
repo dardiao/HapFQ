@@ -830,6 +830,36 @@ pub fn merge_window_geometry(
     }
 }
 
+/// 标题栏小图标策略（3.0.0-rc.8）：Default=系统默认（窗口类/
+/// exe 资源图标），Transparent=1×1 全透明图标（标题栏左上角
+/// 不显示图标；任务栏大图标走 ICON_BIG/exe 资源，不受影响）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitlebarSmallIcon {
+    Default,
+    Transparent,
+}
+
+/// 应用窗口标题栏配置（纯函数，rc.8）：Windows 标题栏清文字
+/// 与小图标（页面内已有 HapFQ 品牌头，标题栏左上角的图标+
+/// 「HapFQ」与之重复，真机红框要求去除）；macOS 标题栏居中
+/// 显示标题且无小图标概念，保持「HapFQ」。任务栏/Alt-Tab
+/// 显示空标题可接受，任务栏按钮图标保留（ICON_BIG 不动）。
+/// 系统 decorations 保留：最小化/最大化/关闭按钮、标题栏
+/// 拖拽与双击最大化行为不变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowTitlebar {
+    pub title: &'static str,
+    pub small_icon: TitlebarSmallIcon,
+}
+
+pub fn window_titlebar_config(is_windows: bool) -> WindowTitlebar {
+    if is_windows {
+        WindowTitlebar { title: "", small_icon: TitlebarSmallIcon::Transparent }
+    } else {
+        WindowTitlebar { title: "HapFQ", small_icon: TitlebarSmallIcon::Default }
+    }
+}
+
 /// 窗口几何落盘节流窗（毫秒，rc.3）：leading+trailing——首个
 /// 几何事件立即写，后续事件合并，静默满窗后 tick 写最终值。
 /// 保证拖完 200ms 内最终几何已落盘，拉大后马上点托盘「重启
@@ -1853,6 +1883,20 @@ mod tests {
         assert_eq!(merge_window_geometry(g, None, false, false), g);
         let zero = LiveWindowRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         assert_eq!(merge_window_geometry(g, Some(zero), false, false), g);
+    }
+
+    #[test]
+    fn window_titlebar_config_clears_windows_titlebar() {
+        // Windows：标题空 + 小图标透明（标题栏左上角无图标无
+        // 文字，页面内品牌头不重复）；任务栏大图标不在此配置
+        // 内、保持 exe 资源 FQ 图标
+        let win = window_titlebar_config(true);
+        assert_eq!(win.title, "");
+        assert_eq!(win.small_icon, TitlebarSmallIcon::Transparent);
+        // macOS：保持居中标题 HapFQ、小图标默认（无此概念）
+        let mac = window_titlebar_config(false);
+        assert_eq!(mac.title, "HapFQ");
+        assert_eq!(mac.small_icon, TitlebarSmallIcon::Default);
     }
 
     #[test]
