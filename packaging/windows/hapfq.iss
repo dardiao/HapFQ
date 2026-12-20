@@ -109,6 +109,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  Residual: Integer;
   ProxyServer: String;
   PortLines: TArrayOfString;
   I: Integer;
@@ -136,13 +137,24 @@ begin
   // （2026-12-17 Windows 真机首测实证）。按命令行排除 update-run，且不用 /T 树杀。
   // 杀后复查进程真退出（PowerShell 退出码 = 残留进程数），最多 3 轮：
   // 守护没死透就覆盖 exe 会撞文件占用，静默安装下只会半途失败。
+  Residual := -1;
   for I := 1 to 3 do
   begin
     Exec('powershell.exe', '-NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -Filter \"Name=''hapfq.exe''\" | Where-Object { $_.CommandLine -notlike ''*update-run*'' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(800);
     Exec('powershell.exe', '-NoProfile -NonInteractive -Command "$c=@(Get-CimInstance Win32_Process -Filter \"Name=''hapfq.exe''\" | Where-Object { $_.CommandLine -notlike ''*update-run*'' }).Count; exit $c"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if ResultCode = 0 then
+    Residual := ResultCode;
+    Log(Format('PrepareToInstall: kill round %d, residual hapfq.exe (excl. update-run): %d', [I, Residual]));
+    if Residual = 0 then
       Break;
+  end;
+  if Residual <> 0 then
+  begin
+    // 残留未清就覆盖 exe 会撞文件占用、静默回滚且无声失败（2026-12-20 真机：
+    // 在线更新装了个寂寞，页面只剩等待接管）：宁可中止安装并明示原因，
+    // update-run 会把旧守护拉回来，用户手动结束进程后重装即可。
+    Result := 'HapFQ 守护进程未能结束（仍有 ' + IntToStr(Residual) + ' 个 hapfq.exe 残留），安装中止以免文件占用损坏。请在任务管理器结束 hapfq.exe 后重新运行安装包。';
+    Exit;
   end;
   Result := '';
 end;

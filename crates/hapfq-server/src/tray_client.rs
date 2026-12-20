@@ -99,7 +99,10 @@ mod imp {
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn();
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", "", &url]);
+            hapfq_core::no_window(&mut cmd);
+            let _ = cmd.spawn();
         }
     }
 
@@ -576,26 +579,17 @@ mod imp {
             //    入队、事件循环在 tracking 期间仍运行，先排空它才能保证
             //    打开标记赶在同 tick 的快照重建之前生效。
             while let Ok(ev) = tray_rx.try_recv() {
-                if let TrayIconEvent::Click { button, button_state: tray_icon::MouseButtonState::Down, .. } = ev {
-                    // macOS 左右键都弹菜单；Windows 右键弹菜单、左键打开页面
-                    #[cfg(target_os = "macos")]
-                    let opens_menu = true;
-                    #[cfg(target_os = "windows")]
-                    let opens_menu = button == tray_icon::MouseButton::Right;
-                    if opens_menu {
+                if let TrayIconEvent::Click { button_state, .. } = ev {
+                    // 左右键按下都弹菜单（与 macOS 一致）；页面只经菜单「打开页面」
+                    // 打开——Windows 左键单击直接开页面会每点一次多一个浏览器标签，
+                    // 且与托盘库默认左键弹菜单叠加（2026-12-20 真机）。
+                    let down = button_state == tray_icon::MouseButtonState::Down;
+                    if hapfq_core::tray::tray_click_action(down) == hapfq_core::tray::TrayClickAction::OpenMenu {
                         gate.on_menu_opened(now);
                         // 打开时顺带刷新一次：快照在打开期被门积压，
                         // 关闭后立即重建，下次打开即最新
                         let _ = cmd_tx.send(Cmd::Refresh);
                     }
-                    #[cfg(target_os = "macos")]
-                    let _ = button;
-                }
-                if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = ev {
-                    #[cfg(target_os = "windows")]
-                    open_page();
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = ev;
                 }
             }
             // 2) 菜单选择事件：菜单随选择关闭，先放行积压的结构重建再派发动作

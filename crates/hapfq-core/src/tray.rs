@@ -612,6 +612,26 @@ pub fn tray_respawn_delay_secs(consecutive_failures: u32) -> u64 {
     }
 }
 
+/// 托盘图标点击动作（纯判定，平台无关）：左右键按下都弹菜单，页面只经菜单
+/// 「打开页面」打开。Windows 左键单击直接开页面会每点一次多一个浏览器标签
+/// （浏览器无法复用已有标签），且与托盘库默认的左键弹菜单叠加成双动作
+/// （2026-12-20 真机：没点菜单项也多出标签页）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayClickAction {
+    /// 弹菜单（并刷新快照、立结构重建门）
+    OpenMenu,
+    /// 无动作
+    None,
+}
+
+pub fn tray_click_action(down: bool) -> TrayClickAction {
+    if down {
+        TrayClickAction::OpenMenu
+    } else {
+        TrayClickAction::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +651,14 @@ mod tests {
             busy: false,
             restoring: false,
         }
+    }
+
+    #[test]
+    fn tray_click_only_opens_menu_never_page() {
+        // 按下（左右键同判定）弹菜单；抬起无动作。页面只经菜单项打开，
+        // 防 Windows 左键单击每点一次多一个浏览器标签。
+        assert_eq!(tray_click_action(true), TrayClickAction::OpenMenu);
+        assert_eq!(tray_click_action(false), TrayClickAction::None);
     }
 
     #[test]

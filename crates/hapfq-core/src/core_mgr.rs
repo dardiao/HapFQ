@@ -136,16 +136,16 @@ impl CoreManager {
         // 每次启动截断旧日志（写入器 create），tail 看到的就是本轮；
         // stdout/stderr 走管道由写入器落盘并轮转，核心不直持文件 fd
         let writer = Arc::new(Mutex::new(RotatingLogWriter::new(self.log_path.clone(), CORE_LOG_MAX_BYTES)));
-        let mut child = Command::new(&self.core_path)
-            .arg("run")
+        let mut cmd = Command::new(&self.core_path);
+        cmd.arg("run")
             .arg("-c")
             .arg(&self.config_path)
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("拉起核心失败")?;
+            .stderr(Stdio::piped());
+        crate::no_window_tokio(&mut cmd);
+        let mut child = cmd.spawn().context("拉起核心失败")?;
         if let Some(out) = child.stdout.take() {
             self.log_tasks.push(tokio::spawn(pump_pipe(out, writer.clone())));
         }

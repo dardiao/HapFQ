@@ -3,7 +3,7 @@ members = ["crates/hapfq-core", "crates/hapfq-server"]
 resolver = "2"
 
 [workspace.package]
-version = "2.6.13"
+version = "2.6.14"
 edition = "2021"
 license = "MIT"
 

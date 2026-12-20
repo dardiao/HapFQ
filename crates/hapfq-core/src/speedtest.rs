@@ -277,14 +277,15 @@ async fn spawn_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16) ->
     let log_path = std::env::temp_dir().join(format!("hapfq-ping-{port}-{uniq}.log"));
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
-    let child = tokio::process::Command::new(core_path)
-        .args(["run", "-c"])
+    let mut cmd = tokio::process::Command::new(core_path);
+    cmd.args(["run", "-c"])
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
         // 任务被取消时临时核心随句柄一起死，不留孤儿占端口
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    crate::no_window_tokio(&mut cmd);
+    let child = cmd.spawn()?;
     let mut ts = TempSocks { port, child, extra: Vec::new(), files: vec![cfg_path, log_path.clone()], log_path };
     if let Err(e) = wait_listen(&mut ts.child, port, "临时核心").await {
         let tail = ts.log_tail();
@@ -332,13 +333,14 @@ pub async fn start_temp_socks_juicity(node: &Node, juicity_path: &Path, xray_pat
     let log_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.log"));
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
-    let mut client = tokio::process::Command::new(juicity_path)
-        .args(["run", "-c"])
+    let mut cmd = tokio::process::Command::new(juicity_path);
+    cmd.args(["run", "-c"])
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    crate::no_window_tokio(&mut cmd);
+    let mut client = cmd.spawn()?;
     // 等 juicity 本地 socks 就绪（QUIC 握手在首个连接时才发生，这里只等监听）
     if let Err(e) = wait_listen(&mut client, chain_port, "juicity-client").await {
         let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -384,13 +386,14 @@ async fn spawn_juicity_client(node: &Node, juicity_path: &Path, port: u16, serve
     let log_path = std::env::temp_dir().join(format!("hapfq-juicity-chain-{port}.log"));
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
-    let mut client = tokio::process::Command::new(juicity_path)
-        .args(["run", "-c"])
+    let mut cmd = tokio::process::Command::new(juicity_path);
+    cmd.args(["run", "-c"])
         .arg(&cfg_path)
         .stdout(std::process::Stdio::null())
         .stderr(log_file)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    crate::no_window_tokio(&mut cmd);
+    let mut client = cmd.spawn()?;
     if let Err(e) = wait_listen(&mut client, port, "juicity-client").await {
         let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
         let _ = client.kill().await;

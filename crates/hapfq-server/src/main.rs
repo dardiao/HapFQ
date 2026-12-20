@@ -1081,10 +1081,10 @@ async fn sample_traffic_inner(app: &Shared, force_hist: bool) {
         TrafficSource::Xray => {
             let Some(xray) = xray_path else { return };
             let server = format!("127.0.0.1:{api_port}");
-            let fut = tokio::process::Command::new(&xray)
-                .kill_on_drop(true)
-                .args(["api", "statsquery", &format!("--server={server}"), "-pattern", ""])
-                .output();
+            let mut cmd = tokio::process::Command::new(&xray);
+            cmd.kill_on_drop(true).args(["api", "statsquery", &format!("--server={server}"), "-pattern", ""]);
+            hapfq_core::no_window_tokio(&mut cmd);
+            let fut = cmd.output();
             let text = match tokio::time::timeout(Duration::from_secs(2), fut).await {
                 Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
                 _ => return,
@@ -2618,6 +2618,9 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
         obj.insert("restoring".into(), json!(restore_stage_text.is_some()));
         obj.insert("restoreStage".into(), json!(restore_stage_text.unwrap_or_default()));
         obj.insert("rulesetWarnings".into(), json!(ruleset_warnings));
+        // 托盘开关状态：页面顶栏据此显示「托盘已关闭」恢复入口，
+        // 防退出托盘后用户以为托盘坏了（2026-12-20 真机）
+        obj.insert("trayEnabled".into(), json!(app.state.lock().await.setting.tray_enabled));
         // 核心事件通知（启动失败回滚系统代理/恢复后按偏好恢复）：页面按 seq toast 一次
         {
             let n = app.core_notice.lock().await;
@@ -3641,6 +3644,7 @@ async fn run_tool_env(args: &[&str], envs: &[(&str, &str)], timeout: Duration) -
     // 超时丢弃 future 时杀子进程：osascript 密码框迟到执行会把系统代理打开成黑洞
     cmd.kill_on_drop(true);
     cmd.args(&args[1..]);
+    hapfq_core::no_window_tokio(&mut cmd);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -4508,15 +4512,15 @@ async fn start_juicity_clients(app: &Shared, pairs: &[(Node, u16)]) -> Result<()
         let cfg_path = data_dir().join(format!("juicity-{i}.json"));
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
         let log_path = data_dir().join(format!("juicity-{i}.log"));
-        let mut child = tokio::process::Command::new(&bin)
-            .args(["run", "-c"])
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(["run", "-c"])
             .arg(&cfg_path)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("拉起 juicity-client（{}）失败: {e}", node.name))?;
+            .stderr(std::process::Stdio::piped());
+        hapfq_core::no_window_tokio(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("拉起 juicity-client（{}）失败: {e}", node.name))?;
         let writer = std::sync::Arc::new(std::sync::Mutex::new(hapfq_core::core_mgr::RotatingLogWriter::new(log_path, 2 * 1024 * 1024)));
         let mut log_tasks = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -4927,9 +4931,10 @@ async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Set
     let deadline = std::time::Instant::now() + Duration::from_secs(cap_secs);
     let mut waited = false;
     loop {
-        let fut = tokio::process::Command::new(&xray)
-            .args(["api", "bi", &format!("--server={server}"), "-tag", "proxy"])
-            .output();
+        let mut cmd = tokio::process::Command::new(&xray);
+        cmd.args(["api", "bi", &format!("--server={server}"), "-tag", "proxy"]);
+        hapfq_core::no_window_tokio(&mut cmd);
+        let fut = cmd.output();
         match tokio::time::timeout(Duration::from_secs(3), fut).await {
             Ok(Ok(out)) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -5249,16 +5254,16 @@ async fn start_chain_providers(app: &Shared, cc: &hapfq_core::chain::ChainContex
             let log_path = data_dir().join(format!("chain-provider-{idx}.log"));
             let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
             let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
-            let mut child = tokio::process::Command::new(&bin)
-                .arg("run")
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("run")
                 .arg("-c")
                 .arg(&cfg_path)
                 .stdin(std::process::Stdio::null())
                 .stdout(log_file)
                 .stderr(log_err)
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("拉起 provider 核心失败: {e}"))?;
+                .kill_on_drop(true);
+            hapfq_core::no_window_tokio(&mut cmd);
+            let mut child = cmd.spawn().map_err(|e| format!("拉起 provider 核心失败: {e}"))?;
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {
                 if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -7160,6 +7165,7 @@ async fn download_file_resumable(
                 let err_out = std::fs::File::create(&err_file).ok();
                 let mut cmd = tokio::process::Command::new(&args[0]);
                 cmd.args(&args[1..]).stdout(std::process::Stdio::null()).kill_on_drop(true);
+                hapfq_core::no_window_tokio(&mut cmd);
                 if let Some(f) = err_out {
                     cmd.stderr(std::process::Stdio::from(f));
                 }
@@ -8380,7 +8386,10 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &st
         args.push("-o".into());
         args.push(part.to_string_lossy().to_string());
         args.push(dl_url.to_string());
-        let child = tokio::process::Command::new("curl").args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true).spawn();
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+        hapfq_core::no_window_tokio(&mut cmd);
+        let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
@@ -8531,7 +8540,10 @@ async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, t
         }
         // 回退：以管理员身份拉起安装器（UAC 弹窗由用户点确认）
         let ps = format!("Start-Process '{}' -Verb RunAs -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'", installer.display().to_string().replace('\'', "''"));
-        let out = tokio::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output().await.map_err(|e| e.to_string())?;
+        let mut cmd = tokio::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &ps]);
+        hapfq_core::no_window_tokio(&mut cmd);
+        let out = cmd.output().await.map_err(|e| e.to_string())?;
         if out.status.success() {
             return Ok(());
         }
@@ -8541,6 +8553,46 @@ async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, t
     {
         let _ = installer;
         Err("当前系统不支持在线安装".into())
+    }
+}
+
+/// 安装接管等待：安装成功则本进程被新守护替换（永不返回）；返回即失败原因。
+/// Windows 轮询更新任务状态文件，明确失败/任务未启动都立即返回，不干等超时。
+async fn wait_install_takeover() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use hapfq_core::selfupdate::{win_update_verdict, WinUpdateVerdict};
+        let min_at = now_secs() - 2;
+        let start = tokio::time::Instant::now();
+        let mut seen_running = false;
+        let mut done_since: Option<tokio::time::Instant> = None;
+        loop {
+            let verdict = helper::win_update_state_raw().map(|s| win_update_verdict(&s, min_at)).unwrap_or(WinUpdateVerdict::Unknown);
+            match verdict {
+                WinUpdateVerdict::Failed(e) => return format!("安装失败：{e}"),
+                WinUpdateVerdict::Done => {
+                    let since = *done_since.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() > Duration::from_secs(20) {
+                        return "安装已完成但新守护未接管（旧守护仍在运行，端口可能被占）".into();
+                    }
+                }
+                WinUpdateVerdict::Running => seen_running = true,
+                WinUpdateVerdict::Unknown => {
+                    if !seen_running && start.elapsed() > Duration::from_secs(15) {
+                        return "更新任务未启动（触发后 15 秒内无运行状态，计划任务 HapFQUpdate 可能异常）".into();
+                    }
+                }
+            }
+            if start.elapsed() > Duration::from_secs(180) {
+                return "新守护未在 180 秒内接管".into();
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        "新守护未在 180 秒内接管".into()
     }
 }
 
@@ -8568,11 +8620,13 @@ async fn selfupdate_install_task(app: Shared) {
     match selfupdate_trigger_install(&app, &installer, &target).await {
         Ok(()) => {
             log(&app, "在线更新：安装已拉起，等待新守护接管…".into()).await;
-            // 守护看门狗：安装成功则本进程会被新守护替换（走不到这里之后）；
-            // 180 秒后还在说明安装失败，按恢复意图把核心/系统代理拉回来，不让用户断网
-            tokio::time::sleep(Duration::from_secs(180)).await;
-            log(&app, "在线更新：180 秒内新守护未接管，判定安装失败并恢复核心".into()).await;
-            selfupdate_fail(&app, UpdateEvent::InstallFail, "安装未完成：新守护未在 180 秒内接管。日志：/tmp/hapfq-install.log（Mac）或 %ProgramData%\\HapFQ\\update-install.log（Windows）；可点「手动打开安装包」重试，或双击桌面紧急恢复".into()).await;
+            // 守护看门狗：安装成功则本进程会被新守护替换（走不到这里之后）。
+            // Windows 轮询更新任务状态：明确失败立即报出原因并恢复核心，
+            // 不再干等 180 秒让页面无声超时（2026-12-20 真机：setup 未完成
+            // 文件替换，页面只剩「等待接管」无任何原因）。
+            let fail_msg = wait_install_takeover().await;
+            log(&app, format!("在线更新：{fail_msg}，判定安装失败并恢复核心")).await;
+            selfupdate_fail(&app, UpdateEvent::InstallFail, format!("{fail_msg}。日志：/tmp/hapfq-install.log（Mac）或 %ProgramData%\\HapFQ\\update-install.log（Windows）；可点「手动打开安装包」重试，或双击桌面紧急恢复")).await;
             restore_after_restart(&app).await;
         }
         Err(e) => {
@@ -8625,7 +8679,10 @@ async fn post_update_open_installer(AxState(app): AxState<Shared>) -> Response {
     }
     #[cfg(target_os = "windows")]
     {
-        match tokio::process::Command::new("cmd").args(["/C", "start", "", &path.display().to_string()]).status().await {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &path.display().to_string()]);
+        hapfq_core::no_window_tokio(&mut cmd);
+        match cmd.status().await {
             Ok(s) if s.success() => ok(json!({"opened": true})),
             _ => fail("打开安装包失败，请到数据目录 updates/ 里手动双击"),
         }
@@ -9135,6 +9192,17 @@ async fn restore_after_restart(app: &Shared) {
     clear();
 }
 
+/// Windows 守护重启拉起脚本（纯函数，便于单测钉住引号）：探活等守护自起 -> 拉起 -> 复探重试。
+/// Launch 必须给 wscript 的脚本路径加引号：Start-Process 的 -ArgumentList 不会自动给
+/// 带空格参数加引号，`C:\Program Files\...` 不加引号会被 wscript 截成 `C:\Program`
+/// （2026-12-20 真机：托盘守护重启后守护回不来 + WScript「没有文件扩展名」错误框）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win_restarter_script(port: u16, dir_s: &str, exe_s: &str) -> String {
+    format!(
+        "$port={port}; function Probe {{ try {{ $r=Invoke-RestMethod -Uri \"http://127.0.0.1:$port/api/version\" -TimeoutSec 2; return ($null -ne $r.data.version) }} catch {{ return $false }} }}; function Launch {{ $vbs=Join-Path '{dir_s}' 'run-hidden.vbs'; if (Test-Path $vbs) {{ Start-Process wscript.exe -ArgumentList ('\"' + $vbs + '\"') }} else {{ Start-Process '{exe_s}' }} }}; Start-Sleep -Seconds 1; for($i=0;$i -lt 10;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}"
+    )
+}
+
 fn spawn_daemon_restarter(bind_addr: &str) {
     let port = bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(2017);
     #[cfg(target_os = "windows")]
@@ -9146,10 +9214,11 @@ fn spawn_daemon_restarter(bind_addr: &str) {
                 let exe_s = exe.display().to_string().replace('\'', "''");
                 // 三段兜底（对齐 Mac）：先探活等守护自起 -> 拉起 -> 探活重试 -> 再拉起 -> 探活重试；
                 // 探活校验响应含 version 字段，防把别的服务误判为守护已起
-                let script = format!(
-                    "$port={port}; function Probe {{ try {{ $r=Invoke-RestMethod -Uri \"http://127.0.0.1:$port/api/version\" -TimeoutSec 2; return ($null -ne $r.data.version) }} catch {{ return $false }} }}; function Launch {{ $vbs=Join-Path '{dir_s}' 'run-hidden.vbs'; if (Test-Path $vbs) {{ Start-Process wscript.exe -ArgumentList $vbs }} else {{ Start-Process '{exe_s}' }} }}; Start-Sleep -Seconds 1; for($i=0;$i -lt 10;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}"
-                );
-                let _ = std::process::Command::new("powershell").args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]).spawn();
+                let script = win_restarter_script(port, &dir_s, &exe_s);
+                let mut cmd = std::process::Command::new("powershell");
+                cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+                hapfq_core::no_window(&mut cmd);
+                let _ = cmd.spawn();
             }
         }
     }
@@ -11714,7 +11783,10 @@ async fn run_cmd(args: &[String]) -> Result<String, String> {
 async fn run_cmd_timeout(args: &[String], timeout: Duration) -> Result<String, String> {
     // 无超时会挂死：osascript 管理员密码框没人点时 output() 永远等下去，
     // 曾经让「停止核心」请求永不返回、页面毫无反馈
-    let out = tokio::time::timeout(timeout, tokio::process::Command::new(&args[0]).kill_on_drop(true).args(&args[1..]).output())
+    let mut cmd = tokio::process::Command::new(&args[0]);
+    cmd.kill_on_drop(true).args(&args[1..]);
+    hapfq_core::no_window_tokio(&mut cmd);
+    let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| format!("命令超时（{} 秒未完成）: {}", timeout.as_secs(), args[0]))?
         .map_err(|e| e.to_string())?;
@@ -12057,9 +12129,10 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
+        let mut cmd = std::process::Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+        hapfq_core::no_window(&mut cmd);
+        cmd.output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
             .unwrap_or(false)
     }
@@ -12076,7 +12149,10 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
     }
 }
 
@@ -12649,14 +12725,18 @@ fn rescue() {
 #[cfg(target_os = "windows")]
 fn rescue_win() {
     fn tasklist_has(image: &str) -> bool {
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
-            .output()
+        let mut cmd = std::process::Command::new("tasklist");
+        cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"]);
+        hapfq_core::no_window(&mut cmd);
+        cmd.output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(image))
             .unwrap_or(false)
     }
     fn taskkill(image: &str) {
-        let _ = std::process::Command::new("taskkill").args(["/IM", image, "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/IM", image, "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
     }
     println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
     // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
@@ -12689,7 +12769,10 @@ fn rescue_win() {
     for cmd in win_sysproxy_commands(&ports, false, "rule") {
         let _ = std::process::Command::new(&cmd[0]).args(&cmd[1..]).status();
     }
-    let enable_out = std::process::Command::new("reg").args(["query", WIN_INET_KEY, "/v", "ProxyEnable"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let mut reg_cmd = std::process::Command::new("reg");
+    reg_cmd.args(["query", WIN_INET_KEY, "/v", "ProxyEnable"]);
+    hapfq_core::no_window(&mut reg_cmd);
+    let enable_out = reg_cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     let (still_on, _) = parse_win_proxy(&enable_out, "");
     if still_on {
         println!("✗ 系统代理仍开启：请在 Windows 设置→网络和 Internet→代理 里手动关闭");
@@ -12721,7 +12804,10 @@ fn rescue_win() {
     }
     if ver().contains("\"version\"") {
         println!("✓ 守护已运行，正在打开页面…");
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", "http://127.0.0.1:2017"]).status();
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", "http://127.0.0.1:2017"]);
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
     } else {
         println!("✗ 守护仍未起来：请双击 HapFQ 快捷方式，或重装安装包");
     }
@@ -13107,8 +13193,12 @@ fn open_page_cmd() {
         if let Ok(exe) = std::env::current_exe() {
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new(&exe).creation_flags(0x0800_0000 | 0x0000_0008).spawn();
+                // 只用 CREATE_NO_WINDOW（守护带隐藏控制台，子进程继承它不弹窗）；
+                // 禁用 DETACHED_PROCESS：无控制台的守护会让 xray/curl 等子进程
+                // 各自新开可见黑窗，周期性拉起形成关不掉的弹窗风暴（2026-12-20 真机）
+                let mut cmd = std::process::Command::new(&exe);
+                hapfq_core::no_window(&mut cmd);
+                let _ = cmd.spawn();
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -14253,6 +14343,30 @@ mod tests {
         assert!(version_at > create_at, "版本标记须在任务创建之后写");
         assert!(script.contains("INSTALL_OK"));
         assert!(!script.contains("{{") && !script.contains("}}"), "不允许 format 花括号残留");
+    }
+
+    #[test]
+    fn win_restarter_script_quotes_vbs_path() {
+        // Start-Process -ArgumentList 不给带空格参数加引号：run-hidden.vbs 路径
+        // 必须显式加引号，否则 wscript 只收到 C:\Program 并弹「没有文件扩展名」
+        // （2026-12-20 真机：托盘守护重启后守护回不来）。
+        let s = crate::win_restarter_script(2017, "C:\\Program Files\\HapFQ", "C:\\Program Files\\HapFQ\\hapfq.exe");
+        assert!(s.contains("-ArgumentList ('\"' + $vbs + '\"')"), "vbs 路径须加引号: {s}");
+        assert!(!s.contains("-ArgumentList $vbs"), "不许未加引号的 -ArgumentList $vbs: {s}");
+        assert!(s.contains("$port=2017") && s.contains("127.0.0.1:$port/api/version"), "探活须按实际端口");
+        assert!(!s.contains("{{") && !s.contains("}}"), "不允许 format 花括号残留");
+    }
+
+    #[test]
+    fn iss_prepare_to_install_aborts_on_residual() {
+        // 守护残留未清就覆盖 exe 会撞文件占用、静默回滚无声失败（2026-12-20 真机）：
+        // PrepareToInstall 必须在残留非零时中止安装并明示，且每轮杀进程留 Log。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        assert!(iss.contains("Residual <> 0"), "须有残留非零判定");
+        assert!(iss.contains("安装中止以免文件占用损坏"), "残留时须中止安装并明示原因");
+        assert!(iss.contains("kill round"), "每轮杀进程须留 Log 证据");
     }
 
     #[test]

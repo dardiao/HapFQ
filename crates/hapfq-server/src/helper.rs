@@ -237,14 +237,20 @@ fn is_loopback_controller(ctrl: &str) -> bool {
 fn terminate_pid(pid: u32) {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T"]).stdout(Stdio::null()).stderr(Stdio::null());
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
         for _ in 0..30 {
             if !pid_alive(&pid.to_string()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -263,9 +269,10 @@ fn pid_alive(pid: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         // tasklist 按 PID 过滤：输出含该 PID 才算活着（无匹配时输出提示行）
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+        hapfq_core::no_window(&mut cmd);
+        cmd.output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(pid))
             .unwrap_or(false)
     }
@@ -522,13 +529,10 @@ struct HelperState {
 /// sing-box check 带超时：check 卡死时持状态锁的 start 会把整个 helper 锁死
 /// （stop/status 全堵），15 秒未结束杀掉报错。stderr 用线程排空防管道堵塞。
 fn run_singbox_check(bin: &Path, cfg_path: &Path) -> Result<(), String> {
-    let mut child = Command::new(bin)
-        .args(["check", "-c"])
-        .arg(cfg_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("sing-box 不可用: {}", exec_hint(&e)))?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["check", "-c"]).arg(cfg_path).stdout(Stdio::null()).stderr(Stdio::piped());
+    hapfq_core::no_window(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("sing-box 不可用: {}", exec_hint(&e)))?;
     let err_thread = child.stderr.take().map(|mut e| {
         std::thread::spawn(move || {
             let mut text = String::new();
@@ -656,13 +660,10 @@ impl HelperState {
         self.stop();
         let log_path = dir.join("tun.log");
         // 输出走管道由轮转写入器落盘（8MB 轮转 tun.log.1），长跑不无限增长
-        let mut child = Command::new(&bin)
-            .args(["run", "-c"])
-            .arg(&cfg_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("启动 sing-box 失败: {}", exec_hint(&e)))?;
+        let mut cmd = Command::new(&bin);
+        cmd.args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::piped()).stderr(Stdio::piped());
+        hapfq_core::no_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| format!("启动 sing-box 失败: {}", exec_hint(&e)))?;
         self.log_threads = spawn_tun_log_pumps(&mut child, &log_path);
         // 就绪等待：最多 3 秒。进程提前退出立刻报错；日志出现 TUN started 提前成功；
         // 3 秒后仍存活也算成功（路由设置慢的机器不误报，守护进程侧还有流量自检兜底）
@@ -693,12 +694,10 @@ impl HelperState {
         // 看门狗发现 helper 不在了就终止 sing-box 让它恢复路由后退出
         // 看门狗起不来就宁可报错停掉子进程：无看门狗裸奔时 helper 一死 sing-box 成孤儿占路由
         let exe = std::env::current_exe().map_err(|e| format!("看门狗启动失败（取自身路径）: {e}"))?;
-        match Command::new(exe)
-            .args(["tun-watchdog", &child_pid.to_string(), &std::process::id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        let mut cmd = Command::new(exe);
+        cmd.args(["tun-watchdog", &child_pid.to_string(), &std::process::id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+        hapfq_core::no_window(&mut cmd);
+        match cmd.spawn() {
             // wait 线程回收：看门狗退出后不留僵尸进程
             Ok(mut wd) => {
                 std::thread::spawn(move || {
@@ -1055,14 +1054,20 @@ fn parse_netsh_forwarding(out: &str) -> Option<bool> {
 /// Windows 转发读回：任一非回环接口转发开着即 true（普通用户也能跑 netsh show）
 #[cfg(target_os = "windows")]
 fn win_forwarding_readback() -> Option<bool> {
-    let out = Command::new("netsh").args(["interface", "ipv4", "show", "interfaces"]).output().ok()?;
+    let mut cmd = Command::new("netsh");
+    cmd.args(["interface", "ipv4", "show", "interfaces"]);
+    hapfq_core::no_window(&mut cmd);
+    let out = cmd.output().ok()?;
     let ifaces = parse_netsh_interfaces(&String::from_utf8_lossy(&out.stdout));
     let mut any = false;
     for (idx, name) in ifaces {
         if name.to_lowercase().contains("loopback") || name.contains("回环") {
             continue;
         }
-        let o = Command::new("netsh").args(["interface", "ipv4", "show", "interface", &idx.to_string()]).output().ok()?;
+        let mut cmd = Command::new("netsh");
+        cmd.args(["interface", "ipv4", "show", "interface", &idx.to_string()]);
+        hapfq_core::no_window(&mut cmd);
+        let o = cmd.output().ok()?;
         if parse_netsh_forwarding(&String::from_utf8_lossy(&o.stdout)) == Some(true) {
             any = true;
         }
@@ -1146,7 +1151,10 @@ fn win_call(req: Value) -> Result<Value, String> {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 if !stopped {
-                    let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    let mut cmd = Command::new("schtasks");
+                    cmd.args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null());
+                    hapfq_core::no_window(&mut cmd);
+                    let _ = cmd.status();
                     if let Some(pid) = win_read_state_pid() {
                         terminate_pid(pid);
                     }
@@ -1167,7 +1175,10 @@ fn win_call(req: Value) -> Result<Value, String> {
             std::fs::write(dir.join("tun.json"), text).map_err(|e| format!("写 TUN 配置失败: {e}"))?;
             let _ = std::fs::remove_file(win_stop_flag());
             let _ = std::fs::remove_file(dir.join("tun-error.txt"));
-            let out = Command::new("schtasks").args(["/Run", "/TN", TUN_TASK]).output().map_err(|e| e.to_string())?;
+            let mut cmd = Command::new("schtasks");
+            cmd.args(["/Run", "/TN", TUN_TASK]);
+            hapfq_core::no_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 // schtasks 的错误信息在 stdout 还是 stderr 随版本而变，两边都带上免得报空错
                 let msg = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1204,7 +1215,10 @@ fn win_call(req: Value) -> Result<Value, String> {
                 stopped = !win_running();
             }
             if !stopped {
-                let _ = Command::new("schtasks").args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let mut cmd = Command::new("schtasks");
+                cmd.args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null());
+                hapfq_core::no_window(&mut cmd);
+                let _ = cmd.status();
                 if let Some(pid) = win_read_state_pid() {
                     terminate_pid(pid);
                 }
@@ -1255,7 +1269,10 @@ pub fn run_tun_run() -> anyhow::Result<()> {
         return fail(e);
     }
     let log_path = dir.join("tun.log");
-    let mut child = match Command::new(&bin).args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+    let mut cmd = Command::new(&bin);
+    cmd.args(["run", "-c"]).arg(&cfg_path).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hapfq_core::no_window(&mut cmd);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return fail(format!("启动 sing-box 失败: {e}")),
     };
@@ -1371,7 +1388,10 @@ impl WinGateway {
             }
         };
         // 接口转发：逐个非回环接口读状态，disabled 的改 enabled 并记账
-        let out = Command::new("netsh").args(["interface", "ipv4", "show", "interfaces"]).output();
+        let mut cmd = Command::new("netsh");
+        cmd.args(["interface", "ipv4", "show", "interfaces"]);
+        hapfq_core::no_window(&mut cmd);
+        let out = cmd.output();
         let ifaces = match out {
             Ok(o) => parse_netsh_interfaces(&String::from_utf8_lossy(&o.stdout)),
             Err(e) => {
@@ -1385,14 +1405,18 @@ impl WinGateway {
             if name.to_lowercase().contains("loopback") || name.contains("回环") {
                 continue;
             }
-            let show = Command::new("netsh").args(["interface", "ipv4", "show", "interface", &idx.to_string()]).output();
+            let mut cmd = Command::new("netsh");
+            cmd.args(["interface", "ipv4", "show", "interface", &idx.to_string()]);
+            hapfq_core::no_window(&mut cmd);
+            let show = cmd.output();
             let cur = show.ok().and_then(|o| parse_netsh_forwarding(&String::from_utf8_lossy(&o.stdout)));
             if cur == Some(true) {
                 continue;
             }
-            let set = Command::new("netsh")
-                .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled"])
-                .output();
+            let mut cmd = Command::new("netsh");
+            cmd.args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled"]);
+            hapfq_core::no_window(&mut cmd);
+            let set = cmd.output();
             match set {
                 Ok(o) if o.status.success() => enabled_idx.push(idx),
                 Ok(o) => {
@@ -1446,9 +1470,10 @@ impl WinGateway {
             d.stop_dns();
         }
         for idx in self.enabled_idx.drain(..) {
-            let _ = Command::new("netsh")
-                .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=disabled"])
-                .output();
+            let mut cmd = Command::new("netsh");
+            cmd.args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=disabled"]);
+            hapfq_core::no_window(&mut cmd);
+            let _ = cmd.output();
         }
         self.active = false;
         self.lan_ip.clear();
@@ -1492,6 +1517,12 @@ fn win_update_state_path() -> PathBuf {
     helper_dir().join("update-state.json")
 }
 
+/// 读更新任务状态原文（守护安装期轮询用）：文件缺失/读失败返回 None。
+#[cfg(target_os = "windows")]
+pub fn win_update_state_raw() -> Option<String> {
+    std::fs::read_to_string(win_update_state_path()).ok()
+}
+
 /// 更新任务通道是否可用（标记文件存在 = 任务已由安装脚本建好）
 #[cfg(target_os = "windows")]
 pub fn win_update_task_ready() -> bool {
@@ -1503,7 +1534,10 @@ pub fn win_update_task_ready() -> bool {
 pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), String> {
     std::fs::write(win_update_request_path(), json!({"setup": setup, "targetVersion": target_version, "at": 0}).to_string())
         .map_err(|e| format!("写更新请求失败: {e}"))?;
-    let out = Command::new("schtasks").args(["/Run", "/TN", UPDATE_TASK]).output().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/Run", "/TN", UPDATE_TASK]);
+    hapfq_core::no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1568,13 +1602,10 @@ fn wait_daemon_ready(secs: u64) -> bool {
 /// 任务缺失时跑安装目录的 launch-daemon.ps1，它会现场建任务再触发。
 #[cfg(target_os = "windows")]
 fn relaunch_daemon() {
-    let ran = Command::new("schtasks")
-        .args(["/Run", "/TN", "HapFQLaunch"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/Run", "/TN", "HapFQLaunch"]).stdout(Stdio::null()).stderr(Stdio::null());
+    hapfq_core::no_window(&mut cmd);
+    let ran = cmd.status().map(|s| s.success()).unwrap_or(false);
     if ran {
         return;
     }
@@ -1582,11 +1613,10 @@ fn relaunch_daemon() {
         if let Some(dir) = exe.parent() {
             let ps1 = dir.join("launch-daemon.ps1");
             if ps1.exists() {
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-                    .arg(&ps1)
-                    .current_dir(dir)
-                    .status();
+                let mut cmd = Command::new("powershell.exe");
+                cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&ps1).current_dir(dir);
+                hapfq_core::no_window(&mut cmd);
+                let _ = cmd.status();
             }
         }
     }
@@ -1597,7 +1627,9 @@ fn relaunch_daemon() {
 #[cfg(target_os = "windows")]
 pub fn run_update_run() -> anyhow::Result<()> {
     let write_state = |state: &str, code: Option<i32>, err: &str| {
-        let _ = std::fs::write(win_update_state_path(), json!({"state": state, "exitCode": code, "error": err}).to_string());
+        // at=写入时刻（epoch 秒）：守护只认触发之后的状态，防旧状态残留误判
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let _ = std::fs::write(win_update_state_path(), json!({"state": state, "exitCode": code, "error": err, "at": at}).to_string());
     };
     let text = std::fs::read_to_string(win_update_request_path()).map_err(|e| anyhow::anyhow!("读更新请求失败: {e}"))?;
     let req: Value = serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("更新请求解析失败: {e}"))?;

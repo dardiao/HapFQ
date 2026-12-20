@@ -214,10 +214,70 @@ pub fn validate_installer_path(path: &Path, ext: &str, override_dir: Option<&Pat
     }
 }
 
+/// Windows 更新任务状态判定（update-run 写 update-state.json，守护在安装期轮询）：
+/// 只认触发时刻之后写入的状态，旧状态（上一次更新残留）一律 Unknown，
+/// 防把历史失败误判成本轮失败、或把历史 running 误判成本轮已启动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WinUpdateVerdict {
+    /// 更新任务已启动（setup 运行中）
+    Running,
+    /// setup 完成且新守护已应答（守护应被替换；旧守护仍存活则属接管失败）
+    Done,
+    /// 明确失败：带可直接展示给用户的原因（含退出码）
+    Failed(String),
+    /// 状态缺失/过期/不可解析：还不能下结论
+    Unknown,
+}
+
+pub fn win_update_verdict(state_json: &str, min_at: i64) -> WinUpdateVerdict {
+    let Ok(v) = serde_json::from_str::<Value>(state_json) else {
+        return WinUpdateVerdict::Unknown;
+    };
+    let at = v.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
+    if at < min_at {
+        return WinUpdateVerdict::Unknown;
+    }
+    match v.get("state").and_then(|s| s.as_str()).unwrap_or("") {
+        "running" => WinUpdateVerdict::Running,
+        "done" => WinUpdateVerdict::Done,
+        "failed" => {
+            let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("").trim().to_string();
+            let code = v.get("exitCode").and_then(|c| c.as_i64());
+            let detail = match (err.is_empty(), code) {
+                (false, Some(c)) => format!("{err}（退出码 {c}）"),
+                (false, None) => err,
+                (true, Some(c)) => format!("setup.exe 退出码 {c}"),
+                (true, None) => "更新任务报告失败（无详情）".into(),
+            };
+            WinUpdateVerdict::Failed(detail)
+        }
+        _ => WinUpdateVerdict::Unknown,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn win_update_verdict_reads_fresh_state_only() {
+        // 触发时刻之后的状态才算数；旧状态/坏 JSON 一律 Unknown
+        let running = json!({"state":"running","exitCode":null,"error":"","at":1000}).to_string();
+        assert_eq!(win_update_verdict(&running, 999), WinUpdateVerdict::Running);
+        assert_eq!(win_update_verdict(&running, 1001), WinUpdateVerdict::Unknown);
+        let done = json!({"state":"done","exitCode":0,"error":"","at":1005}).to_string();
+        assert_eq!(win_update_verdict(&done, 1000), WinUpdateVerdict::Done);
+        let failed = json!({"state":"failed","exitCode":5,"error":"setup.exe 已完成但新守护未应答","at":1010}).to_string();
+        assert_eq!(win_update_verdict(&failed, 1000), WinUpdateVerdict::Failed("setup.exe 已完成但新守护未应答（退出码 5）".into()));
+        let failed_no_err = json!({"state":"failed","exitCode":3,"error":"","at":1010}).to_string();
+        assert_eq!(win_update_verdict(&failed_no_err, 1000), WinUpdateVerdict::Failed("setup.exe 退出码 3".into()));
+        assert_eq!(win_update_verdict("not json", 0), WinUpdateVerdict::Unknown);
+        assert_eq!(win_update_verdict("{}", 0), WinUpdateVerdict::Unknown);
+        // 无 at 字段的旧格式状态按过期处理，不误判
+        let legacy = json!({"state":"failed","exitCode":1,"error":"旧失败"}).to_string();
+        assert_eq!(win_update_verdict(&legacy, 1000), WinUpdateVerdict::Unknown);
+    }
 
     #[test]
     fn sanitize_asset_name_rejects_traversal() {
