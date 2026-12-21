@@ -13,7 +13,7 @@ schtasks /Delete /TN HapFQLaunch /F | Out-Null
 # 只关指向 HapFQ 实际端口的（守护落盘的 ports.txt，读不到回退默认三端口），别家本地代理不动
 $inet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $server = (Get-ItemProperty -Path $inet -Name ProxyServer -ErrorAction SilentlyContinue).ProxyServer
-$hapPorts = @('20170', '20171', '20172')
+$hapPorts = @('19490', '19491', '19492', '20170', '20171', '20172')
 $portsFile = Join-Path $env:USERPROFILE '.hapfq\ports.txt'
 if (Test-Path $portsFile) {
   $fromFile = @(Get-Content $portsFile | Where-Object { $_ -match '^\d+$' })

@@ -167,17 +167,20 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
       echo "旧守护 pid $_pid 已退出（等了 ${_i}s）"
     fi
   done
-  # 等 2017 端口释放（job 拆除后端口应随即释放，此处兜底确认）
+  # 等页面口释放（新装 1949 / 已有安装 2017 或设置值，双口都查；
+  # job 拆除后端口应随即释放，此处兜底确认）
+  port_listening() { lsof -nP -iTCP:1949 -sTCP:LISTEN >/dev/null 2>&1 || lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1; }
   i=0
-  while lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1 && [ $i -lt 15 ]; do
+  while port_listening && [ $i -lt 15 ]; do
     sleep 1
     i=$((i+1))
   done
-  if lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "WARN: 2017 端口 15s 未释放（占用者见下）"
+  if port_listening; then
+    echo "WARN: 页面口 15s 未释放（占用者见下）"
+    lsof -nP -iTCP:1949 -sTCP:LISTEN || true
     lsof -nP -iTCP:2017 -sTCP:LISTEN || true
   else
-    echo "2017 端口已释放（等了 ${i}s）"
+    echo "页面口已释放（等了 ${i}s）"
   fi
   bootstrap_with_retry "gui/$UID_NUM" /Library/LaunchAgents/com.hapfq.plist "com.hapfq" || true
   # 按包内 VERSION 校验新守护真的起来了（只看有响应可能验到旧守护）。
@@ -191,7 +194,8 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   _last_kick_at=0
   _kicks=0
   while [ "$_elapsed" -lt 90 ]; do
-    RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "")
+    RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:1949/api/version 2>/dev/null || echo "")
+    case "$RESP" in *'"version"'*) ;; *) RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "") ;; esac
     case "$RESP" in
       *'"version":"'"$EXPECTED"'"'*) OK=1; break ;;
     esac
@@ -251,7 +255,7 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     # 按打开方式设置打开页面（应用窗口或浏览器）；失败兜底开浏览器地址
     if ! launchctl asuser "$UID_NUM" "$APP/hapfq" open; then
       echo "WARN: hapfq open 失败，兜底用浏览器打开页面"
-      launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+      launchctl asuser "$UID_NUM" open "http://127.0.0.1:1949" || launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
     fi
     copy_install_log_durable
     echo "== postinstall done =="
@@ -260,7 +264,8 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     echo "FAIL: daemon $EXPECTED not up after 90s; resp=$RESP"
     echo "--- launchctl print gui/$UID_NUM/com.hapfq ---"
     launchctl print "gui/$UID_NUM/com.hapfq" || echo "（job 不在册）"
-    echo "--- lsof 2017 ---"
+    echo "--- lsof 页面口 1949/2017 ---"
+    lsof -nP -iTCP:1949 || true
     lsof -nP -iTCP:2017 || true
     echo "--- /tmp/hapfq-daemon.log 尾 30 行 ---"
     tail -n 30 /tmp/hapfq-daemon.log 2>/dev/null || echo "（无此文件）"

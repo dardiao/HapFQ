@@ -361,6 +361,11 @@ impl AppWindow {
         let content_terminated = Arc::new(AtomicBool::new(false));
         let content_flag = content_terminated.clone();
         let builder = WebViewBuilder::new_with_web_context(&mut context)
+            // 严格互斥标记（3.0.3）：专属 UA 后缀，主文档与子资源
+            // 请求都带；守护据此判定应用窗口来源（判定见核心
+            // hapfq_core::tray::has_app_marker）。wry 无法给主请求
+            // 加自定义头，UA 后缀是等价的注入路径。
+            .with_user_agent(hapfq_core::tray::APP_WINDOW_USER_AGENT)
             .with_html(loading_html())
             .with_download_started_handler(move |url, path| {
                 if let Ok(mut v) = dl_started.lock() {

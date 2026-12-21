@@ -1547,7 +1547,7 @@ pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), Strin
     }
 }
 
-/// 守护在 2017 上以期望版本应答 /api/version 才算就绪。
+/// 守护在存档页面口上以期望版本应答 /api/version 才算就绪（3.0.3：页面口可设置，读存档值）。
 /// 只查 TCP 监听会误判：旧守护没被杀掉、或错身份（SYSTEM）守护占着端口，
 /// 端口都通但跑的不是新守护（2026-12-17 审计）。版本以安装目录 VERSION 文件为准。
 #[cfg(target_os = "windows")]
@@ -1559,7 +1559,7 @@ fn daemon_ready() -> bool {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let addr: std::net::SocketAddr = "127.0.0.1:2017".parse().unwrap();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", hapfq_core::state::read_ui_port()).parse().unwrap();
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) {
         Ok(s) => s,
         Err(_) => return false,
@@ -1679,7 +1679,7 @@ pub fn run_update_run() -> anyhow::Result<()> {
                 write_state("done", s.code(), "安装器未拉起守护，已由更新任务补拉");
                 return Ok(());
             }
-            let e = "setup.exe 已完成但新守护未在 90 秒内以新版本应答 2017：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue".to_string();
+            let e = format!("setup.exe 已完成但新守护未在 90 秒内以新版本应答页面口 {}：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue", hapfq_core::state::read_ui_port());
             write_state("failed", s.code(), &e);
             Err(anyhow::anyhow!(e))
         }

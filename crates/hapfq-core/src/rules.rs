@@ -105,6 +105,23 @@ pub fn preset_rules(mode: &str) -> Option<String> {
     Some(format!("# 预设：{name}（可直接编辑，编辑后模式变自定义）\n{body}"))
 }
 
+/// 默认分流模式（新装初始模式，也是「重置默认」恢复的目标模式）。
+pub const DEFAULT_PAC_MODE: &str = "whitelist";
+
+/// 「重置默认」的目标预设：(规则文本, 模式名)。重置针对当前模式标签——
+/// 四个预设模式恢复各自的出厂预设文本、模式不变；自定义（rules）无预设，
+/// 回出厂初始（白名单预设 + 白名单模式）。未知模式同自定义回退。
+/// 白名单预设正文即新装种子 DEFAULT_RULES（只多一行预设注释头），同源不漂移。
+pub fn preset_for_mode(mode: &str) -> (String, &'static str) {
+    match mode {
+        "whitelist" => (preset_rules("whitelist").expect("白名单必有预设文本"), "whitelist"),
+        "blacklist" => (preset_rules("blacklist").expect("黑名单必有预设文本"), "blacklist"),
+        "gfwlist" => (preset_rules("gfwlist").expect("GFWList 必有预设文本"), "gfwlist"),
+        "global" => (preset_rules("global").expect("全局必有预设文本"), "global"),
+        _ => (preset_rules(DEFAULT_PAC_MODE).expect("默认模式必有预设文本"), DEFAULT_PAC_MODE),
+    }
+}
+
 fn check_outbound(s: &str) -> Result<String, String> {
     let s = s.trim();
     if s.is_empty() {
@@ -1527,6 +1544,28 @@ mod tests {
         assert!(whitelist.ends_with(DEFAULT_RULES));
         assert!(preset_rules("rules").is_none());
         assert!(preset_rules("unknown").is_none());
+    }
+
+    #[test]
+    fn preset_for_mode_covers_modes_and_custom_fallback() {
+        // 四个预设模式：恢复各自出厂预设、模式不变，文本与 preset_rules 同源
+        for mode in ["whitelist", "blacklist", "gfwlist", "global"] {
+            let (text, m) = preset_for_mode(mode);
+            assert_eq!(m, mode);
+            assert_eq!(text, preset_rules(mode).unwrap());
+            parse_rules(&text).unwrap();
+        }
+        // 自定义无预设：回出厂初始（白名单），未知模式同回退
+        for mode in ["rules", "bogus", ""] {
+            let (text, m) = preset_for_mode(mode);
+            assert_eq!(m, DEFAULT_PAC_MODE);
+            assert_eq!(m, "whitelist");
+            assert_eq!(text, preset_rules("whitelist").unwrap());
+        }
+        // 白名单预设与新装种子同源：解析后的生效规则与 DEFAULT_RULES 完全一致
+        let (text, _) = preset_for_mode("whitelist");
+        assert!(text.ends_with(DEFAULT_RULES));
+        assert_eq!(parse_rules(&text).unwrap(), parse_rules(DEFAULT_RULES).unwrap());
     }
 
     fn tgt(domain: Option<&str>, ip: Option<&str>, port: Option<u16>) -> ConnTarget {

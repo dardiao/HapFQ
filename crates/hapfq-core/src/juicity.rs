@@ -2,7 +2,7 @@
 //! HapFQ 把 juicity 节点链式转换成本地 socks 节点，Xray / sing-box 生成器
 //! 与 TUN 链式模式全部复用，不自研 QUIC 握手。
 //!
-//! 链式端口从 20175 起分配（内部口），避开用户三口、UI 2017 与
+//! 链式端口从 20175 起分配（内部口），避开用户三口、页面口与
 //! Xray stats 20173 / sing-box clash_api 20174；用户改端口撞上时自动顺延。
 
 use crate::node::{Node, Protocol};
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 pub const JUICITY_PORT_BASE: u16 = 20175;
 
 /// 分配 count 个链式端口：从 JUICITY_PORT_BASE 起递增，跳过 reserved。
-/// reserved 应含用户 socks/http/规则口、UI 2017、stats 20173、clash_api 20174。
+/// reserved 应含用户 socks/http/规则口、页面口、stats 20173、clash_api 20174。
 pub fn alloc_chain_ports(count: usize, reserved: &[u16]) -> Vec<u16> {
     let mut out = Vec::new();
     let mut p = JUICITY_PORT_BASE;
@@ -28,7 +28,7 @@ pub fn alloc_chain_ports(count: usize, reserved: &[u16]) -> Vec<u16> {
 
 /// 保留端口集合：用户三口 + UI/stats/clash_api 内部口
 pub fn reserved_ports(ports: &Ports) -> Vec<u16> {
-    vec![2017, 20173, 20174, ports.socks5, ports.http, ports.http_with_pac]
+    vec![ports.ui_port, 20173, 20174, ports.socks5, ports.http, ports.http_with_pac]
 }
 
 /// juicity-client 配置（官方 example-client.json 字段）。

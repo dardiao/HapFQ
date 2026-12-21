@@ -57,7 +57,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Icons]
 Name: "{group}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\open-hidden.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
-Name: "{group}\打开 HapFQ 页面"; Filename: "http://127.0.0.1:2017"; IconFilename: "{app}\hapfq.ico"
+Name: "{group}\打开 HapFQ 页面"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\open-hidden.vbs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\卸载 HapFQ"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\HapFQ"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\open-hidden.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\hapfq.ico"
 Name: "{group}\HapFQ 紧急恢复"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""Start-Process '{app}\hapfq.exe' -ArgumentList rescue -Verb RunAs"""; WorkingDir: "{app}"; IconFilename: "{app}\hapfq.ico"
@@ -89,7 +89,7 @@ begin
     Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
-// ProxyServer 是否指向给定端口（端口后须是非数字或串尾，避免 20170 误配 201701）
+// ProxyServer 是否指向给定端口（端口后须是非数字或串尾，避免端口前缀误配）
 function ProxyPointsToPort(const ProxyServer, Port: String): Boolean;
 var
   P: Integer;
@@ -120,7 +120,7 @@ begin
   // 读不到回退默认三端口），别家本地代理不动
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyServer', ProxyServer) then
   begin
-    IsHapFqProxy := ProxyPointsToPort(ProxyServer, '20170') or ProxyPointsToPort(ProxyServer, '20171') or ProxyPointsToPort(ProxyServer, '20172');
+    IsHapFqProxy := ProxyPointsToPort(ProxyServer, '19490') or ProxyPointsToPort(ProxyServer, '19491') or ProxyPointsToPort(ProxyServer, '19492') or ProxyPointsToPort(ProxyServer, '20170') or ProxyPointsToPort(ProxyServer, '20171') or ProxyPointsToPort(ProxyServer, '20172');
     if LoadStringsFromFile(ExpandConstant('{%USERPROFILE}\.hapfq\ports.txt'), PortLines) then
       for I := 0 to GetArrayLength(PortLines) - 1 do
         if Trim(PortLines[I]) <> '' then

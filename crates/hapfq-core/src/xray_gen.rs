@@ -1,5 +1,5 @@
 //! Xray 配置生成：
-//! socks(20170) / http(20171) 全局代理口 + rule-http(20172) 规则口，
+//! socks / http 全局代理口 + rule-http 规则口（端口取 Ports 设置），
 //! 规则口走自定义规则（或 pacMode 预设），全局口直达 proxy。
 //! 协议握手不在这里实现：生成配置后拉起外部 Xray 子进程。
 
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-/// Xray StatsService API 端口：Ports.api 非 0 用它，0 时固定 20173（避开 20170-20172）
+/// Xray StatsService API 端口：Ports.api 非 0 用它，0 时固定 20173（避开用户端口段）
 pub fn stats_api_port(ports: &Ports) -> u16 {
     if ports.api == 0 { XRAY_API_PORT } else { ports.api }
 }
@@ -154,7 +154,7 @@ pub fn outbound_json(node: &Node, tag: &str) -> Result<Value> {
 }
 
 /// 入站监听地址：port_sharing 开 = 局域网共享（0.0.0.0），关 = 仅本机。
-/// TUN 链式经 127.0.0.1:20170 连入，两种监听都不受影响。
+/// TUN 链式经本地 SOCKS 口连入，两种监听都不受影响。
 pub(crate) fn listen_addr(setting: &Setting) -> &'static str {
     if setting.port_sharing { "0.0.0.0" } else { "127.0.0.1" }
 }
@@ -621,7 +621,7 @@ mod tests {
         let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let ra = parse_rules(DEFAULT_RULES).unwrap();
         // 自定义端口：三个入站跟随 Ports 设置值（api 入站仍走内部端口）
-        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0, ui_port: 1949 };
         let v = generate_xray(&sample(), &setting, &custom, &ra, &[]).unwrap();
         let inbounds = v["inbounds"].as_array().unwrap();
         assert_eq!(inbounds[0]["port"], 11080);
@@ -630,8 +630,8 @@ mod tests {
         let v = generate_xray(&sample(), &setting, &Ports::default(), &ra, &[]).unwrap();
         let inbounds = v["inbounds"].as_array().unwrap();
         assert_eq!(inbounds.len(), 4);
-        assert_eq!(inbounds[0]["port"], 20170);
-        assert_eq!(inbounds[2]["port"], 20172);
+        assert_eq!(inbounds[0]["port"], 19490);
+        assert_eq!(inbounds[2]["port"], 19492);
         assert_eq!(v["outbounds"][0]["streamSettings"]["wsSettings"]["path"], "/ws");
         let rules = v["routing"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["outboundTag"] == "block"));

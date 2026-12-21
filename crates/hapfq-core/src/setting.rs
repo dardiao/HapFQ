@@ -12,31 +12,51 @@ pub struct Ports {
     pub http_with_pac: u16,
     /// 核心 stats API 端口；0 = 自动
     pub api: u16,
+    /// 页面（守护 HTTP 服务）端口（3.0.3 起可设置）：旧存档无此字段时
+    /// 按 legacy_ui_port 回退 2017（已有安装端口不变），新装默认 1949。
+    #[serde(default = "legacy_ui_port")]
+    pub ui_port: u16,
+}
+
+fn legacy_ui_port() -> u16 {
+    LEGACY_UI_PORT
 }
 
 impl Default for Ports {
     fn default() -> Self {
-        Self { socks5: 20170, http: 20171, http_with_pac: 20172, api: 0 }
+        Self { socks5: DEFAULT_SOCKS_PORT, http: DEFAULT_HTTP_PORT, http_with_pac: DEFAULT_RULES_PORT, api: 0, ui_port: DEFAULT_UI_PORT }
     }
 }
 
-/// UI 监听端口（守护 HTTP 服务）：用户端口不得与之冲突
-pub const UI_PORT: u16 = 2017;
+/// 出厂默认端口（3.0.3 起：UI 1949 / SOCKS 19490 / HTTP 19491 / 规则 19492）。
+/// 仅新装种子用；已有安装读存档值，不迁移不覆盖。
+pub const DEFAULT_UI_PORT: u16 = 1949;
+pub const DEFAULT_SOCKS_PORT: u16 = 19490;
+pub const DEFAULT_HTTP_PORT: u16 = 19491;
+pub const DEFAULT_RULES_PORT: u16 = 19492;
+/// 3.0.2 及以前的页面端口：旧存档缺 ui_port 字段时的回退值。
+pub const LEGACY_UI_PORT: u16 = 2017;
 /// 核心内部 API 固定端口：Xray StatsService（api=0 时）与 sing-box clash_api
 pub const XRAY_API_PORT: u16 = 20173;
 pub const CLASH_API_PORT_FIXED: u16 = 20174;
 
 impl Ports {
-    /// 端口校验：三个用户端口须在 1024–65535、互不相同、不与 UI 2017 及
-    /// 核心内部 API 端口（20173/20174）冲突；api 非 0 时同样校验且不得与三者重合。
+    /// 端口校验：页面口与三个用户端口须在 1024–65535、互不相同、不与
+    /// 核心内部 API 端口（20173/20174）冲突；api 非 0 时同样校验且不得与四者重合。
     pub fn validate(&self) -> Result<(), String> {
+        if self.ui_port < 1024 {
+            return Err(format!("页面端口 {} 不合法：端口须在 1024–65535 之间", self.ui_port));
+        }
+        if self.ui_port == XRAY_API_PORT || self.ui_port == CLASH_API_PORT_FIXED {
+            return Err(format!("页面端口不能用 {}：这是核心内部 API 端口（20173/20174）", self.ui_port));
+        }
         let named = [("SOCKS 端口", self.socks5), ("HTTP 端口", self.http), ("规则端口", self.http_with_pac)];
         for (name, p) in named {
             if p < 1024 {
                 return Err(format!("{name} {p} 不合法：端口须在 1024–65535 之间"));
             }
-            if p == UI_PORT {
-                return Err(format!("{name} 不能用 {UI_PORT}：这是 HapFQ 页面端口"));
+            if p == self.ui_port {
+                return Err(format!("{name} 不能用 {}：这是 HapFQ 页面端口", self.ui_port));
             }
             if p == XRAY_API_PORT || p == CLASH_API_PORT_FIXED {
                 return Err(format!("{name} 不能用 {p}：这是核心内部 API 端口（20173/20174）"));
@@ -49,7 +69,7 @@ impl Ports {
             if self.api < 1024 {
                 return Err(format!("API 端口 {} 不合法：端口须在 1024–65535 之间（0 = 自动）", self.api));
             }
-            if self.api == UI_PORT || self.api == self.socks5 || self.api == self.http || self.api == self.http_with_pac {
+            if self.api == self.ui_port || self.api == self.socks5 || self.api == self.http || self.api == self.http_with_pac {
                 return Err(format!("API 端口 {} 与其他端口冲突", self.api));
             }
             if self.api == XRAY_API_PORT || self.api == CLASH_API_PORT_FIXED {
@@ -393,9 +413,14 @@ mod tests {
         // 小于 1024
         let p = Ports { socks5: 80, ..Default::default() };
         assert!(p.validate().unwrap_err().contains("1024"));
-        // UI 端口冲突
-        let p = Ports { http: 2017, ..Default::default() };
-        assert!(p.validate().unwrap_err().contains("2017"));
+        // 页面端口冲突
+        let p = Ports { http: DEFAULT_UI_PORT, ..Default::default() };
+        assert!(p.validate().unwrap_err().contains("1949"));
+        // 页面端口本身不合法
+        let p = Ports { ui_port: 80, ..Default::default() };
+        assert!(p.validate().unwrap_err().contains("页面端口"));
+        let p = Ports { ui_port: 20173, ..Default::default() };
+        assert!(p.validate().unwrap_err().contains("内部"));
         // 内部 API 端口冲突
         let p = Ports { http_with_pac: 20173, ..Default::default() };
         assert!(p.validate().unwrap_err().contains("内部"));
@@ -408,11 +433,25 @@ mod tests {
         // api 自定义合法 / 冲突
         let mut p = Ports { api: 21073, ..Default::default() };
         assert!(p.validate().is_ok());
-        p.api = 20170;
+        p.api = DEFAULT_SOCKS_PORT;
         assert!(p.validate().is_err());
         // 自定义三端口合法
-        let p = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        let p = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0, ui_port: DEFAULT_UI_PORT };
         assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn default_ports_are_1949_series_and_legacy_archive_keeps_2017() {
+        // 新装种子（3.0.3 起）
+        let p = Ports::default();
+        assert_eq!((p.ui_port, p.socks5, p.http, p.http_with_pac), (1949, 19490, 19491, 19492));
+        // 旧存档 JSON 无 uiPort 字段：页面口回退 2017、用户端口读存档值，不被新默认覆盖
+        let old: Ports = serde_json::from_str(r#"{"socks5":20170,"http":20171,"httpWithPac":20172,"api":0}"#).unwrap();
+        assert_eq!((old.ui_port, old.socks5, old.http, old.http_with_pac), (2017, 20170, 20171, 20172));
+        assert!(old.validate().is_ok());
+        // 新存档带 uiPort 时读存档值
+        let cur: Ports = serde_json::from_str(r#"{"socks5":19490,"http":19491,"httpWithPac":19492,"api":0,"uiPort":1949}"#).unwrap();
+        assert_eq!(cur.ui_port, 1949);
     }
 
     #[test]

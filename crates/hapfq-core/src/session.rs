@@ -17,6 +17,10 @@ pub struct SessionMeta {
     /// 登录时 User-Agent 原文（展示时解析）
     #[serde(default)]
     pub ua: String,
+    /// 登录来源面（3.0.4）：window=应用窗口 / browser=浏览器；
+    /// 空 = 3.0.4 前旧会话（展示时按 UA 标记回退判定）
+    #[serde(default)]
+    pub surface: String,
     /// 登录时间 unix 秒；0 = 2.6.4 前的旧会话（未知）
     #[serde(default)]
     pub created_at: i64,
@@ -32,7 +36,7 @@ pub struct UaInfo {
     pub os: String,
     /// 电脑 / 手机 / 平板 / 其他
     pub device: String,
-    /// Safari / Chrome / Edge / Firefox / 其他浏览器 / 未知
+    /// Safari / Chrome / Edge / Firefox / 应用窗口 / 其他浏览器 / 未知
     pub browser: String,
 }
 
@@ -60,8 +64,12 @@ pub fn parse_ua(ua: &str) -> UaInfo {
     } else {
         ("其他", "其他")
     };
-    // 浏览器：Edge/Opera 的 UA 含 Chrome 字样，须先判
-    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/") {
+    // 浏览器：应用窗口标记最先判（3.0.4）——应用窗口 UA 形如
+    // 系统 webview UA + HapFQAppWindow/1 后缀（见 tray::APP_WINDOW_UA_MARKER），
+    // 若按 Safari/Chrome 归类，会话列表会把应用窗口误标成浏览器
+    let browser = if lower.contains("hapfqappwindow/") {
+        "应用窗口"
+    } else if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/") {
         "Edge"
     } else if lower.contains("opr/") || lower.contains("opera") {
         "Opera"
@@ -77,11 +85,31 @@ pub fn parse_ua(ua: &str) -> UaInfo {
     UaInfo { os: os.into(), device: device.into(), browser: browser.into() }
 }
 
-/// 登录成功时登记会话元数据
-pub fn record_login(meta: &mut HashMap<String, SessionMeta>, hash: &str, username: &str, ip: &str, ua: &str, now: i64) {
+/// 登录来源面判定（3.0.4 纯函数）：应用窗口标记（UA 专属标记或
+/// X-HapFQ-Surface: window 头）任一命中为 window，否则 browser。
+/// 与严格互斥的 has_app_marker 同口径，避免两处判定漂移。
+pub fn session_surface(user_agent: Option<&str>, surface_header: Option<&str>) -> &'static str {
+    if crate::tray::has_app_marker(user_agent, surface_header) {
+        "window"
+    } else {
+        "browser"
+    }
+}
+
+/// 会话来源展示标签（3.0.4 纯函数）：应用窗口会话显示「应用窗口」，
+/// 不再落到未知/其他浏览器。surface 为空（旧会话）时按 UA 标记回退。
+pub fn session_source_label(surface: &str, ua: &str) -> UaInfo {
+    if surface == "window" || ua.contains(crate::tray::APP_WINDOW_UA_MARKER) {
+        return UaInfo { os: "本机".into(), device: "电脑".into(), browser: "应用窗口".into() };
+    }
+    parse_ua(ua)
+}
+
+/// 登录成功时登记会话元数据（含来源面，3.0.4）
+pub fn record_login(meta: &mut HashMap<String, SessionMeta>, hash: &str, username: &str, ip: &str, ua: &str, surface: &str, now: i64) {
     meta.insert(
         hash.to_string(),
-        SessionMeta { username: username.into(), ip: ip.into(), ua: ua.into(), created_at: now, last_seen: now },
+        SessionMeta { username: username.into(), ip: ip.into(), ua: ua.into(), surface: surface.into(), created_at: now, last_seen: now },
     );
 }
 
@@ -94,16 +122,25 @@ pub fn touch_session(
     username: &str,
     ip: &str,
     ua: &str,
+    surface: &str,
     now: i64,
     throttle_secs: i64,
 ) -> bool {
     match meta.get_mut(hash) {
         Some(m) => {
+            // 旧会话 surface 为空时顺带回填（3.0.4），不单独触发落盘节流外写入
+            let backfill = m.surface.is_empty() && !surface.is_empty();
             if now - m.last_seen >= throttle_secs {
                 m.last_seen = now;
                 if m.ip != ip {
                     m.ip = ip.into();
                 }
+                if backfill {
+                    m.surface = surface.into();
+                }
+                true
+            } else if backfill {
+                m.surface = surface.into();
                 true
             } else {
                 false
@@ -112,7 +149,7 @@ pub fn touch_session(
         None => {
             meta.insert(
                 hash.to_string(),
-                SessionMeta { username: username.into(), ip: ip.into(), ua: ua.into(), created_at: 0, last_seen: now },
+                SessionMeta { username: username.into(), ip: ip.into(), ua: ua.into(), surface: surface.into(), created_at: 0, last_seen: now },
             );
             true
         }
@@ -131,6 +168,8 @@ pub struct SessionView {
     pub os: String,
     pub device: String,
     pub browser: String,
+    /// 来源面：window=应用窗口 / browser=浏览器（旧会话按 UA 回退）
+    pub surface: String,
     pub ip: String,
     pub created_at: i64,
     pub last_seen: i64,
@@ -150,12 +189,16 @@ pub fn list_sessions(
         .filter(|(_, u)| u.as_str() == username)
         .map(|(hash, _)| {
             let m = meta.get(hash);
-            let ua = parse_ua(m.map(|m| m.ua.as_str()).unwrap_or(""));
+            let raw_ua = m.map(|m| m.ua.as_str()).unwrap_or("");
+            let stored_surface = m.map(|m| m.surface.as_str()).unwrap_or("");
+            let ua = session_source_label(stored_surface, raw_ua);
+            let surface = if ua.browser == "应用窗口" { "window".to_string() } else { "browser".to_string() };
             SessionView {
                 id: hash.clone(),
                 os: ua.os,
                 device: ua.device,
                 browser: ua.browser,
+                surface,
                 ip: m.map(|m| m.ip.clone()).unwrap_or_default(),
                 created_at: m.map(|m| m.created_at).unwrap_or(0),
                 last_seen: m.map(|m| m.last_seen).unwrap_or(0),
@@ -206,6 +249,27 @@ mod tests {
         assert_eq!((a.os.as_str(), a.device.as_str(), a.browser.as_str()), ("Android", "手机", "Chrome"));
         // 空 UA -> 未知设备
         assert_eq!(parse_ua("").os, "未知设备");
+        // 应用窗口（3.0.4）：带 HapFQAppWindow/1 标记的 UA 标「应用窗口」，
+        // 系统仍按 UA 本体判（WKWebView 含 Macintosh、WebView2 含 Windows），
+        // 不得误标 Safari/Chrome；兜底 UA（无系统字样）系统为其他、浏览器仍应用窗口
+        let aw = parse_ua("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) HapFQAppWindow/1");
+        assert_eq!((aw.os.as_str(), aw.browser.as_str()), ("macOS", "应用窗口"));
+        let aw_win = parse_ua("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 HapFQAppWindow/1");
+        assert_eq!((aw_win.os.as_str(), aw_win.browser.as_str()), ("Windows", "应用窗口"));
+        assert_eq!(parse_ua(crate::tray::APP_WINDOW_USER_AGENT).browser, "应用窗口");
+    }
+
+    #[test]
+    fn app_window_session_labelled_in_list() {
+        // 应用窗口登录的会话在管理会话列表里显示「应用窗口」，不再是未知/浏览器
+        let mut tokens = HashMap::new();
+        tokens.insert("hash-app".to_string(), "u".to_string());
+        let mut meta = HashMap::new();
+        record_login(&mut meta, "hash-app", "u", "127.0.0.1", crate::tray::APP_WINDOW_USER_AGENT, "window", 3000);
+        let list = list_sessions(&tokens, &meta, "u", "hash-app");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].browser, "应用窗口");
+        assert!(list[0].current);
     }
 
     fn fixture() -> (HashMap<String, String>, Vec<String>, HashMap<String, SessionMeta>) {
@@ -215,8 +279,8 @@ mod tests {
         tokens.insert("hash-other".to_string(), "other".to_string());
         let order = vec!["hash-mac".into(), "hash-phone".into(), "hash-other".into()];
         let mut meta = HashMap::new();
-        record_login(&mut meta, "hash-mac", "u", "127.0.0.1", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15", 1000);
-        record_login(&mut meta, "hash-phone", "u", "192.168.1.9", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", 2000);
+        record_login(&mut meta, "hash-mac", "u", "127.0.0.1", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15", "browser", 1000);
+        record_login(&mut meta, "hash-phone", "u", "192.168.1.9", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", "browser", 2000);
         (tokens, order, meta)
     }
 
@@ -254,16 +318,41 @@ mod tests {
     }
 
     #[test]
+    fn surface_and_source_label() {
+        // 来源面判定：UA 标记 / surface 头任一命中为应用窗口
+        assert_eq!(session_surface(Some(crate::tray::APP_WINDOW_USER_AGENT), None), "window");
+        assert_eq!(session_surface(Some("Mozilla/5.0"), Some("window")), "window");
+        assert_eq!(session_surface(Some("Mozilla/5.0"), None), "browser");
+        assert_eq!(session_surface(None, Some("browser")), "browser");
+        // 应用窗口会话标签：surface 记录优先，旧会话（空）按 UA 标记回退
+        let w = session_source_label("window", crate::tray::APP_WINDOW_USER_AGENT);
+        assert_eq!((w.os.as_str(), w.device.as_str(), w.browser.as_str()), ("本机", "电脑", "应用窗口"));
+        let legacy = session_source_label("", crate::tray::APP_WINDOW_USER_AGENT);
+        assert_eq!(legacy.browser, "应用窗口");
+        // 浏览器会话保持原 UA 解析
+        let b = session_source_label("browser", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15");
+        assert_eq!(b.browser, "Safari");
+        // 列表层：应用窗口会话 browser=应用窗口、surface=window
+        let mut tokens = HashMap::new();
+        tokens.insert("hash-win".to_string(), "u".to_string());
+        let mut meta = HashMap::new();
+        record_login(&mut meta, "hash-win", "u", "127.0.0.1", crate::tray::APP_WINDOW_USER_AGENT, "window", 3000);
+        let list = list_sessions(&tokens, &meta, "u", "hash-win");
+        assert_eq!(list[0].browser, "应用窗口");
+        assert_eq!(list[0].surface, "window");
+    }
+
+    #[test]
     fn touch_throttles_and_backfills() {
         let mut meta = HashMap::new();
         // 旧会话首次请求回填（created_at=0）
-        assert!(touch_session(&mut meta, "h", "u", "127.0.0.1", "UA", 1000, 300));
+        assert!(touch_session(&mut meta, "h", "u", "127.0.0.1", "UA", "browser", 1000, 300));
         assert_eq!(meta["h"].created_at, 0);
         // 节流窗内不写
-        assert!(!touch_session(&mut meta, "h", "u", "127.0.0.1", "UA", 1100, 300));
+        assert!(!touch_session(&mut meta, "h", "u", "127.0.0.1", "UA", "browser", 1100, 300));
         assert_eq!(meta["h"].last_seen, 1000);
         // 过窗更新活跃与 IP
-        assert!(touch_session(&mut meta, "h", "u", "192.168.1.2", "UA", 1300, 300));
+        assert!(touch_session(&mut meta, "h", "u", "192.168.1.2", "UA", "browser", 1300, 300));
         assert_eq!(meta["h"].last_seen, 1300);
         assert_eq!(meta["h"].ip, "192.168.1.2");
     }

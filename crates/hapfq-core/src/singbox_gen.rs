@@ -1,5 +1,5 @@
 //! sing-box 配置生成：与 xray_gen 同形状——socks/http 全局口直达 proxy，
-//! 规则口（20172）走 pac_mode 预设（whitelist/gfwlist/global）。
+//! 规则口走 pac_mode 预设（whitelist/gfwlist/global）。
 //! 核心选择策略：anytls/hysteria2/tuic 走 sing-box，其余走 Xray（见 Node::uses_singbox）；
 //! 本生成器也能生成 vmess/vless/trojan/ss/socks/http 出站，但 xhttp 传输只有 Xray 支持，
 //! 遇到 xhttp 直接报错让调用方走 Xray。juicity 两边都未接入，明确报错。
@@ -595,7 +595,7 @@ fn tun_dns_block(setting: &Setting, rs: &RuleSets) -> Value {
     })
 }
 
-/// sing-box clash_api 监听端口（流量统计采集 /connections）。固定 20174，避开 20170-20173。
+/// sing-box clash_api 监听端口（流量统计采集 /connections）。固定 20174，避开用户端口段。
 pub const CLASH_API_PORT: u16 = 20174;
 
 fn experimental_block() -> Value {
@@ -1165,8 +1165,8 @@ mod tests {
         // sing-box anytls 出站没有 padding_scheme 字段，绝不能输出（会被拒收）
         assert!(ob.get("padding_scheme").is_none());
         let inbounds = v["inbounds"].as_array().unwrap();
-        assert_eq!(inbounds[0]["listen_port"], 20170);
-        assert_eq!(inbounds[2]["listen_port"], 20172);
+        assert_eq!(inbounds[0]["listen_port"], 19490);
+        assert_eq!(inbounds[2]["listen_port"], 19492);
     }
 
     #[test]
@@ -1259,7 +1259,7 @@ mod tests {
         let domains: Vec<&str> = v["dns"]["rules"][0]["domain"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
         assert!(domains.contains(&"example.com") && domains.contains(&"nas.home"));
         // 自定义端口：入站 listen_port 跟随 Ports
-        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0 };
+        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0, ui_port: 1949 };
         let v = generate_singbox(&anytls_node(), &Setting::default(), &custom, &dir, &Rules::default(), &[]).unwrap();
         let inbounds = v["inbounds"].as_array().unwrap();
         assert_eq!(inbounds[0]["listen_port"], 11080);

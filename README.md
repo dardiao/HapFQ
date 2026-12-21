@@ -7,7 +7,7 @@ HapFQ 是运行在 macOS 与 Windows 上的代理客户端管理程序：以守�
 本项目不自研代理协议握手，真正跑流量的是外部核心子进程（官方 Xray / sing-box）。
 HapFQ 只做管理面：节点与订阅管理、配置生成、进程与系统代理 / TUN 编排。
 
-当前版本：3.0.1。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：3.0.4。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 核心功能
 
@@ -54,7 +54,7 @@ cargo build --release # 产物 target/release/hapfq
 
 ```sh
 HAPFQ_CORE=/path/to/xray ./target/release/hapfq
-# 打开 http://127.0.0.1:2017 ，首次注册账户后登录
+# 打开 http://127.0.0.1:1949 ，首次注册账户后登录（已有安装保持原页面口）
 ```
 
 打包安装包：
@@ -66,10 +66,10 @@ HAPFQ_CORE=/path/to/xray ./target/release/hapfq
 
 | 端口 | 用途 |
 |---|---|
-| 2017 | 管理页面与 API（默认只监听本机 127.0.0.1，可在设置页开局域网访问，首次注册始终只允许本机） |
-| 20170 | SOCKS5 代理口 |
-| 20171 | HTTP 代理口 |
-| 20172 | 规则口（HTTP 代理 + PAC） |
+| 1949 | 管理页面与 API（默认只监听本机 127.0.0.1，可在设置页开局域网访问，首次注册始终只允许本机） |
+| 19490 | SOCKS5 代理口 |
+| 19491 | HTTP 代理口 |
+| 19492 | 规则口（HTTP 代理 + PAC） |
 
 代理端口可在设置页「本地端口」修改，改后核心与系统代理自动跟随。
 
@@ -79,7 +79,7 @@ HAPFQ_CORE=/path/to/xray ./target/release/hapfq
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HAPFQ_ADDR` | `0.0.0.0:2017` | Web / API 监听地址（局域网开关以设置页为准） |
+| `HAPFQ_ADDR` | `0.0.0.0:1949` | Web / API 监听地址（局域网开关以设置页为准） |
 | `HAPFQ_DATA` | `~/.hapfq` | 数据目录 |
 | `HAPFQ_CORE` | 自动查找 | 核心路径（查找顺序：设置中的 corePath → 此变量 → 数据目录 / 安装目录 / PATH 中的 xray、sing-box） |
 

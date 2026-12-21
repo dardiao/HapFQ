@@ -2,7 +2,7 @@
 # HapFQ 诊断：收集定位 Google 不通所需的证据（不含任何密码/UUID/订阅链接）
 # 用法：zsh ~/Downloads/diag.sh 然后把全部输出贴回聊天
 DATA="${HAPFQ_DATA:-$HOME/.hapfq}"
-API="http://${HAPFQ_ADDR:-127.0.0.1:2017}/api"
+API="http://${HAPFQ_ADDR:-127.0.0.1:1949}/api"
 
 echo "===== 1. 版本 ====="
 curl -s -m 5 "$API/version"; echo ""
@@ -66,17 +66,17 @@ else
 fi
 
 echo "===== 4. 核心监听端口 ====="
-lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E "2017|20170|20171|20172|xray" || echo "(lsof 无结果)"
+lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E "1949|19490|19491|19492|2017|20170|20171|20172|xray" || echo "(lsof 无结果)"
 
 echo "===== 5. 代理连通性测试 ====="
-echo "--- socks 20170 -> google ---"
-curl -sS -I -m 10 -x socks5h://127.0.0.1:20170 "https://www.google.com" 2>&1 | head -3
-echo "--- http 20171 -> google ---"
-curl -sS -I -m 10 -x http://127.0.0.1:20171 "https://www.google.com" 2>&1 | head -3
-echo "--- 规则口 20172 -> google ---"
-curl -sS -I -m 10 -x http://127.0.0.1:20172 "https://www.google.com" 2>&1 | head -3
-echo "--- socks 20170 -> baidu ---"
-curl -sS -I -m 10 -x socks5h://127.0.0.1:20170 "https://www.baidu.com" 2>&1 | head -3
+echo "--- socks 19490 -> google ---"
+curl -sS -I -m 10 -x socks5h://127.0.0.1:19490 "https://www.google.com" 2>&1 | head -3
+echo "--- http 19491 -> google ---"
+curl -sS -I -m 10 -x http://127.0.0.1:19491 "https://www.google.com" 2>&1 | head -3
+echo "--- 规则口 19492 -> google ---"
+curl -sS -I -m 10 -x http://127.0.0.1:19492 "https://www.google.com" 2>&1 | head -3
+echo "--- socks 19490 -> baidu ---"
+curl -sS -I -m 10 -x socks5h://127.0.0.1:19490 "https://www.baidu.com" 2>&1 | head -3
 
 echo "===== 6. core.log 最后 40 行 ====="
 tail -n 40 "$DATA/core.log" 2>/dev/null || echo "(无 core.log)"

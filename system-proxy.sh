@@ -2,15 +2,15 @@
 # HapFQ — macOS 系统代理兜底脚本
 # 用途：Web 界面「系统代理」开关因权限失败时，用本脚本以 sudo 运行达到同样效果。
 # 用法：
-#   sudo sh system-proxy.sh on-global   # 全机走 socks 全局口（默认 20170）
-#   sudo sh system-proxy.sh on-rule     # 全机走 http 规则口（默认 20172，国内直连）
+#   sudo sh system-proxy.sh on-global   # 全机走 socks 全局口（新装默认 19490）
+#   sudo sh system-proxy.sh on-rule     # 全机走 http 规则口（新装默认 19492，国内直连）
 #   sudo sh system-proxy.sh off         # 关闭全部系统代理
 #   sh system-proxy.sh status           # 查看当前状态（不需要 sudo）
-# 端口可用环境变量覆盖：SOCKS_PORT=20170 RULE_PORT=20172
+# 端口可用环境变量覆盖：SOCKS_PORT=19490 RULE_PORT=19492（已有安装按设置页端口传）
 set -eu
 
-SOCKS_PORT="${SOCKS_PORT:-20170}"
-RULE_PORT="${RULE_PORT:-20172}"
+SOCKS_PORT="${SOCKS_PORT:-19490}"
+RULE_PORT="${RULE_PORT:-19492}"
 CMD="${1:-status}"
 
 services() {

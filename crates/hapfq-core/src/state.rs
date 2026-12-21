@@ -1048,6 +1048,26 @@ pub fn read_page_open_mode() -> String {
     read_page_open_mode_from(&data_dir())
 }
 
+/// 只读页面端口（3.0.3）：托盘手动运行、rescue、更新探活等守护
+/// 之外的入口据此连对端口——读存档 ui_port（旧存档无字段时 serde
+/// 回退 2017），读不到用新装默认 1949。与 read_page_open_mode
+/// 同口径：只读不迁移。
+pub fn read_ui_port() -> u16 {
+    read_ui_port_from(&data_dir())
+}
+
+fn read_ui_port_from(dir: &std::path::Path) -> u16 {
+    if let DbStateRead::Ok(st) = read_state_from_db_file(&dir.join("hapfq.db")) {
+        return st.ports.ui_port;
+    }
+    if let Ok(s) = std::fs::read_to_string(dir.join("state.json")) {
+        if let Ok(st) = serde_json::from_str::<State>(&s) {
+            return st.ports.ui_port;
+        }
+    }
+    crate::setting::DEFAULT_UI_PORT
+}
+
 fn read_page_open_mode_from(dir: &std::path::Path) -> String {
     if let DbStateRead::Ok(st) = read_state_from_db_file(&dir.join("hapfq.db")) {
         return st.setting.page_open_mode;

@@ -17,7 +17,7 @@ use hapfq_core::{
     core_mgr::{observatory_pick, parse_observatory_log, CoreManager},
     netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_mirrors, route_attempts, MirrorProbe},
     node::{Node, Protocol},
-    rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_rules},
+    rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules},
     selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
     setting::{Ports, Setting},
     singbox_gen::CLASH_API_PORT,
@@ -58,17 +58,18 @@ const APP_REPO: &str = "dardiao/HapFQ";
 const APP_RELEASE_URL: &str = "https://github.com/dardiao/HapFQ/releases/latest";
 
 /// 解析守护监听地址：返回 (地址, 是否由 HAPFQ_ADDR 决定, HAPFQ_ADDR 不合法时的错误说明)。
-/// HAPFQ_ADDR 必须能解析为 SocketAddr 且端口非 0；不合法时回退默认 127.0.0.1:2017
+/// HAPFQ_ADDR 必须能解析为 SocketAddr 且端口非 0；不合法时回退
+/// 127.0.0.1:{ui_port}（存档页面口，新装 1949、旧安装 2017）
 /// 并带回错误说明（调用方记守护日志），绝不 panic、绝不按坏地址硬绑。
-fn resolve_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool) -> (String, bool, Option<String>) {
+fn resolve_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool, ui_port: u16) -> (String, bool, Option<String>) {
     match env_addr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(a) => match a.parse::<SocketAddr>() {
             Ok(sa) if sa.port() != 0 => (a.to_string(), true, None),
-            Ok(_) => ("127.0.0.1:2017".to_string(), false, Some(format!("HAPFQ_ADDR={a} 端口为 0"))),
-            Err(e) => ("127.0.0.1:2017".to_string(), false, Some(format!("HAPFQ_ADDR={a} 不是合法的 IP:端口（{e}）"))),
+            Ok(_) => (format!("127.0.0.1:{ui_port}"), false, Some(format!("HAPFQ_ADDR={a} 端口为 0"))),
+            Err(e) => (format!("127.0.0.1:{ui_port}"), false, Some(format!("HAPFQ_ADDR={a} 不是合法的 IP:端口（{e}）"))),
         },
-        None if allow_lan_ui => ("0.0.0.0:2017".to_string(), false, None),
-        None => ("127.0.0.1:2017".to_string(), false, None),
+        None if allow_lan_ui => (format!("0.0.0.0:{ui_port}"), false, None),
+        None => (format!("127.0.0.1:{ui_port}"), false, None),
     }
 }
 
@@ -616,6 +617,10 @@ struct App {
     /// /api/tray/window-visibility 上报并落盘 window-visible.json；
     /// 写恢复意图时快照进意图，接管后据此恢复显示窗口
     window_visible: std::sync::atomic::AtomicBool,
+    /// 应用窗口回退状态（3.0.3 严格互斥）：窗口创建失败已回退
+    /// 浏览器时为 true，期间浏览器页面放行（不锁死）；窗口成功
+    /// 显示后清除。托盘经 window-ack / window-visibility 上报驱动。
+    window_fallback: std::sync::atomic::AtomicBool,
     /// 接管恢复窗口待办（3.0.0-rc.1）：更新/重启接管或托盘崩溃
     /// 重拉后置位，GET /api/tray/status 取走（无 12 秒时效——托盘
     /// 启动时机不定）；窗口确认失败/退出托盘时清除，防重复弹窗
@@ -2219,7 +2224,7 @@ async fn get_sessions(AxState(app): AxState<Shared>, headers: axum::http::Header
     let sessions: Vec<Value> = list
         .iter()
         .map(|s| json!({
-            "id": s.id, "os": s.os, "device": s.device, "browser": s.browser,
+            "id": s.id, "os": s.os, "device": s.device, "browser": s.browser, "surface": s.surface,
             "ip": s.ip, "createdAt": s.created_at, "lastSeen": s.last_seen, "current": s.current
         }))
         .collect();
@@ -2335,6 +2340,96 @@ fn host_allowed(headers: &axum::http::HeaderMap, bind_addr: &str) -> bool {
 }
 
 /// 免登录路径：页面本体、版本/账户/登录接口与网页图标（2.6.6，登录页也要有图标）。
+/// 互斥提示页白名单（3.0.3，3.0.4 双向）：互斥提示页（两个
+/// 方向）仅放行自身流程所需的最小接口——版本/账号状态（只读）、
+/// 登录/首次注册（鉴权本身）、切换打开方式（仍需登录 token，
+/// 见 post_page_mode_browser / post_page_mode_window）、图标。
+/// 其余 /api/* 一律拒绝，不留后门。
+fn page_notice_whitelisted(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/version"
+            | "/api/account"
+            | "/api/login"
+            | "/api/page-mode/browser"
+            | "/api/page-mode/window"
+            | "/favicon.ico"
+            | "/favicon.png"
+            | "/apple-touch-icon.png"
+            | "/apple-touch-icon-precomposed.png"
+    )
+}
+
+/// 互斥提示页（3.0.3，3.0.4 修死路）：独立简单页面，不加载主
+/// UI、不下发业务数据。切换到浏览器模式走正常登录流程（已有
+/// token 直接切，无 token 先登录/首次注册拿 token 再切），不
+/// 绕过鉴权。死路修复：存量 token 若已被注销/淘汰，切换接口
+/// 回 401——此时清掉本地 token 并恢复登录表单（含首次注册
+/// 路径），用户重新登录后再切，不再卡在只有切换按钮的页面。
+const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为应用窗口模式</h1><p>请在 HapFQ 应用窗口中操作（托盘菜单「打开 HapFQ 页面」）。如需改用浏览器页面，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
+const $=id=>document.getElementById(id);
+async function switchMode(token){const r=await fetch('/api/page-mode/browser',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}
+function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到浏览器模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
+fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到浏览器模式';}).catch(()=>{});
+$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
+try{let r=await fetch('/api/account');let j=await r.json();
+if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
+r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
+localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
+function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到浏览器模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
+boot();
+</script></body></html>"#;
+
+/// 反向互斥提示页（3.0.4）：浏览器模式下残留应用窗口（带应用
+/// 标记）打开页面时只给此页，文案「当前为浏览器模式」；切换
+/// 回应用窗口模式同样走正常登录鉴权（含 401 清 token 恢复
+/// 登录表单），切后托盘显示窗口。浏览器来源不受影响，用户
+/// 永远能从浏览器进设置切换，不锁死。
+const BROWSER_NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为浏览器模式</h1><p>请在浏览器中操作 HapFQ（托盘菜单「打开 HapFQ 页面」会打开浏览器页面）。如需改回应用窗口，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
+const $=id=>document.getElementById(id);
+async function switchMode(token){const r=await fetch('/api/page-mode/window',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}
+function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到应用窗口模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
+fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到应用窗口模式';}).catch(()=>{});
+$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
+try{let r=await fetch('/api/account');let j=await r.json();
+if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
+r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
+localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
+function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到应用窗口模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
+boot();
+</script></body></html>"#;
+
+/// 切到浏览器模式（3.0.3 互斥提示页专用）：需登录 token（auth_mw
+/// 正常鉴权）；切后应用窗口收起（与设置页切浏览器同口径）。
+async fn post_page_mode_browser(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        st.setting.page_open_mode = "browser".into();
+        let _ = save_state(&st);
+    }
+    pend_window_hide(&app, false);
+    log(&app, "打开方式已切到浏览器（互斥提示页切换）：应用窗口将隐藏".into()).await;
+    ok(json!({}))
+}
+
+/// 切回应用窗口模式（3.0.4 反向互斥提示页专用）：需登录 token
+/// （auth_mw 正常鉴权）；切后托盘显示窗口（与设置页切回窗口
+/// 同口径：顺带打开托盘开关、置 show 待办、清隐藏类待办）。
+async fn post_page_mode_window(AxState(app): AxState<Shared>) -> Response {
+    {
+        let mut st = app.state.lock().await;
+        st.setting.page_open_mode = "window".into();
+        st.setting.tray_enabled = true;
+        let _ = save_state(&st);
+    }
+    app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    log(&app, "打开方式已切回应用窗口（反向互斥提示页切换）：应用窗口将显示".into()).await;
+    ok(json!({}))
+}
+
 fn is_public_path(path: &str) -> bool {
     matches!(
         path,
@@ -2369,6 +2464,32 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         }
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "托盘 token 无效"}))).into_response();
     }
+    // 严格互斥（3.0.3）：应用窗口模式下无应用标记的来源（浏览器）
+    // 只给提示页、API 拒绝（白名单见 page_notice_whitelisted）；
+    // 回退状态（窗口创建失败已回退浏览器）期间放行，不锁死。
+    let has_marker = hapfq_core::tray::has_app_marker(
+        req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
+        req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()),
+    );
+    let access = {
+        let st = app.state.lock().await;
+        hapfq_core::tray::page_access(&st.setting.page_open_mode, has_marker, app.window_fallback.load(std::sync::atomic::Ordering::SeqCst))
+    };
+    if access == hapfq_core::tray::PageAccess::Notice && !page_notice_whitelisted(&path) {
+        if path == "/" {
+            return ([(header::CACHE_CONTROL, "no-store")], Html(NOTICE_HTML)).into_response();
+        }
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为应用窗口模式，请在应用窗口操作", "code": "app-window-mode"}))).into_response();
+    }
+    // 对称互斥（3.0.4）：浏览器模式下带应用标记的来源（残留
+    // 应用窗口）只给反向提示页、API 拒绝（白名单同上）；真
+    // 浏览器来源无标记不受影响，用户永远能从浏览器切回。
+    if access == hapfq_core::tray::PageAccess::BrowserNotice && !page_notice_whitelisted(&path) {
+        if path == "/" {
+            return ([(header::CACHE_CONTROL, "no-store")], Html(BROWSER_NOTICE_HTML)).into_response();
+        }
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为浏览器模式，请在浏览器操作", "code": "browser-mode"}))).into_response();
+    }
     let public = is_public_path(&path);
     if public {
         return next.run(req).await;
@@ -2390,7 +2511,8 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
             Some(username) => {
                 let ip = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
                 let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                if hapfq_core::session::touch_session(&mut st.session_meta, &token_hash, &username, &ip, &ua, now_secs(), 300) {
+                let surface = hapfq_core::session::session_surface(Some(&ua), req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()));
+                if hapfq_core::session::touch_session(&mut st.session_meta, &token_hash, &username, &ip, &ua, surface, now_secs(), 300) {
                     let _ = save_state(&st);
                 }
                 true
@@ -2488,9 +2610,11 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     st.token_hashes.insert(new_hash.clone(), c.username.clone());
     st.token_order.retain(|k| k != &new_hash);
     st.token_order.push(new_hash.clone());
-    // 会话元数据（2.6.4）：记录 UA/IP/登录时间，供会话管理列表
+    // 会话元数据（2.6.4）：记录 UA/IP/登录时间，供会话管理列表；
+    // 来源面（3.0.4）：应用窗口标记命中记 window，会话列表显示「应用窗口」
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
-    hapfq_core::session::record_login(&mut st.session_meta, &new_hash, &c.username, &ip.to_string(), ua, now);
+    let surface = hapfq_core::session::session_surface(Some(ua), headers.get("x-hapfq-surface").and_then(|v| v.to_str().ok()));
+    hapfq_core::session::record_login(&mut st.session_meta, &new_hash, &c.username, &ip.to_string(), ua, surface, now);
     log(&app, format!("登录成功（来源 {ip}）")).await;
     // 只保留最近 20 个 token（按签发顺序淘汰最旧，避免无限增长）
     {
@@ -5565,7 +5689,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         })?;
         (cfg_path, core_path)
     };
-    // 先停旧核再起新核：否则新核 bind 20170 失败，而等待循环连上旧核误报成功，旧核成孤儿占着端口
+    // 先停旧核再起新核：否则新核 bind SOCKS 口失败，而等待循环连上旧核误报成功，旧核成孤儿占着端口
     if let Some(mut old) = app.core.lock().await.take() {
         old.stop().await;
     }
@@ -6449,6 +6573,14 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
         (st.ports.clone(), st.sys_proxy_on, st.sys_proxy_mode.clone())
     };
     let running = core_running(&app).await;
+    // 页面口变更预检（3.0.3）：新页面口被占则拒绝、不落盘（与现监听口相同则跳过）
+    let ui_changed = p.ui_port != old.ui_port;
+    if ui_changed {
+        let bind_port = app.bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(0);
+        if p.ui_port != bind_port && !port_free(p.ui_port) {
+            return fail(format!("页面端口 {} 已被其他程序占用，未保存。请换一个空闲端口。", p.ui_port));
+        }
+    }
     // 预检：核心在跑时现端口是自家核心占着的（重启会释放），跳过；其余新端口被占直接拒绝、不落盘
     let own = [old.socks5, old.http, old.http_with_pac];
     for (name, port) in [("SOCKS 端口", p.socks5), ("HTTP 端口", p.http), ("规则端口", p.http_with_pac)] {
@@ -6490,6 +6622,21 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
         }
     } else {
         log(&app, format!("ports changed: socks {} http {} rule {}", p.socks5, p.http, p.http_with_pac)).await;
+    }
+    // 页面口变更（3.0.3）：守护监听口随之迁移——重启守护后新守护
+    // 按新端口监听（恢复意图带核心/TUN/窗口状态）；HAPFQ_ADDR
+    // 环境覆盖时监听口以环境为准，页面口设置不生效、只落盘明示。
+    if ui_changed {
+        let env_override = std::env::var("HAPFQ_ADDR").map(|v| !v.trim().is_empty()).unwrap_or(false);
+        if env_override {
+            log(&app, format!("页面端口已保存为 {}，但 HAPFQ_ADDR 环境覆盖中，监听口仍以环境为准", p.ui_port)).await;
+            return ok(json!({"uiPort": p.ui_port, "uiPortRestarting": false, "uiPortEnvOverride": true}));
+        }
+        log(&app, format!("页面端口 {} -> {}，重启守护迁移监听口", old.ui_port, p.ui_port)).await;
+        match daemon_restart(&app).await {
+            Ok(()) => return ok(json!({"uiPort": p.ui_port, "uiPortRestarting": true})),
+            Err(e) => return fail(format!("页面端口已保存，但守护重启失败（{e}）：请手动重启守护使新页面口生效")),
+        }
     }
     get_ports(AxState(app)).await
 }
@@ -7413,6 +7560,28 @@ fn apply_preset(st: &mut State, mode: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// 重置分流规则为当前模式的出厂预设（纯状态迁移，便于单测）：重置针对当前
+/// 模式标签——预设模式恢复各自预设文本、模式不变、自定义存档不动；自定义
+/// 模式无预设，回出厂初始（白名单预设 + whitelist）并清自定义存档，之后点
+/// 「自定义」以默认文本为种子，不把改乱的旧规则带回来。gfwlist 有缓存域名
+/// 清单时由调用方传入清单生成的文本（与点 GFWList 预设按钮同口径），无缓存
+/// 用预设兜底文本。规则集订阅与进程规则不在此列。
+fn reset_rules_default(st: &mut State, gfwlist_cached: Option<String>) -> Result<String, String> {
+    let (mut text, mode) = preset_for_mode(&st.setting.pac_mode);
+    if mode == "gfwlist" {
+        if let Some(cached) = gfwlist_cached {
+            text = cached;
+        }
+    }
+    parse_rules(&text)?;
+    if pac_is_custom(&st.setting.pac_mode) {
+        st.custom_rules_text.clear();
+    }
+    st.rules_text = text.clone();
+    st.setting.pac_mode = mode.to_string();
+    Ok(text)
+}
+
 #[derive(Deserialize)]
 struct PresetBody {
     mode: String,
@@ -7450,6 +7619,23 @@ async fn put_rules_preset(AxState(app): AxState<Shared>, Json(b): Json<PresetBod
     log(&app, format!("分流模式切换为 {}", b.mode)).await;
     restart_if_running(&app).await;
     ok(json!({"rules": text, "mode": b.mode}))
+}
+
+async fn post_rules_reset_default(AxState(app): AxState<Shared>) -> Response {
+    let gfwlist_cached = gfwlist_cached_domains().map(|d| gfwlist_rules_text(&d));
+    let (text, mode) = {
+        let mut st = app.state.lock().await;
+        match reset_rules_default(&mut st, gfwlist_cached) {
+            Ok(t) => {
+                let _ = save_state(&st);
+                (t, st.setting.pac_mode.clone())
+            }
+            Err(e) => return fail(e),
+        }
+    };
+    log(&app, format!("分流规则已重置为 {mode} 默认预设")).await;
+    restart_if_running(&app).await;
+    ok(json!({"rules": text, "mode": mode}))
 }
 
 const GFWLIST_URL: &str = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt";
@@ -8843,7 +9029,14 @@ async fn daemon_restart(app: &Shared) -> Result<(), String> {
         // 先立停机标志防看护循环在退出前把托盘又拉起来）
         app2.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
         kill_tray(&app2).await;
-        spawn_daemon_restarter(&app2.bind_addr);
+        // 探活口用重启后的目标监听口：页面口刚变更时新守护绑新口，
+        // 按旧口探活会误判守护未起（HAPFQ_ADDR 覆盖时仍以实际绑口为准）
+        let probe_port = if std::env::var("HAPFQ_ADDR").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+            app2.bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(hapfq_core::setting::DEFAULT_UI_PORT)
+        } else {
+            app2.state.lock().await.ports.ui_port
+        };
+        spawn_daemon_restarter(&format!("127.0.0.1:{probe_port}"));
         std::process::exit(0);
     });
     Ok(())
@@ -9324,7 +9517,7 @@ fn win_restarter_script(port: u16, dir_s: &str, exe_s: &str) -> String {
 }
 
 fn spawn_daemon_restarter(bind_addr: &str) {
-    let port = bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(2017);
+    let port = bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(hapfq_core::setting::DEFAULT_UI_PORT);
     #[cfg(target_os = "windows")]
     {
         if let Ok(exe) = std::env::current_exe() {
@@ -9416,7 +9609,7 @@ async fn get_diagnostics(AxState(app): AxState<Shared>) -> Response {
     report.push_str(&format!("- 守护监听：{}（局域网访问管理页面：{}）\n", app.bind_addr, if bind_is_lan(&app.bind_addr) { "开" } else { "关" }));
     report.push_str(&format!("- 核心版本：Xray {xray_ver} / sing-box {sb_ver}\n"));
     report.push_str(&format!("- 本体最新版：{}（检查于 {}）\n", upd.latest.as_deref().unwrap_or("未查到"), upd.checked_at));
-    report.push_str(&format!("- 端口：SOCKS {} / HTTP {} / 规则 {} / 页面 2017\n", ports.socks5, ports.http, ports.http_with_pac));
+    report.push_str(&format!("- 端口：SOCKS {} / HTTP {} / 规则 {} / 页面 {}\n", ports.socks5, ports.http, ports.http_with_pac, ports.ui_port));
     report.push_str(&format!("- 核心运行：{}；当前连接：{}\n", if running { "运行中" } else { "未运行" }, connected));
     report.push_str(&format!("- TUN：开关 {} / 实际运行 {}\n", if tun_enabled { "开" } else { "关" }, if tun_running { "是" } else { "否" }));
     {
@@ -12307,7 +12500,7 @@ async fn kill_stale_tray(app: &Shared) {
 async fn spawn_tray(app: &Shared) -> std::io::Result<tokio::process::Child> {
     ensure_tray_token(app).await;
     let exe = std::env::current_exe()?;
-    let port = app.bind_addr.rsplit(':').next().unwrap_or("2017").to_string();
+    let port = app.bind_addr.rsplit(':').next().unwrap_or("1949").to_string();
     let mut cmd = tokio::process::Command::new(&exe);
     cmd.arg("tray")
         .env("HAPFQ_TRAY_ADDR", format!("127.0.0.1:{port}"))
@@ -12639,6 +12832,10 @@ struct WindowAckBody {
 async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<WindowAckBody>) -> Response {
     app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    if b.shown {
+        // 窗口成功显示：回退状态清除，互斥恢复（3.0.3）
+        app.window_fallback.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     if !b.shown {
         app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
         app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -12649,6 +12846,8 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
             log(&app, "打开方式为浏览器：显示窗口待办已改开浏览器".into()).await;
         } else {
             let reason = if b.reason.trim().is_empty() { "（托盘未带原因）".to_string() } else { b.reason.clone() };
+            // 回退状态置位：互斥期间浏览器放行，窗口成功显示后清除（3.0.3）
+            app.window_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
             log(&app, format!("应用窗口创建失败，已回退浏览器：{reason}")).await;
             set_core_notice(&app, hapfq_core::tray::window_create_failure_notice(cfg!(target_os = "windows")), "err").await;
         }
@@ -12667,8 +12866,9 @@ struct WindowVisibilityBody {
 async fn post_tray_window_visibility(AxState(app): AxState<Shared>, Json(b): Json<WindowVisibilityBody>) -> Response {
     app.window_visible.store(b.visible, std::sync::atomic::Ordering::SeqCst);
     if b.visible {
-        // 窗口已在显示：恢复待办使命完成，清掉防重复弹窗
+        // 窗口已在显示：恢复待办使命完成，清掉防重复弹窗；回退状态一并清除（3.0.3）
         app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.window_fallback.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     write_window_visible_meta(b.visible);
     ok(json!({"visible": b.visible}))
@@ -13016,6 +13216,8 @@ fn router(app: Shared) -> Router {
         .route("/api/connect", post(post_connect).delete(delete_connect))
         .route("/api/core", post(post_core).delete(delete_core))
         .route("/api/latency", get(get_latency))
+        .route("/api/page-mode/browser", post(post_page_mode_browser))
+        .route("/api/page-mode/window", post(post_page_mode_window))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/rules", get(get_rules).put(put_rules))
@@ -13024,6 +13226,7 @@ fn router(app: Shared) -> Router {
         .route("/api/processes", get(get_processes))
         .route("/api/nodes/dialer", axum::routing::put(put_node_dialer))
         .route("/api/rules/preset", axum::routing::put(put_rules_preset))
+        .route("/api/rules/reset-default", axum::routing::post(post_rules_reset_default))
         .route("/api/rules/gfwlist/update", post(post_gfwlist_update))
         .route("/api/geo/update", post(post_geo_update))
         .route("/api/geo/update/status", get(get_geo_update_status))
@@ -13165,7 +13368,9 @@ fn rescue_win() {
         println!("✗ 直连自检未通（百度返回 {code}）：检查网线/Wi-Fi，或重启电脑后再试");
     }
     // 5) 确守护在跑并打开页面
-    let ver = | | std::process::Command::new("curl.exe").args(["-s", "--max-time", "2", "http://127.0.0.1:2017/api/version"]).output()
+    let ui_port = hapfq_core::state::read_ui_port();
+    let ver_url = format!("http://127.0.0.1:{ui_port}/api/version");
+    let ver = | | std::process::Command::new("curl.exe").args(["-s", "--max-time", "2", &ver_url]).output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     if !ver().contains("\"version\"") {
         if let Ok(exe) = std::env::current_exe() {
@@ -13181,7 +13386,7 @@ fn rescue_win() {
     if ver().contains("\"version\"") {
         println!("✓ 守护已运行，正在打开页面…");
         let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", "http://127.0.0.1:2017"]);
+        cmd.args(["/C", "start", "", &format!("http://127.0.0.1:{ui_port}")]);
         hapfq_core::no_window(&mut cmd);
         let _ = cmd.status();
     } else {
@@ -13413,8 +13618,10 @@ fn rescue_unix() {
     }
     // 4) 确守护在跑：探活带 --noproxy '*'（环境代理变量不污染本机探测）；
     // plist 缺失先明说；bootstrap 报错打印真实 stderr 再 kickstart 兜底
+    let ui_port = hapfq_core::state::read_ui_port();
+    let ver_url = format!("http://127.0.0.1:{ui_port}/api/version");
     let ver = || -> String {
-        let out = run("curl", &["-s", "--noproxy", "*", "--max-time", "2", "http://127.0.0.1:2017/api/version"]);
+        let out = run("curl", &["-s", "--noproxy", "*", "--max-time", "2", &ver_url]);
         String::from_utf8_lossy(&out.stdout).to_string()
     };
     #[cfg(target_os = "macos")]
@@ -13461,9 +13668,9 @@ fn rescue_unix() {
             println!("✓ 守护已运行（v{version}），正在打开页面…");
             #[cfg(target_os = "macos")]
             {
-                let out = run("open", &["http://127.0.0.1:2017"]);
+                let out = run("open", &[&format!("http://127.0.0.1:{ui_port}")]);
                 if !out.status.success() {
-                    println!("· 页面自动打开失败，请手动在浏览器打开 http://127.0.0.1:2017");
+                    println!("· 页面自动打开失败，请手动在浏览器打开 http://127.0.0.1:{ui_port}");
                 }
             }
         }
@@ -13603,8 +13810,8 @@ fn json_bool_field(raw: &str, field: &str) -> Option<bool> {
 /// 登录自启仍走 run-hidden.vbs（只拉守护、不开页面）。
 fn open_page_cmd() {
     let state = load_state();
-    let (addr, _, _) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), state.setting.allow_lan_ui);
-    let port: u16 = addr.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(hapfq_core::setting::UI_PORT);
+    let (addr, _, _) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), state.setting.allow_lan_ui, state.ports.ui_port);
+    let port: u16 = addr.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(hapfq_core::setting::DEFAULT_UI_PORT);
     let probe = local_http(port, "GET", "/api/version", None);
     if open_plan(probe.as_deref()) == OpenPlan::DaemonDown {
         if let Ok(exe) = std::env::current_exe() {
@@ -13743,7 +13950,7 @@ async fn daemon_main() {
         return;
     }
     let mut initial_state = load_state();
-    let (addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui);
+    let (addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui, initial_state.ports.ui_port);
     // 先 bind 成功再做任何有副作用的事（启动对账会停残留 TUN/杀孤儿核心/关系统代理）：
     // bind 失败（端口被占等）直接退出，不误伤正在运行的另一守护实例与其核心
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -13819,6 +14026,7 @@ async fn daemon_main() {
         window_ack_at: std::sync::atomic::AtomicU64::new(0),
         window_ack_shown: std::sync::atomic::AtomicBool::new(false),
         window_visible: std::sync::atomic::AtomicBool::new(false),
+        window_fallback: std::sync::atomic::AtomicBool::new(false),
         restore_window_pending: std::sync::atomic::AtomicBool::new(false),
         hide_window_pending: std::sync::atomic::AtomicBool::new(false),
         open_browser_pending: std::sync::atomic::AtomicBool::new(false),
@@ -13873,8 +14081,8 @@ async fn daemon_main() {
         selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if let Some(e) = bind_err {
-        eprintln!("hapfq: {e}，已回退默认监听 127.0.0.1:2017");
-        log(&app, format!("{e}，已回退默认监听 127.0.0.1:2017（HAPFQ_ADDR 未生效）")).await;
+        eprintln!("hapfq: {e}，已回退默认监听 {addr}");
+        log(&app, format!("{e}，已回退默认监听 {addr}（HAPFQ_ADDR 未生效）")).await;
     }
     log(&app, format!("hapfq {VERSION} listening on {local_addr}, data {}", data_dir().display())).await;
     println!("hapfq {VERSION} listening on http://{local_addr}  data={}", data_dir().display());
@@ -14210,7 +14418,7 @@ mod tests {
         assert_eq!(super::parse_scutil_proxy(http_only).as_deref(), Some("http://proxy.local:8080"));
         assert_eq!(super::parse_scutil_proxy("HTTPEnable : 0\nSOCKSEnable : 0"), None);
         let ports = hapfq_core::setting::Ports::default();
-        assert!(super::is_hapfq_proxy_url("socks5h://127.0.0.1:20170", &ports));
+        assert!(super::is_hapfq_proxy_url("socks5h://127.0.0.1:19490", &ports));
         assert!(!super::is_hapfq_proxy_url("socks5h://127.0.0.1:7891", &ports));
     }
 
@@ -14902,6 +15110,50 @@ mod tests {
     }
 
     #[test]
+    fn page_notice_whitelist_and_notice_page() {
+        // 互斥白名单：提示页流程最小接口放行，业务接口拒绝
+        for p in ["/api/version", "/api/account", "/api/login", "/api/page-mode/browser", "/api/page-mode/window", "/favicon.ico"] {
+            assert!(super::page_notice_whitelisted(p), "{p} 须放行");
+        }
+        for p in ["/api/state", "/api/settings", "/api/ports", "/api/core", "/api/tray/status"] {
+            assert!(!super::page_notice_whitelisted(p), "{p} 不得放行");
+        }
+        // 提示页：文案 + 登录后切换（不绕过鉴权：切换接口带 Bearer）
+        assert!(super::NOTICE_HTML.contains("当前为应用窗口模式"));
+        assert!(super::NOTICE_HTML.contains("/api/page-mode/browser"));
+        assert!(super::NOTICE_HTML.contains("Bearer "));
+        assert!(super::NOTICE_HTML.contains("/api/login"));
+        // 死路修复（3.0.4）：切换回 401 须清本地 token 并恢复登录表单
+        // （showLoginForm 重建输入框+按钮并重新绑定登录/注册路径）
+        assert!(super::NOTICE_HTML.contains("r.status===401"), "切换须识别 401");
+        assert!(super::NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"), "401 须清 token");
+        assert!(super::NOTICE_HTML.contains("showLoginForm('登录已失效"), "401 须恢复登录表单并明示失效");
+        assert!(super::NOTICE_HTML.contains("注册并切换到浏览器模式"), "恢复的表单须含首次注册路径");
+        // 反向提示页（3.0.4 对称互斥）：浏览器模式文案 + 切回窗口接口 + 同款 401 恢复
+        assert!(super::BROWSER_NOTICE_HTML.contains("当前为浏览器模式"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("/api/page-mode/window"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("Bearer "));
+        assert!(super::BROWSER_NOTICE_HTML.contains("r.status===401"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"));
+        // 设置页页面口字段与保存带 uiPort
+        assert!(super::UI.contains("id=\"portUi\""));
+        assert!(super::UI.contains("uiPort"));
+    }
+
+    #[test]
+    fn rules_card_has_reset_default() {
+        // 分流规则卡「重置默认」按钮（真机需求 2026-12-21）：与保存并生效同行、
+        // 先弹自定义确认框（confirmDialog，非原生 confirm）、走 reset-default 接口
+        let card = super::UI.split("分流规则</h3>").nth(1).expect("须有分流规则卡");
+        let save_at = card.find("saveRules").expect("卡内须有保存按钮");
+        let reset_at = card.find("resetRulesDefault").expect("卡内须有重置默认按钮");
+        assert!(save_at < reset_at, "重置默认须排在保存并生效之后");
+        assert!(super::UI.contains("confirmDialog({key:'rules-reset-default'"), "重置须先弹自定义确认框");
+        assert!(super::UI.contains("api('rules/reset-default'"), "重置须走 reset-default 接口");
+        assert!(!super::UI.contains("confirm('"), "不得用原生 confirm");
+    }
+
+    #[test]
     fn lan_card_save_before_restart() {
         // 局域网访问卡按钮顺序与操作顺序一致（真机反馈 2026-12-19 红框）：
         // 先「保存并生效」后「立即重启守护」，保存按钮在卡片内排在重启按钮之前
@@ -14928,7 +15180,9 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packaging/windows/hapfq.iss");
         let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
-        assert_eq!(iss.matches("open-hidden.vbs").count(), 3, "open-hidden.vbs 须在 [Files] 1 处 + [Icons] 2 处");
+        // 3.0.3：「打开 HapFQ 页面」快捷方式也改走 open-hidden.vbs（页面口可设置，URL 快捷方式会指错口）
+        assert_eq!(iss.matches("open-hidden.vbs").count(), 4, "open-hidden.vbs 须在 [Files] 1 处 + [Icons] 3 处");
+        assert!(!iss.contains("http://127.0.0.1:2017"), "iss 不得再写死旧页面口 URL");
         assert!(iss.contains("run-hidden.vbs"), "登录自启仍须保留 run-hidden.vbs");
         // CI 须把新 vbs 拷进 ISCC 目录与便携包 stage，漏拷则 ISCC 报缺文件
         let yml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14953,24 +15207,24 @@ mod tests {
     #[test]
     fn win_sysproxy_commands_shape() {
         let ports = hapfq_core::setting::Ports::default();
-        // rule：ProxyServer=http=20172;https=20172 + ProxyOverride + ProxyEnable=1 + WinINet 刷新
+        // rule：ProxyServer=http=规则口;https=规则口 + ProxyOverride + ProxyEnable=1 + WinINet 刷新
         let rule = super::win_sysproxy_commands(&ports, true, "rule");
         assert_eq!(rule.len(), 4);
         assert_eq!(rule[0][0], "reg");
-        assert!(rule[0].contains(&"http=127.0.0.1:20172;https=127.0.0.1:20172".to_string()));
+        assert!(rule[0].contains(&"http=127.0.0.1:19492;https=127.0.0.1:19492".to_string()));
         assert!(rule[1].contains(&"ProxyOverride".to_string()));
         assert!(rule[2].contains(&"ProxyEnable".to_string()) && rule[2].contains(&"1".to_string()));
         assert_eq!(rule[3][0], "powershell");
         assert!(rule[3].iter().any(|a| a.contains("InternetSetOption")));
-        // global：socks=20170
+        // global：socks=默认 SOCKS 口
         let global = super::win_sysproxy_commands(&ports, true, "global");
-        assert!(global[0].contains(&"socks=127.0.0.1:20170".to_string()));
+        assert!(global[0].contains(&"socks=127.0.0.1:19490".to_string()));
         // off：只关 ProxyEnable + 刷新
         let off = super::win_sysproxy_commands(&ports, false, "rule");
         assert_eq!(off.len(), 2);
         assert!(off[0].contains(&"ProxyEnable".to_string()) && off[0].contains(&"0".to_string()));
         // 端口取 state.ports
-        let custom = hapfq_core::setting::Ports { socks5: 21070, http: 21071, http_with_pac: 21072, api: 0 };
+        let custom = hapfq_core::setting::Ports { socks5: 21070, http: 21071, http_with_pac: 21072, api: 0, ui_port: 1949 };
         let c = super::win_sysproxy_commands(&custom, true, "global");
         assert!(c[0].contains(&"socks=127.0.0.1:21070".to_string()));
     }
@@ -14979,31 +15233,31 @@ mod tests {
     fn win_proxy_parse_and_mode() {
         let ports = hapfq_core::setting::Ports::default();
         let en = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n";
-        let sv = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyServer    REG_SZ    http=127.0.0.1:20172;https=127.0.0.1:20172\r\n";
+        let sv = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyServer    REG_SZ    http=127.0.0.1:19492;https=127.0.0.1:19492\r\n";
         let (enabled, server) = super::parse_win_proxy(en, sv);
         assert!(enabled);
-        assert_eq!(server, "http=127.0.0.1:20172;https=127.0.0.1:20172");
+        assert_eq!(server, "http=127.0.0.1:19492;https=127.0.0.1:19492");
         assert_eq!(super::win_proxy_mode(enabled, &server, &ports), Some("rule"));
         // 别软件的代理（3067）不算 HapFQ
         assert_eq!(super::win_proxy_mode(true, "127.0.0.1:3067", &ports), None);
         // 未启用一律 None
-        assert_eq!(super::win_proxy_mode(false, "socks=127.0.0.1:20170", &ports), None);
-        assert_eq!(super::win_proxy_mode(true, "socks=127.0.0.1:20170", &ports), Some("global"));
+        assert_eq!(super::win_proxy_mode(false, "socks=127.0.0.1:19490", &ports), None);
+        assert_eq!(super::win_proxy_mode(true, "socks=127.0.0.1:19490", &ports), Some("global"));
     }
 
     #[test]
     fn sysproxy_commands_shape() {
         let ports = hapfq_core::setting::Ports::default();
         let services = vec!["Wi-Fi".to_string(), "Ethernet".to_string()];
-        // global：socks 指向 20170 并 on，web/secureweb off；每个服务 4 条
+        // global：socks 指向默认 SOCKS 口并 on，web/secureweb off；每个服务 4 条
         let on = super::sysproxy_commands(&services, &ports, true, "global");
         assert_eq!(on.len(), 8);
-        assert_eq!(on[0], vec!["networksetup", "-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "20170"]);
+        assert_eq!(on[0], vec!["networksetup", "-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "19490"]);
         assert_eq!(on[4][2], "Ethernet");
-        // rule：web/secureweb 指向规则口 20172 并 on，socks off；每个服务 5 条
+        // rule：web/secureweb 指向规则口并 on，socks off；每个服务 5 条
         let rule = super::sysproxy_commands(&services, &ports, true, "rule");
         assert_eq!(rule.len(), 10);
-        assert_eq!(rule[0], vec!["networksetup", "-setwebproxy", "Wi-Fi", "127.0.0.1", "20172"]);
+        assert_eq!(rule[0], vec!["networksetup", "-setwebproxy", "Wi-Fi", "127.0.0.1", "19492"]);
         assert_eq!(rule[2][1], "-setsecurewebproxy");
         assert_eq!(rule[4], vec!["networksetup", "-setsocksfirewallproxystate", "Wi-Fi", "off"]);
         // off：三者全 off
@@ -15011,7 +15265,7 @@ mod tests {
         assert_eq!(off.len(), 6);
         assert!(off.iter().all(|c| c[3] == "off"));
         // 端口取 state.ports，不写死
-        let custom = hapfq_core::setting::Ports { socks5: 21070, http: 21071, http_with_pac: 21072, api: 0 };
+        let custom = hapfq_core::setting::Ports { socks5: 21070, http: 21071, http_with_pac: 21072, api: 0, ui_port: 1949 };
         let c = super::sysproxy_commands(&services[..1], &custom, true, "rule");
         assert_eq!(c[0][4], "21072");
     }
@@ -15171,6 +15425,42 @@ mod tests {
         super::apply_preset(&mut st, "global").unwrap();
         super::apply_preset(&mut st, "rules").unwrap();
         assert_eq!(st.rules_text, seed);
+    }
+
+    #[test]
+    fn reset_rules_default_restores_current_mode_preset() {
+        // 预设模式：改乱文本后重置恢复该模式自己的出厂预设，模式不变、自定义存档不动
+        let mut st = super::State::default();
+        st.custom_rules_text = "# 我的自定义\ndefault -> proxy\n".into();
+        for mode in ["whitelist", "blacklist", "global"] {
+            super::apply_preset(&mut st, mode).unwrap();
+            st.rules_text = "default -> block\n".into();
+            let text = super::reset_rules_default(&mut st, None).unwrap();
+            assert_eq!(st.setting.pac_mode, mode, "{mode} 重置后模式不变");
+            assert_eq!(text, super::preset_rules(mode).unwrap());
+            assert_eq!(st.rules_text, text);
+            assert_eq!(st.custom_rules_text, "# 我的自定义\ndefault -> proxy\n", "{mode} 重置不动自定义存档");
+        }
+        // gfwlist：有缓存清单用清单文本，无缓存用预设兜底
+        super::apply_preset(&mut st, "gfwlist").unwrap();
+        st.rules_text = "default -> block\n".into();
+        let cached = super::gfwlist_rules_text(&["example.com".to_string()]);
+        let text = super::reset_rules_default(&mut st, Some(cached.clone())).unwrap();
+        assert_eq!(st.setting.pac_mode, "gfwlist");
+        assert_eq!(text, cached);
+        let text = super::reset_rules_default(&mut st, None).unwrap();
+        assert_eq!(text, super::preset_rules("gfwlist").unwrap());
+        // 自定义：回出厂初始（白名单预设 + whitelist），存档清空，
+        // 再点「自定义」以默认文本为种子，不带回改乱的旧规则
+        st.setting.pac_mode = "rules".into();
+        st.rules_text = "default -> block\n".into();
+        st.custom_rules_text = "default -> block\n".into();
+        let text = super::reset_rules_default(&mut st, None).unwrap();
+        assert_eq!(st.setting.pac_mode, "whitelist");
+        assert_eq!(text, super::preset_rules("whitelist").unwrap());
+        assert!(st.custom_rules_text.is_empty());
+        let back = super::apply_preset(&mut st, "rules").unwrap();
+        assert_eq!(back, text, "重置后切自定义应以默认文本为种子");
     }
 
     #[test]
@@ -15437,24 +15727,24 @@ mod tests {
     #[test]
     fn bind_addr_selection() {
         // 默认只监听本机；开局域网开关绑 0.0.0.0；环境变量优先且空串不算覆盖
-        assert_eq!(super::resolve_bind_addr(None, false).0, "127.0.0.1:2017");
-        assert_eq!(super::resolve_bind_addr(None, true).0, "0.0.0.0:2017");
-        assert_eq!(super::resolve_bind_addr(Some("127.0.0.1:9999"), true).0, "127.0.0.1:9999");
-        assert_eq!(super::resolve_bind_addr(Some("  "), false).0, "127.0.0.1:2017");
-        // HAPFQ_ADDR 不合法（无法解析/端口 0）：回退默认 127.0.0.1:2017 并报错误，不 panic
-        let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true);
+        assert_eq!(super::resolve_bind_addr(None, false, 1949).0, "127.0.0.1:1949");
+        assert_eq!(super::resolve_bind_addr(None, true, 1949).0, "0.0.0.0:1949");
+        assert_eq!(super::resolve_bind_addr(Some("127.0.0.1:9999"), true, 1949).0, "127.0.0.1:9999");
+        assert_eq!(super::resolve_bind_addr(Some("  "), false, 2017).0, "127.0.0.1:2017");
+        // HAPFQ_ADDR 不合法（无法解析/端口 0）：回退存档页面口并报错误，不 panic
+        let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true, 2017);
         assert_eq!(a, "127.0.0.1:2017");
         assert!(!ov);
         assert!(err.is_some());
-        let (a, ov, err) = super::resolve_bind_addr(Some("127.0.0.1:0"), false);
+        let (a, ov, err) = super::resolve_bind_addr(Some("127.0.0.1:0"), false, 2017);
         assert_eq!(a, "127.0.0.1:2017");
         assert!(!ov);
         assert!(err.is_some());
-        let (a, ov, err) = super::resolve_bind_addr(Some("0.0.0.0:9999"), false);
+        let (a, ov, err) = super::resolve_bind_addr(Some("0.0.0.0:9999"), false, 1949);
         assert_eq!(a, "0.0.0.0:9999");
         assert!(ov);
         assert!(err.is_none());
-        let (a, ov, _) = super::resolve_bind_addr(None, true);
+        let (a, ov, _) = super::resolve_bind_addr(None, true, 2017);
         assert_eq!(a, "0.0.0.0:2017");
         assert!(!ov);
         assert!(!super::bind_is_lan("127.0.0.1:2017"));

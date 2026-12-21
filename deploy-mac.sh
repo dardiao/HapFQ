@@ -94,8 +94,10 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo "== 6/6 健康检查 =="
 sleep 2
-curl -s "http://127.0.0.1:2017/api/version" || { echo "服务没起来，看日志: $DATA/daemon.log"; exit 1; }
+PORT=1949
+curl -sf "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 || PORT=2017
+curl -s "http://127.0.0.1:$PORT/api/version" || { echo "服务没起来，看日志: $DATA/daemon.log"; exit 1; }
 echo ""
-echo "部署完成。正在打开 HapFQ 页面 http://127.0.0.1:2017 （数据在 $DATA，升级不丢）。"
-open "http://127.0.0.1:2017"
+echo "部署完成。正在打开 HapFQ 页面 http://127.0.0.1:$PORT （数据在 $DATA，升级不丢；已有安装保持原页面口）。"
+open "http://127.0.0.1:$PORT"
 echo "停止服务: launchctl bootout gui/$(id -u)/com.hapfq"

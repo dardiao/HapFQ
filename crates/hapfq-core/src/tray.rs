@@ -562,6 +562,45 @@ pub fn open_entry_uses_window(mode: &str) -> bool {
     normalized_page_open_mode(mode) == "window"
 }
 
+/// 应用窗口专属标记（3.0.3 严格互斥）：wry 建窗时以 with_user_agent
+/// 注入（主文档与子资源请求都带，浏览器没有）；页面 JS 的 API
+/// 请求另带 X-HapFQ-Surface: window 头（window.ipc 存在时才带，
+/// rc.4 起）。两者任一命中即视为应用窗口来源。
+pub const APP_WINDOW_UA_MARKER: &str = "HapFQAppWindow/1";
+pub const APP_WINDOW_USER_AGENT: &str = "Mozilla/5.0 (compatible; HapFQAppWindow/1)";
+
+pub fn has_app_marker(user_agent: Option<&str>, surface_header: Option<&str>) -> bool {
+    user_agent.map(|ua| ua.contains(APP_WINDOW_UA_MARKER)).unwrap_or(false) || surface_header == Some("window")
+}
+
+/// 页面访问判定（3.0.3 严格互斥，3.0.4 双向对称）：应用窗口
+/// 模式下无标记来源（浏览器）只给提示页；回退状态（应用窗口
+/// 创建失败已回退浏览器）期间浏览器放行，不能把人锁死。
+/// 浏览器模式下带应用标记的来源（残留未收起的应用窗口）同样
+/// 只给反向提示页、API 拒绝——托盘在浏览器模式本就不开窗口、
+/// 切浏览器时窗口收起，残留窗口若仍可见不得继续可用；
+/// 浏览器来源（无标记）一律放行，用户永远能从浏览器进设置
+/// 切回，不存在锁死路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAccess {
+    Allow,
+    /// 应用窗口模式 + 浏览器来源：给「当前为应用窗口模式」提示页
+    Notice,
+    /// 浏览器模式 + 应用窗口来源：给「当前为浏览器模式」提示页
+    BrowserNotice,
+}
+
+pub fn page_access(mode: &str, has_app_marker: bool, fallback_active: bool) -> PageAccess {
+    if normalized_page_open_mode(mode) != "window" {
+        return if has_app_marker { PageAccess::BrowserNotice } else { PageAccess::Allow };
+    }
+    if has_app_marker || fallback_active {
+        PageAccess::Allow
+    } else {
+        PageAccess::Notice
+    }
+}
+
 /// 更新/重启接管后是否恢复显示应用窗口（纯判定，3.0.0-rc.1）：
 /// 更新前窗口可见、托盘开着、打开方式为应用窗口、且没有更新的
 /// show_window 待办在途时才置恢复待办，防与桌面入口待办重复弹窗。
@@ -1789,6 +1828,30 @@ mod tests {
         assert_eq!(WindowRaiseSource::Tray.as_str(), "tray");
         assert_eq!(WindowRaiseSource::App.as_str(), "app");
         assert_eq!(WindowRaiseSource::Restore.as_str(), "restore");
+    }
+
+    #[test]
+    fn page_access_matrix() {
+        // 浏览器模式（3.0.4 对称互斥）：无标记（真浏览器）一律放行；
+        // 带标记（残留应用窗口）给反向提示页，回退标记不影响此判定
+        for fb in [true, false] {
+            assert_eq!(page_access("browser", false, fb), PageAccess::Allow);
+            assert_eq!(page_access("browser", true, fb), PageAccess::BrowserNotice);
+        }
+        // 应用窗口模式：有标记放行、无标记提示、回退期间无标记也放行
+        assert_eq!(page_access("window", true, false), PageAccess::Allow);
+        assert_eq!(page_access("window", true, true), PageAccess::Allow);
+        assert_eq!(page_access("window", false, true), PageAccess::Allow);
+        assert_eq!(page_access("window", false, false), PageAccess::Notice);
+        // 空/非法模式归一为应用窗口
+        assert_eq!(page_access("", false, false), PageAccess::Notice);
+        assert_eq!(page_access("bogus", true, false), PageAccess::Allow);
+        // 标记识别：UA 后缀或 Surface 头任一命中
+        assert!(has_app_marker(Some("Mozilla/5.0 HapFQAppWindow/1"), None));
+        assert!(has_app_marker(Some("Mozilla/5.0"), Some("window")));
+        assert!(!has_app_marker(Some("Mozilla/5.0"), None));
+        assert!(!has_app_marker(None, Some("browser")));
+        assert!(!has_app_marker(None, None));
     }
 
     #[test]

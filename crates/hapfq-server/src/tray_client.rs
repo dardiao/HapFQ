@@ -20,12 +20,13 @@ pub fn run() {
 }
 
 /// 守护地址：守护 spawn 时经 HAPFQ_TRAY_ADDR 传入（回环 + 实际端口）；
-/// 手动运行 `hapfq tray` 时缺省 127.0.0.1:2017。
+/// 手动运行 `hapfq tray` 时读存档页面口（3.0.3：用户改过页面口也
+/// 连得上；旧存档回退 2017、无存档 1949）。
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn daemon_base() -> String {
     match std::env::var("HAPFQ_TRAY_ADDR") {
         Ok(a) if !a.trim().is_empty() => format!("http://{}", a.trim()),
-        _ => "http://127.0.0.1:2017".to_string(),
+        _ => format!("http://127.0.0.1:{}", hapfq_core::state::read_ui_port()),
     }
 }
 

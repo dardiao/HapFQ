@@ -21,16 +21,20 @@ function Write-LaunchLog($msg) {
 
 function Get-DaemonVersion {
   # curl.exe 优先并绕系统代理（安装期系统代理可能指向死端口）；无 curl 回退 Invoke-WebRequest
+  # 页面口：新装 1949、已有安装保持原口（2017 或设置值），双口探活
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-  if ($curl) {
-    $out = & curl.exe --noproxy '*' -s --max-time 2 'http://127.0.0.1:2017/api/version' 2>$null
-    if ($out) { return ($out -join '') }
-    return $null
+  foreach ($port in @(1949, 2017)) {
+    if ($curl) {
+      $out = & curl.exe --noproxy '*' -s --max-time 2 "http://127.0.0.1:$port/api/version" 2>$null
+      if ($out) { return ($out -join '') }
+    } else {
+      try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/version" -UseBasicParsing -TimeoutSec 2
+        return $r.Content
+      } catch {}
+    }
   }
-  try {
-    $r = Invoke-WebRequest -Uri 'http://127.0.0.1:2017/api/version' -UseBasicParsing -TimeoutSec 2
-    return $r.Content
-  } catch { return $null }
+  return $null
 }
 
 function Invoke-DaemonTrigger {
