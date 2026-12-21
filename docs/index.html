@@ -162,7 +162,7 @@
         <a class="btn btn-primary" href="https://github.com/dardiao/HapFQ/releases/latest">下载最新版</a>
       </div>
       <p class="meta">不确定是哪种 Mac？打开苹果菜单 ›「关于本机」：写「芯片」的是 Apple Silicon，写「处理器」的是 Intel。</p>
-      <p class="meta">安装包未签名：双击被拦时，右键点安装包选「打开」即可。安装脚本会自动停 TUN、拉起守护并打开页面。</p>
+      <p class="meta">安装包未签名：双击被拦时，右键点安装包选「打开」即可。仍打不开时，在终端执行 <code>xattr -d com.apple.quarantine ~/Downloads/HapFQ-*-macos-*.pkg</code> 后再双击。安装脚本会自动停 TUN、拉起守护并打开页面。</p>
     </div>
     <div class="card" data-plat="win">
       <h3>Windows <span class="chip on your-os" style="display:none">你的系统</span></h3>
