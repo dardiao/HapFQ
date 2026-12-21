@@ -46,9 +46,10 @@ objc2-foundation = "0.3"
 # rc.2 原生剪贴板粘贴（Windows CF_UNICODETEXT 读取）：windows-sys
 # 0.45 已在依赖树内（经 tao/tray-icon），直接依赖零新增包；
 # rc.8 标题栏透明小图标另需 WindowsAndMessaging（WM_SETICON/
-# CreateIconIndirect）与 Gdi（CreateBitmap），同为零新增包
+# CreateIconIndirect）与 Gdi（CreateBitmap），同为零新增包；
+# 3.0.1 窗口强带前另需 System_Threading（AttachThreadInput）
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.45", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.45", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
 
 [build-dependencies]
 winresource = "0.1"

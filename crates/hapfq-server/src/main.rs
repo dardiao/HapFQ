@@ -12543,6 +12543,7 @@ async fn tray_status_value(app: &Shared) -> Value {
         open_mode: hapfq_core::tray::normalized_page_open_mode(&app.state.lock().await.setting.page_open_mode).to_string(),
         hide_window: false,
         open_browser: false,
+        restore_window: false,
     };
     serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
 }
@@ -12585,6 +12586,9 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
         obj.insert("showWindow".into(), json!(fresh || restore_action == hapfq_core::tray::WindowAction::Show));
         obj.insert("hideWindow".into(), json!(hide || restore_action == hapfq_core::tray::WindowAction::HideOnly));
         obj.insert("openBrowser".into(), json!(open_browser));
+        // 本轮显示来自接管恢复时标 restoreWindow（3.0.1）：托盘
+        // 带前日志来源据此标 restore，与桌面入口/.app 的 app 区分
+        obj.insert("restoreWindow".into(), json!(restore_action == hapfq_core::tray::WindowAction::Show));
     }
     ok(v)
 }

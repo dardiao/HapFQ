@@ -467,23 +467,54 @@ impl AppWindow {
             self.window.set_minimized(false);
         }
         self.window.set_visible(true);
-        // macOS 抢前台（3.0.0-rc.6）：进程全程 Accessory（裸
-        // 二进制切 Regular 会在 Dock 出通用 exec 图标），靠
-        // activateIgnoringOtherApps 把窗口带到前台并成为当前
-        // 应用（菜单栏 HapFQ 菜单照常出现）；顺带重申
-        // activationPolicy=accessory（原始值 1）防任何路径
-        // 把策略切回 Regular
+        self.raise_to_front();
+        self.visible = true;
+    }
+
+    /// 已可见窗口强制带前（3.0.1）：窗口开着但被其他应用埋住
+    /// （或最小化）时，打开页面走此路径——取消最小化后强带前，
+    /// 不得因「已可见」短路。判定见核心纯函数
+    /// hapfq_core::tray::window_open_action（Visible→Raise）。
+    pub fn raise(&mut self) {
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
+        }
+        self.raise_to_front();
+        self.visible = true;
+    }
+
+    /// 强带前（3.0.1）：show 与 raise 共用。macOS：进程全程
+    /// Accessory（裸二进制切 Regular 会在 Dock 出通用 exec
+    /// 图标，rc.6 定版），靠 activateIgnoringOtherApps 激活
+    /// 应用，再对 NSWindow orderFrontRegardless +
+    /// makeKeyAndOrderFront 把窗口带到最前并获焦——3.0.0 只
+    /// 激活应用 + tao set_focus，被其他程序埋住的窗口带不
+    /// 回来（真机 2026-12-21：开多个程序后窗口沉底、Cmd+Tab
+    /// 也找不到，Accessory 应用本就不进 Cmd+Tab，托盘打开
+    /// 页面是唯一找回入口）；顺带重申 activationPolicy=
+    /// accessory（原始值 1）防任何路径把策略切回 Regular。
+    /// Windows：AttachThreadInput 兜底 SetForegroundWindow
+    /// （同路径核对：tao set_focus 对已被埋住的窗口同样不
+    /// 保证抢前台）。
+    fn raise_to_front(&mut self) {
         #[cfg(target_os = "macos")]
         {
+            use tao::platform::macos::WindowExtMacOS;
             if let Some(mtm) = objc2::MainThreadMarker::new() {
                 let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
                 let _: () = unsafe { objc2::msg_send![&*app, setActivationPolicy: 1isize] };
                 let _: () = unsafe { objc2::msg_send![&*app, activateIgnoringOtherApps: true] };
             }
+            let ns_win = self.window.ns_window() as *mut objc2::runtime::AnyObject;
+            if !ns_win.is_null() {
+                let _: () = unsafe { objc2::msg_send![&*ns_win, orderFrontRegardless] };
+                let _: () = unsafe { objc2::msg_send![&*ns_win, makeKeyAndOrderFront: std::ptr::null_mut::<objc2::runtime::AnyObject>()] };
+            }
         }
+        #[cfg(target_os = "windows")]
+        raise_foreground_windows(&self.window);
         self.window.set_focus();
         let _ = self.webview.focus();
-        self.visible = true;
     }
 
     pub fn hide(&mut self) {
@@ -699,6 +730,39 @@ fn read_native_clipboard_text() -> Option<String> {
 /// （左上角点击/Alt+Space）随图标隐藏，调用方日志注明。
 /// 任务栏/Alt-Tab 图标专项：显式 WM_SETICON ICON_BIG 与
 /// ICON_SMALL 设 exe 资源 FQ 图标（winresource 内嵌 ID 1），
+/// Windows 强带前（3.0.1）：已可见窗口被埋住时 tao set_focus
+/// 不保证抢前台（前台锁定），AttachThreadInput 把当前线程
+/// 输入队列临时并入前台线程后 SetForegroundWindow +
+/// BringWindowToTop，用完立即分离；最小化先 SW_RESTORE。
+/// 任一步失败不阻塞（set_focus 仍在后面兜底）。
+#[cfg(target_os = "windows")]
+fn raise_foreground_windows(window: &Window) {
+    use tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let hwnd = window.hwnd() as HWND;
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg != 0 { GetWindowThreadProcessId(fg, std::ptr::null_mut()) } else { 0 };
+        let cur_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != cur_thread && AttachThreadInput(cur_thread, fg_thread, 1) != 0;
+        let _ = SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_thread, fg_thread, 0);
+        }
+    }
+}
+
 /// 不依赖 shell 回退链（rc.8 任务栏全黑即回退取到黑小图标）。
 /// 样式设置失败时备选：正确构造的透明小图标（32bpp DIB
 /// alpha=0 + AND 掩码全 1）挂 ICON_SMALL，ICON_BIG 仍设 FQ。

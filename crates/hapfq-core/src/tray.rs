@@ -533,6 +533,12 @@ pub struct TrayStatus {
     /// 从应用窗口切到浏览器模式保存后让用户落到浏览器页面）。
     #[serde(default)]
     pub open_browser: bool,
+    /// 本轮 show_window 来自更新/重启接管恢复（3.0.1）：守护把
+    /// 恢复待办并入 show_window 交付时同步置位，托盘据此把带前
+    /// 日志来源标 restore（与桌面入口/.app 的 app 区分）；旧守护
+    /// 快照无此字段时默认 false。
+    #[serde(default)]
+    pub restore_window: bool,
 }
 
 fn default_page_open_mode() -> String {
@@ -677,6 +683,54 @@ pub fn window_visibility_action(mode: &str, presence: WindowPresence, trigger: W
             } else {
                 WindowAction::None
             }
+        }
+    }
+}
+
+/// 打开页面时对应用窗口的动作（纯函数，3.0.1）：窗口状态 →
+/// 建窗/显示/带前。已可见（含被其他应用埋住、最小化）必须走
+/// Raise 强制带前——3.0.0 真机：窗口开着被多个程序埋住后托盘
+/// 「打开 HapFQ 页面」带不回来（Accessory 应用不进 Cmd+Tab，
+/// 托盘是唯一找回入口），已可见不得短路跳过带前。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowOpenAction {
+    /// 窗口未创建：懒创建后显示并带前
+    Create,
+    /// 窗口已创建但隐藏：显示并带前
+    Show,
+    /// 窗口已可见：强制带前（激活应用 + 窗口置前获焦）
+    Raise,
+}
+
+/// 打开页面动作决策（纯函数，3.0.1）：见 WindowOpenAction。
+pub fn window_open_action(presence: WindowPresence) -> WindowOpenAction {
+    match presence {
+        WindowPresence::NotCreated => WindowOpenAction::Create,
+        WindowPresence::Hidden => WindowOpenAction::Show,
+        WindowPresence::Visible => WindowOpenAction::Raise,
+    }
+}
+
+/// 带前动作来源（3.0.1）：托盘日志 `window raised src=…` 用，
+/// 真机核对三条打开路径（托盘菜单/桌面入口与 .app/接管恢复）
+/// 是否都走了强带前。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowRaiseSource {
+    /// 托盘菜单「打开 HapFQ 页面」
+    Tray,
+    /// 桌面入口 / HapFQ.app（经守护 show 待办）
+    App,
+    /// 更新/重启接管恢复（经守护恢复待办）
+    Restore,
+}
+
+impl WindowRaiseSource {
+    /// 日志来源标识（纯函数）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WindowRaiseSource::Tray => "tray",
+            WindowRaiseSource::App => "app",
+            WindowRaiseSource::Restore => "restore",
         }
     }
 }
@@ -1442,6 +1496,7 @@ mod tests {
             open_mode: "window".into(),
             hide_window: false,
             open_browser: false,
+            restore_window: false,
         }
     }
 
@@ -1719,6 +1774,21 @@ mod tests {
         assert!(window_evidence_newer(true, 200, false, 100));
         assert!(window_evidence_newer(true, 100, false, 0));
         assert!(!window_evidence_newer(false, 100, true, 100));
+    }
+
+    #[test]
+    fn window_open_action_matrix() {
+        use WindowOpenAction::*;
+        use WindowPresence::*;
+        // 3.0.1 埋底带前：已可见（含被埋住/最小化）必须 Raise
+        // 强制带前，不得短路；隐藏走 Show；未创建走 Create
+        assert_eq!(window_open_action(Visible), Raise);
+        assert_eq!(window_open_action(Hidden), Show);
+        assert_eq!(window_open_action(NotCreated), Create);
+        // 带前日志来源标识三条打开路径齐全
+        assert_eq!(WindowRaiseSource::Tray.as_str(), "tray");
+        assert_eq!(WindowRaiseSource::App.as_str(), "app");
+        assert_eq!(WindowRaiseSource::Restore.as_str(), "restore");
     }
 
     #[test]

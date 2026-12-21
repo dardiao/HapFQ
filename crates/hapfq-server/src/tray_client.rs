@@ -684,9 +684,15 @@ mod imp {
 
     /// 显示应用窗口（3.0.0-alpha）：首次懒创建（失败回退浏览器并回报
     /// 确认失败），之后显示并聚焦；成功回报确认，桌面入口凭确认
-    /// 决定是否自己回退浏览器。
-    fn show_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>) {
-        if win.is_none() {
+    /// 决定是否自己回退浏览器。3.0.1：按窗口状态分派
+    /// Create/Show/Raise（判定见核心纯函数 window_open_action）——
+    /// 已可见（含被其他应用埋住、最小化）走 Raise 强制带前，
+    /// 不得短路；三条打开路径（托盘/桌面入口与 .app/接管恢复）
+    /// 统一强带前，日志 `window raised src=…` 留痕核对。
+    fn show_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, source: hapfq_core::tray::WindowRaiseSource) {
+        use hapfq_core::tray::WindowOpenAction;
+        let action = hapfq_core::tray::window_open_action(window_presence(win));
+        if action == WindowOpenAction::Create {
             match crate::app_window::AppWindow::create(target, &daemon_base(), &data_dir()) {
                 Ok(w) => {
                     log_window("created");
@@ -702,12 +708,16 @@ mod imp {
             }
         }
         // 保持 Accessory 显示（rc.6）：切 Regular 会让裸二进制
-        // 进程在 Dock 出通用 exec 图标；抢前台由 show() 内
-        // activateIgnoringOtherApps 完成
+        // 进程在 Dock 出通用 exec 图标；强带前由 show()/raise()
+        // 内 activateIgnoringOtherApps + NSWindow 置前完成
         set_activation(target, false);
         if let Some(w) = win {
-            w.show();
+            match action {
+                WindowOpenAction::Raise => w.raise(),
+                _ => w.show(),
+            }
         }
+        log_window(&format!("raised src={} action={action:?}", source.as_str()));
         let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
         let _ = cmd_tx.send(Cmd::WindowVisibility(true));
     }
@@ -738,11 +748,11 @@ mod imp {
     /// 证据），不与浏览器页面双开。ack_shown 为 Some 时动作后
     /// 回窗口确认（show 待办在途时桌面入口凭确认收尾）；Show
     /// 的确认由 show_app_window 内部回（创建失败回退浏览器）。
-    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, ack_shown: Option<bool>) {
+    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, ack_shown: Option<bool>, source: hapfq_core::tray::WindowRaiseSource) {
         use hapfq_core::tray::WindowAction;
         match action {
             WindowAction::Show => {
-                show_app_window(target, win, cmd_tx);
+                show_app_window(target, win, cmd_tx, source);
             }
             WindowAction::HideAndOpenBrowser | WindowAction::OpenBrowser => {
                 log_window(&format!("hide-open-browser action={action:?}"));
@@ -875,7 +885,7 @@ mod imp {
                 None => None,
             };
             if let Some(action) = tick_action {
-                execute_window_action(target, &mut app_win, &cmd_tx, action, None);
+                execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::App);
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -924,7 +934,7 @@ mod imp {
                     let open_mode = hapfq_core::state::read_page_open_mode();
                     let action = hapfq_core::tray::window_visibility_action(&open_mode, window_presence(&app_win), hapfq_core::tray::WindowTrigger::TrayOpenPage);
                     log_window(&format!("tray-open mode={} action={action:?}", hapfq_core::tray::normalized_page_open_mode(&open_mode)));
-                    execute_window_action(target, &mut app_win, &cmd_tx, action, None);
+                    execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::Tray);
                     if action == hapfq_core::tray::WindowAction::Show {
                         let _ = cmd_tx.send(Cmd::ShowWindow);
                     }
@@ -1028,9 +1038,12 @@ mod imp {
                     let (show_p, hide_p, open_p) = (st.show_window, st.hide_window, st.open_browser);
                     if show_p || hide_p || open_p {
                         let action = hapfq_core::tray::snapshot_window_action(&st.open_mode, window_presence(&app_win), show_p, hide_p, open_p);
-                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} open_browser={open_p} mode={}", hapfq_core::tray::normalized_page_open_mode(&st.open_mode)));
+                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} open_browser={open_p} restore={} mode={}", st.restore_window, hapfq_core::tray::normalized_page_open_mode(&st.open_mode)));
                         let ack = if show_p && action != hapfq_core::tray::WindowAction::Show { Some(false) } else { None };
-                        execute_window_action(target, &mut app_win, &cmd_tx, action, ack);
+                        // 带前来源（3.0.1）：本轮显示来自接管恢复标
+                        // restore，桌面入口/.app 的 show 待办标 app
+                        let source = if st.restore_window { hapfq_core::tray::WindowRaiseSource::Restore } else { hapfq_core::tray::WindowRaiseSource::App };
+                        execute_window_action(target, &mut app_win, &cmd_tx, action, ack, source);
                     }
                 }
                 // 原地更新：Live 用新快照；Stale 用上一份好状态 + 同步中
