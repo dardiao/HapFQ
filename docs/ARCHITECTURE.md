@@ -21,7 +21,7 @@ HapFQ 是 macOS 上的代理客户端管理面：守护服务 + 内嵌 Web UI + 
 ## 数据流
 
 导入（链接/订阅 → Node → State → SQLite）→ 启动（State + 规则 → 配置 JSON → 拉起核心）→
-流量（20170/20171/20172 入站；TUN 模式下 sing-box 捕获全机流量，链式经本地 SOCKS 进 Xray）。
+流量（SOCKS/HTTP/规则口入站，端口取设置，新装默认 19490/19491/19492；TUN 模式下 sing-box 捕获全机流量，链式经本地 SOCKS 进 Xray）。
 
 节点定位统一用 locator 字符串（`server:N`、`sub:M:N`、`auto:sub:N`、`auto:grp:N`，N 从 1 起），
 订阅更新后按节点身份重新定位连接。

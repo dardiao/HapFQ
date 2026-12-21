@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HapFQ — a cross-platform proxy daemon written in Rust</title>
+<meta name="description" content="HapFQ is a cross-platform proxy daemon written in Rust: tray-resident, app window, TUN and routing rules in one daemon. macOS and Windows, MIT licensed.">
+<link rel="icon" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav><div class="wrap nav-in">
+  <a class="brand" href="en.html"><img src="assets/icon-256.png" alt="HapFQ icon">HapFQ</a>
+  <div class="nav-links">
+    <a href="#features">Features</a><a href="#rules">Rules</a><a href="#download">Download</a>
+    <a href="https://github.com/dardiao/HapFQ">GitHub</a><a href="index.html">中文</a>
+  </div>
+  <button class="theme-btn" id="themeBtn" type="button">Dark / Light</button>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <div class="kicker">Open source · MIT · Free</div>
+  <h1>A cross-platform proxy daemon in Rust:<br>tray, app window, TUN and rules — one daemon</h1>
+  <p class="lead">HapFQ is a tray-resident proxy daemon. Nodes, speed tests, TUN, routing rules and online updates are all managed in one app window — no pile of tools, no config files to memorize.</p>
+  <div class="badges">
+    <span class="badge"><b>macOS</b> Apple Silicon / Intel</span>
+    <span class="badge"><b>Windows</b> x64</span>
+    <span class="badge">Cores <b>Xray / sing-box</b></span>
+  </div>
+  <div class="cta">
+    <a class="btn btn-primary" href="#download">Download HapFQ</a>
+    <a class="btn btn-ghost" href="https://github.com/dardiao/HapFQ/releases">All releases</a>
+  </div>
+  <div class="hero-note">Current release 3.0.x · default UI at <code>http://127.0.0.1:1949</code></div>
+
+  <div class="mock" role="img" aria-label="HapFQ app window illustration: node list and core switch">
+    <div class="mock-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="title">HapFQ</span></div>
+    <div class="mock-body">
+      <div class="mock-head"><img src="assets/icon-256.png" alt=""><b>HapFQ</b><span class="ver">v3.0.x</span><span class="pill ok">Core running</span><span class="toggle"></span></div>
+      <div class="tabs"><span class="on">Nodes</span><span>Rules</span><span>Connections</span><span>Settings</span><span>Update</span></div>
+      <div class="node"><span class="nm">Example node A</span><span class="tag">VLESS</span><span class="tag">Connected</span><span class="ms">86 ms</span></div>
+      <div class="node"><span class="nm">Example node B</span><span class="tag">Trojan</span><span class="ms">142 ms</span></div>
+      <div class="node"><span class="nm">Example node C</span><span class="tag">Hysteria2</span><span class="ms">210 ms</span></div>
+    </div>
+  </div>
+  <div class="fig-note">Illustration; the actual UI may differ slightly</div>
+</div></header>
+
+<section><div class="wrap">
+  <ol class="mini">
+    <li><span class="n">1</span><div><b>An app window, not a browser tab</b><p>The UI lives in a system-WebView app window opened from the tray. Size and position are remembered; when buried under other apps, one tray click brings it back to front.</p></div></li>
+    <li><span class="n">2</span><div><b>TUN and system proxy, one click apart</b><p>Switch between TUN and system-proxy modes from the tray. After daemon restarts and update installs, TUN restores itself to its previous state.</p></div></li>
+    <li><span class="n">3</span><div><b>Real-traffic speed tests</b><p>Speed tests use real requests; results drive node ordering and hiding. leastPing keeps probing the fastest candidates, and the connected node is never hidden by mistake.</p></div></li>
+    <li><span class="n">4</span><div><b>Download first, install on confirm</b><p>Updates download in the background with SHA-256 verification while core and TUN keep running. Installation starts only after you confirm, and state is restored afterwards.</p></div></li>
+  </ol>
+</div></section>
+
+<section id="features"><div class="wrap">
+  <div class="eyebrow">Why HapFQ</div>
+  <h2>One daemon for your whole proxy routine</h2>
+  <div class="grid3">
+    <div class="card"><h3>Rust daemon, light and resident</h3><p>The daemon itself is Rust and lives in the tray; protocol cores run as Xray and sing-box subprocesses while the daemon handles scheduling, rules and UI.</p></div>
+    <div class="card"><h3>Strictly one open mode</h3><p>App window or browser — pick one. In app-window mode a browser only sees a notice page, so settings are never edited from two places at once.</p></div>
+    <div class="card"><h3>Rescue when things break</h3><p>If the page won't open, the desktop recovery entry and the rescue command bring the daemon back; installs, updates and restarts all have restore chains.</p></div>
+  </div>
+
+  <div class="feature">
+    <div class="ftext">
+      <h3>App window: feels like a native app</h3>
+      <p>The management UI runs in the system WebView (WKWebView on macOS, WebView2 on Windows) — no bundled browser engine, small and fast. As a tray app it stays out of the Dock; the page opens from the tray menu.</p>
+      <ul>
+        <li>Window size and position are remembered across restarts</li>
+        <li>Buried under other apps? The tray menu raises it to front</li>
+        <li>After daemon restarts or update takeovers, the window reopens automatically</li>
+        <li>Missing WebView2 falls back to the browser instead of locking you out</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="Tray menu illustration">
+      <div class="row"><b>Tray menu</b></div>
+      <div class="row"><span style="color:var(--ok)">●</span> Core running <span class="chip on">TUN on</span></div>
+      <div class="row">Open HapFQ page</div>
+      <div class="row">Switch to system proxy</div>
+      <div class="row">Restart daemon</div>
+      <div class="row">Quit</div>
+    </div>
+  </div>
+
+  <div class="feature rev">
+    <div class="ftext">
+      <h3>TUN and system proxy, state preserved</h3>
+      <p>TUN mode captures all traffic; system-proxy mode routes by rules. Switch with one tray click, with rollback on failure. After daemon restarts, online updates and overwrite installs, TUN and the core return to their previous state.</p>
+      <ul>
+        <li>Restart intent plus implicit restore, both logged for verification</li>
+        <li>Four-state tray icon: core off / core on / TUN restoring / all ready</li>
+        <li>Daily setup: TUN on with system proxy off, or TUN off with rule-mode system proxy</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="Connections illustration">
+      <div class="row"><b>Connections</b><span class="chip on">TUN active</span></div>
+      <div class="row">com.apple.WebKit.Networking <span class="chip">Proxy</span></div>
+      <div class="row">Google Chrome <span class="chip">Proxy</span></div>
+      <div class="row">WeChat <span class="chip">Direct</span></div>
+      <div class="row">Local traffic <span class="chip">Direct</span></div>
+    </div>
+  </div>
+
+  <div class="feature" id="rules">
+    <div class="ftext">
+      <h3>Routing rules you can undo</h3>
+      <p>Whitelist, blacklist, GFWList, global and custom modes, written one rule per line and applied on save. Every mode has a “reset to default” button: mess up your rules and one click restores that mode's factory preset.</p>
+      <ul>
+        <li>Remote ruleset subscriptions (.srs and text lists), core reloads after updates</li>
+        <li>Per-process rules outrank domain/IP rules in TUN mode</li>
+        <li>Deleting a referenced ruleset is blocked, with the reference shown</li>
+      </ul>
+    </div>
+    <div class="fimg"><img src="assets/shot-rules.png" alt="HapFQ rules page: ruleset subscriptions and process rules (Chinese UI)"></div>
+  </div>
+
+  <div class="feature rev">
+    <div class="ftext">
+      <h3>Nodes and speed tests with real traffic</h3>
+      <p>Subscriptions and self-made nodes in one list. Speed tests send real requests; results order and hide nodes, while leastPing probes the top ten every 10 seconds to keep the fastest path ready.</p>
+      <ul>
+        <li>Xray and sing-box protocol families; Juicity via chained SOCKS</li>
+        <li>The connected node is exempt from hiding</li>
+        <li>Nodes, subscriptions and rules stay in ~/.hapfq on your machine</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="Speed test illustration">
+      <div class="row"><b>Real speed test</b><span class="chip">leastPing probing</span></div>
+      <div class="row">Node A <span class="chip on">Connected</span><span style="margin-left:auto;color:var(--ok)">86 ms</span></div>
+      <div class="row">Node B <span style="margin-left:auto">142 ms</span></div>
+      <div class="row">Node C <span style="margin-left:auto">210 ms</span></div>
+      <div class="row">Timed-out nodes <span style="margin-left:auto;color:var(--muted)">Hidden</span></div>
+    </div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <div class="eyebrow">And more</div>
+  <h2>The daily essentials are built in</h2>
+  <div class="grid3">
+    <div class="card"><h3>Online updates</h3><p>Multi-mirror downloads with SHA-256 checks; install starts only after download completes, then core, TUN and window restore themselves.</p></div>
+    <div class="card"><h3>Accounts and sessions</h3><p>Local accounts hashed with Argon2id; revoke sessions individually or all at once — cross-account revocation is rejected.</p></div>
+    <div class="card"><h3>Rescue and recovery</h3><p>The rescue command and desktop recovery entry revive the daemon when the page is unreachable; overwrite installs never strand the machine.</p></div>
+    <div class="card"><h3>LAN access</h3><p>The UI binds to 127.0.0.1 by default; LAN access can be enabled in settings (takes effect after a daemon restart).</p></div>
+    <div class="card"><h3>Configurable ports</h3><p>UI, SOCKS, HTTP and rules ports are all editable; changes restart the daemon and move you to the new address automatically.</p></div>
+    <div class="card"><h3>Logs you can check</h3><p>Daemon and tray logs record restores, updates and window actions — when something is off, read the log before guessing.</p></div>
+  </div>
+</div></section>
+
+<section id="download"><div class="wrap">
+  <div class="eyebrow">Download</div>
+  <h2>Download HapFQ</h2>
+  <p class="sub">All versions are published on GitHub Releases. The buttons below go to the latest release; see <a href="https://github.com/dardiao/HapFQ/releases">all releases</a> for history.</p>
+  <div class="dl">
+    <div class="card" data-plat="mac">
+      <h3>macOS <span class="chip on your-os" style="display:none">Your system</span></h3>
+      <div class="meta">Separate packages for Apple Silicon and Intel · .pkg installers</div>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://github.com/dardiao/HapFQ/releases/latest">Download latest</a>
+      </div>
+      <p class="meta">Not sure which Mac you have? Apple menu › About This Mac: “Chip” means Apple Silicon, “Processor” means Intel.</p>
+      <p class="meta">Installers are unsigned: if double-clicking is blocked, right-click the package and choose Open. The installer stops TUN, starts the daemon and opens the page.</p>
+    </div>
+    <div class="card" data-plat="win">
+      <h3>Windows <span class="chip on your-os" style="display:none">Your system</span></h3>
+      <div class="meta">x64 · setup.exe installer and portable.zip</div>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://github.com/dardiao/HapFQ/releases/latest">Download latest</a>
+      </div>
+      <p class="meta">The app window uses the system WebView2 (included with Windows 11 and recent Windows 10); if missing, HapFQ falls back to opening the page in your browser.</p>
+      <p class="meta">The installer is published by Hap Series Inc. The portable build runs from any writable folder; data still lives in .hapfq under your user profile.</p>
+    </div>
+  </div>
+
+  <div class="note">Default ports (fresh installs): UI <code>1949</code> · SOCKS <code>19490</code> · HTTP <code>19491</code> · Rules <code>19492</code>. Existing installs keep their configured ports after upgrading; change them in settings.</div>
+
+  <table>
+    <tr><th>Item</th><th>Details</th></tr>
+    <tr><td>UI address</td><td><code>http://127.0.0.1:1949</code> (loopback only by default)</td></tr>
+    <tr><td>Data directory</td><td><code>~/.hapfq</code> (accounts, nodes and rules stay local; delete before handing over the machine)</td></tr>
+    <tr><td>Rescue</td><td>macOS: <code>/usr/local/hapfq/hapfq rescue</code>, or the desktop recovery entry</td></tr>
+    <tr><td>License</td><td>MIT</td></tr>
+  </table>
+</div></section>
+
+<footer><div class="wrap foot-in">
+  <span><b>HapFQ</b> · Hap Series Inc.</span>
+  <a href="https://github.com/dardiao/HapFQ">GitHub</a>
+  <a href="https://github.com/dardiao/HapFQ/releases">All releases</a>
+  <a href="https://github.com/dardiao/HapFQ/blob/main/CHANGELOG.md">Changelog</a>
+  <a href="https://github.com/dardiao/HapFQ/blob/main/LICENSE">MIT License</a>
+  <span class="sp">Illustrations may differ slightly from the actual app</span>
+</div></footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

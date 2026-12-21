@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HapFQ — Rust 写的跨平台代理守护</title>
+<meta name="description" content="HapFQ 是用 Rust 编写的跨平台代理守护：托盘常驻、应用窗口、TUN 与分流规则，一个守护搞定。支持 macOS 与 Windows，MIT 开源。">
+<link rel="icon" href="assets/favicon.png">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<nav><div class="wrap nav-in">
+  <a class="brand" href="index.html"><img src="assets/icon-256.png" alt="HapFQ 图标">HapFQ</a>
+  <div class="nav-links">
+    <a href="#features">功能</a><a href="#rules">分流规则</a><a href="#download">下载</a>
+    <a href="https://github.com/dardiao/HapFQ">GitHub</a><a href="en.html">English</a>
+  </div>
+  <button class="theme-btn" id="themeBtn" type="button">深色 / 浅色</button>
+</div></nav>
+
+<header class="hero"><div class="wrap">
+  <div class="kicker">开源 · MIT · 免费</div>
+  <h1>Rust 写的跨平台代理守护：<br>托盘常驻、应用窗口、TUN 与分流规则，一个守护搞定</h1>
+  <p class="lead">HapFQ 是一个常驻托盘的代理守护进程。节点、测速、TUN、分流规则、在线更新都在一个应用窗口里管理，不用拼凑一堆工具，也不用记配置文件。</p>
+  <div class="badges">
+    <span class="badge"><b>macOS</b> Apple Silicon / Intel</span>
+    <span class="badge"><b>Windows</b> x64</span>
+    <span class="badge">核心 <b>Xray / sing-box</b></span>
+  </div>
+  <div class="cta">
+    <a class="btn btn-primary" href="#download">下载 HapFQ</a>
+    <a class="btn btn-ghost" href="https://github.com/dardiao/HapFQ/releases">查看所有版本</a>
+  </div>
+  <div class="hero-note">当前版本 3.0.x · 页面默认地址 <code>http://127.0.0.1:1949</code></div>
+
+  <div class="mock" role="img" aria-label="HapFQ 应用窗口示意：节点列表与核心开关">
+    <div class="mock-bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="title">HapFQ</span></div>
+    <div class="mock-body">
+      <div class="mock-head"><img src="assets/icon-256.png" alt=""><b>HapFQ</b><span class="ver">v3.0.x</span><span class="pill ok">核心运行中</span><span class="toggle"></span></div>
+      <div class="tabs"><span class="on">节点</span><span>分流规则</span><span>连接与流量</span><span>设置</span><span>更新与备份</span></div>
+      <div class="node"><span class="nm">示例节点 A</span><span class="tag">VLESS</span><span class="tag">已连接</span><span class="ms">86 ms</span></div>
+      <div class="node"><span class="nm">示例节点 B</span><span class="tag">Trojan</span><span class="ms">142 ms</span></div>
+      <div class="node"><span class="nm">示例节点 C</span><span class="tag">Hysteria2</span><span class="ms">210 ms</span></div>
+    </div>
+  </div>
+  <div class="fig-note">界面示意，实际界面以软件为准</div>
+</div></header>
+
+<section><div class="wrap">
+  <ol class="mini">
+    <li><span class="n">1</span><div><b>应用窗口，不占浏览器</b><p>页面装进系统 WebView 的应用窗口里，托盘点开即用；窗口大小位置会被记住，被其他程序埋住时托盘一点就带回最前。</p></div></li>
+    <li><span class="n">2</span><div><b>TUN 与系统代理一键切换</b><p>托盘里点一下在 TUN 和系统代理之间切换；守护重启、更新安装后，TUN 会自动恢复到重启前的状态。</p></div></li>
+    <li><span class="n">3</span><div><b>真实测速选节点</b><p>测速走真实流量，结果决定节点排序与隐藏；leastPing 持续探活前排节点，当前连接的节点不会被误隐藏。</p></div></li>
+    <li><span class="n">4</span><div><b>更新下载完才安装</b><p>新版先后台下载并校验 SHA-256，核心和 TUN 照常运行；点「重启并安装」并确认后才安装，装完自动恢复。</p></div></li>
+  </ol>
+</div></section>
+
+<section id="features"><div class="wrap">
+  <div class="eyebrow">为什么选 HapFQ</div>
+  <h2>一个守护，管完代理的全部日常</h2>
+  <div class="grid3">
+    <div class="card"><h3>Rust 守护，轻量常驻</h3><p>守护本体用 Rust 编写，常驻托盘；协议核心由 Xray 与 sing-box 子进程承担，守护只管调度、规则与界面。</p></div>
+    <div class="card"><h3>打开方式严格二选一</h3><p>应用窗口或浏览器，只能选一个：应用窗口模式下浏览器打开只看到提示页，不会出现两边同时改设置互相覆盖。</p></div>
+    <div class="card"><h3>出问题有救援入口</h3><p>页面打不开时，桌面恢复入口和 rescue 命令能把守护重新拉起来；安装、更新、重启都有自动恢复链兜底。</p></div>
+  </div>
+
+  <div class="feature">
+    <div class="ftext">
+      <h3>应用窗口：像原生应用一样用</h3>
+      <p>管理页面装进系统 WebView（macOS WKWebView / Windows WebView2）的应用窗口，不打包浏览器内核，体积小、启动快。托盘型应用不占 Dock，页面从托盘菜单打开。</p>
+      <ul>
+        <li>窗口尺寸与位置自动记忆，重启后回到原样</li>
+        <li>窗口被埋住时，托盘点「打开页面」立刻带到最前</li>
+        <li>守护重启或更新接管后，窗口自动恢复显示</li>
+        <li>WebView2 缺失时自动回退浏览器打开，不锁死</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="托盘菜单示意">
+      <div class="row"><b>托盘菜单</b></div>
+      <div class="row"><span style="color:var(--ok)">●</span> 核心运行中 <span class="chip on">TUN 开</span></div>
+      <div class="row">打开 HapFQ 页面</div>
+      <div class="row">切换到系统代理</div>
+      <div class="row">重启守护</div>
+      <div class="row">退出</div>
+    </div>
+  </div>
+
+  <div class="feature rev">
+    <div class="ftext">
+      <h3>TUN 与系统代理，状态不丢</h3>
+      <p>TUN 模式接管整机流量，系统代理模式走规则分流，托盘一键切换，切换失败自动回滚。守护重启、在线更新、覆盖安装之后，TUN 与核心都会恢复到操作前的状态，不用重新点一遍。</p>
+      <ul>
+        <li>重启意图 + 隐式恢复双通道，恢复结果写进日志可查</li>
+        <li>托盘图标四态：核心关 / 核心开 / TUN 恢复中 / 全部就绪</li>
+        <li>日常推荐：TUN 开 + 系统代理关，或 TUN 关 + 系统代理规则模式</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="连接与流量示意">
+      <div class="row"><b>连接与流量</b><span class="chip on">TUN 运行中</span></div>
+      <div class="row">com.apple.WebKit.Networking <span class="chip">代理</span></div>
+      <div class="row">Google Chrome <span class="chip">代理</span></div>
+      <div class="row">WeChat <span class="chip">直连</span></div>
+      <div class="row">本机流量 <span class="chip">直连</span></div>
+    </div>
+  </div>
+
+  <div class="feature" id="rules">
+    <div class="ftext">
+      <h3>分流规则：改得动，也回得去</h3>
+      <p>白名单、黑名单、GFWList、全局、自定义五种模式，规则用一行一条的文本写，保存即生效。每个模式都有「重置默认」：改乱了上不了网，一键恢复该模式的出厂预设。</p>
+      <ul>
+        <li>远程规则集订阅（sing-box .srs 与文本清单），更新后自动重载核心</li>
+        <li>进程规则按进程名分流，优先级高于域名/IP 规则（TUN 模式）</li>
+        <li>删除被引用的规则集会被拦截，并指出引用处</li>
+      </ul>
+    </div>
+    <div class="fimg"><img src="assets/shot-rules.png" alt="HapFQ 分流规则页：规则集订阅与进程规则"></div>
+  </div>
+
+  <div class="feature rev">
+    <div class="ftext">
+      <h3>节点与测速：用真实流量说话</h3>
+      <p>订阅与自制节点统一管理。测速走真实请求，结果决定节点排序与超时隐藏；leastPing 每 10 秒探活测速前十的节点，自动保持最快连接可用。</p>
+      <ul>
+        <li>支持 Xray 与 sing-box 两大家族协议，Juicity 经链式 SOCKS 接入</li>
+        <li>当前连接的节点豁免隐藏，不会测着测着把自己测没</li>
+        <li>节点、订阅、规则数据都在本机 ~/.hapfq，不上传</li>
+      </ul>
+    </div>
+    <div class="panel" role="img" aria-label="测速结果示意">
+      <div class="row"><b>真实测速</b><span class="chip">leastPing 探活中</span></div>
+      <div class="row">节点 A <span class="chip on">已连接</span><span style="margin-left:auto;color:var(--ok)">86 ms</span></div>
+      <div class="row">节点 B <span style="margin-left:auto">142 ms</span></div>
+      <div class="row">节点 C <span style="margin-left:auto">210 ms</span></div>
+      <div class="row">超时节点 <span style="margin-left:auto;color:var(--muted)">已隐藏</span></div>
+    </div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <div class="eyebrow">还有这些</div>
+  <h2>日常要用的，都在里面</h2>
+  <div class="grid3">
+    <div class="card"><h3>在线更新</h3><p>多镜像测速下载、SHA-256 校验，下载完成才提示安装；安装后核心、TUN 与窗口自动恢复。</p></div>
+    <div class="card"><h3>账号与会话</h3><p>本地账号 Argon2id 哈希存储；会话管理可逐个或全部吊销，跨账号吊销会被拒绝。</p></div>
+    <div class="card"><h3>救援与恢复</h3><p>rescue 命令与桌面恢复入口在页面打不开时拉起守护；覆盖安装不会把机器晾在半路。</p></div>
+    <div class="card"><h3>局域网访问</h3><p>页面默认只绑 127.0.0.1；需要时可在设置里开启局域网访问（重启守护生效）。</p></div>
+    <div class="card"><h3>端口可改</h3><p>页面、SOCKS、HTTP、规则四个端口都可在设置里修改，改后自动重启迁移并跳到新地址。</p></div>
+    <div class="card"><h3>日志可查</h3><p>守护与托盘日志记录恢复、更新与窗口动作，出了问题先看日志再动手，不靠猜。</p></div>
+  </div>
+</div></section>
+
+<section id="download"><div class="wrap">
+  <div class="eyebrow">下载</div>
+  <h2>下载 HapFQ</h2>
+  <p class="sub">所有版本在 GitHub Releases 发布。下方按钮直达最新版，历史版本见 <a href="https://github.com/dardiao/HapFQ/releases">全部版本</a>。</p>
+  <div class="dl">
+    <div class="card" data-plat="mac">
+      <h3>macOS <span class="chip on your-os" style="display:none">你的系统</span></h3>
+      <div class="meta">Apple Silicon 与 Intel 分别打包 · .pkg 安装包</div>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://github.com/dardiao/HapFQ/releases/latest">下载最新版</a>
+      </div>
+      <p class="meta">不确定是哪种 Mac？打开苹果菜单 ›「关于本机」：写「芯片」的是 Apple Silicon，写「处理器」的是 Intel。</p>
+      <p class="meta">安装包未签名：双击被拦时，右键点安装包选「打开」即可。安装脚本会自动停 TUN、拉起守护并打开页面。</p>
+    </div>
+    <div class="card" data-plat="win">
+      <h3>Windows <span class="chip on your-os" style="display:none">你的系统</span></h3>
+      <div class="meta">x64 · setup.exe 安装版与 portable.zip 便携版</div>
+      <div class="btns">
+        <a class="btn btn-primary" href="https://github.com/dardiao/HapFQ/releases/latest">下载最新版</a>
+      </div>
+      <p class="meta">应用窗口使用系统 WebView2（Windows 11 与近期 Windows 10 自带）；缺失时 HapFQ 会自动改用浏览器打开页面。</p>
+      <p class="meta">安装版由 Hap Series Inc. 发布；便携版解压到可写目录运行，数据仍在用户目录的 .hapfq 中。</p>
+    </div>
+  </div>
+
+  <div class="note">默认端口（新装）：页面 <code>1949</code> · SOCKS <code>19490</code> · HTTP <code>19491</code> · 规则 <code>19492</code>。已有安装升级后保持原端口不变，可在设置里修改。</div>
+
+  <table>
+    <tr><th>项目</th><th>说明</th></tr>
+    <tr><td>页面地址</td><td><code>http://127.0.0.1:1949</code>（默认只绑本机）</td></tr>
+    <tr><td>数据目录</td><td><code>~/.hapfq</code>（账号、节点、规则都在本机，转交电脑前请删除）</td></tr>
+    <tr><td>救援命令</td><td>macOS：<code>/usr/local/hapfq/hapfq rescue</code>，或桌面恢复入口</td></tr>
+    <tr><td>许可</td><td>MIT</td></tr>
+  </table>
+</div></section>
+
+<footer><div class="wrap foot-in">
+  <span><b>HapFQ</b> · Hap Series Inc.</span>
+  <a href="https://github.com/dardiao/HapFQ">GitHub 仓库</a>
+  <a href="https://github.com/dardiao/HapFQ/releases">全部版本</a>
+  <a href="https://github.com/dardiao/HapFQ/blob/main/CHANGELOG.md">更新日志</a>
+  <a href="https://github.com/dardiao/HapFQ/blob/main/LICENSE">MIT 许可</a>
+  <span class="sp">界面示意图与实际软件可能略有差异</span>
+</div></footer>
+<script src="assets/main.js"></script>
+</body>
+</html>
