@@ -830,33 +830,39 @@ pub fn merge_window_geometry(
     }
 }
 
-/// 标题栏小图标策略（3.0.0-rc.8）：Default=系统默认（窗口类/
-/// exe 资源图标），Transparent=1×1 全透明图标（标题栏左上角
-/// 不显示图标；任务栏大图标走 ICON_BIG/exe 资源，不受影响）。
+/// 标题栏图标策略（3.0.0-rc.9）：Default=系统默认（窗口类/
+/// exe 资源图标），HideIconStyle=给窗口加 WS_EX_DLGMODALFRAME
+/// 扩展样式隐藏标题栏图标（系统原生隐藏方式，不用假图标；
+/// rc.8 的 1×1 透明图标因 AND 掩码全 0 在真机渲染成黑块、
+/// 任务栏图标也被牵连全黑，作废）。样式法代价：标题栏系统
+/// 菜单（左上角点击/Alt+Space）随图标一并隐藏，属可接受
+/// 降级（页面内功能不受影响，日志注明）；最小化/最大化/
+/// 关闭按钮、拖拽、双击最大化由 WS_OVERLAPPEDWINDOW 样式
+/// 决定、不受影响。任务栏/Alt-Tab 图标由实现侧显式
+/// WM_SETICON ICON_BIG 设 exe 资源 FQ 图标保证，不依赖回退。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TitlebarSmallIcon {
+pub enum TitlebarIconStrategy {
     Default,
-    Transparent,
+    HideIconStyle,
 }
 
-/// 应用窗口标题栏配置（纯函数，rc.8）：Windows 标题栏清文字
-/// 与小图标（页面内已有 HapFQ 品牌头，标题栏左上角的图标+
-/// 「HapFQ」与之重复，真机红框要求去除）；macOS 标题栏居中
-/// 显示标题且无小图标概念，保持「HapFQ」。任务栏/Alt-Tab
-/// 显示空标题可接受，任务栏按钮图标保留（ICON_BIG 不动）。
-/// 系统 decorations 保留：最小化/最大化/关闭按钮、标题栏
-/// 拖拽与双击最大化行为不变。
+/// 应用窗口标题栏配置（纯函数，rc.8 建、rc.9 改图标策略）：
+/// Windows 标题栏清文字与图标（页面内已有 HapFQ 品牌头，
+/// 标题栏左上角的图标+「HapFQ」与之重复，真机红框要求
+/// 去除）；macOS 标题栏居中显示标题且无小图标概念，保持
+/// 「HapFQ」。任务栏/Alt-Tab 显示空标题可接受，任务栏按钮
+/// 图标由 ICON_BIG 显式设 FQ 图标保留。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowTitlebar {
     pub title: &'static str,
-    pub small_icon: TitlebarSmallIcon,
+    pub icon_strategy: TitlebarIconStrategy,
 }
 
 pub fn window_titlebar_config(is_windows: bool) -> WindowTitlebar {
     if is_windows {
-        WindowTitlebar { title: "", small_icon: TitlebarSmallIcon::Transparent }
+        WindowTitlebar { title: "", icon_strategy: TitlebarIconStrategy::HideIconStyle }
     } else {
-        WindowTitlebar { title: "HapFQ", small_icon: TitlebarSmallIcon::Default }
+        WindowTitlebar { title: "HapFQ", icon_strategy: TitlebarIconStrategy::Default }
     }
 }
 
@@ -1887,16 +1893,16 @@ mod tests {
 
     #[test]
     fn window_titlebar_config_clears_windows_titlebar() {
-        // Windows：标题空 + 小图标透明（标题栏左上角无图标无
-        // 文字，页面内品牌头不重复）；任务栏大图标不在此配置
-        // 内、保持 exe 资源 FQ 图标
+        // Windows：标题空 + 样式法隐藏图标（标题栏左上角无
+        // 图标无文字，页面内品牌头不重复；rc.8 透明图标渲染
+        // 黑块作废）；任务栏图标由实现侧 ICON_BIG 显式设 FQ
         let win = window_titlebar_config(true);
         assert_eq!(win.title, "");
-        assert_eq!(win.small_icon, TitlebarSmallIcon::Transparent);
-        // macOS：保持居中标题 HapFQ、小图标默认（无此概念）
+        assert_eq!(win.icon_strategy, TitlebarIconStrategy::HideIconStyle);
+        // macOS：保持居中标题 HapFQ、图标默认（无此概念）
         let mac = window_titlebar_config(false);
         assert_eq!(mac.title, "HapFQ");
-        assert_eq!(mac.small_icon, TitlebarSmallIcon::Default);
+        assert_eq!(mac.icon_strategy, TitlebarIconStrategy::Default);
     }
 
     #[test]
