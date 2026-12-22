@@ -2,6 +2,7 @@
 # 任务用 XML 创建：schtasks /TR 引号与 /SD 日期格式受区域设置影响（中文系统可能被拒），
 # XML 的 ISO 日期无此问题；ExecutionTimeLimit PT0S 取消默认 72 小时上限（tun-run 常驻）
 $ErrorActionPreference = 'Stop'
+try { Start-Transcript -Path (Join-Path $env:ProgramData 'HapFQ\tun-setup.log') -Force | Out-Null } catch {}
 $app = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dir = Join-Path $env:ProgramData 'HapFQ'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null

@@ -1,6 +1,7 @@
 # 更新日志
 
 HapFQ 各版本变更记录（新版本在前）。
+- 3.0.24：修 TUN 安装脚本语法错误——生成的 tun-install-gen.ps1 中 HapFQLaunch 任务 Arguments 引号未用反引号转义，PowerShell 解析失败、提权脚本从未执行（办公室真机 ParserError 定位）；tun-setup.ps1 加 transcript 日志。
 - 3.0.23：修白屏——3.0.19 去应用内代理页签时 loadNet 残留 syncAppProxyVis 调用与多余右括号，页面脚本语法错误致应用窗口/浏览器双白屏（办公室真机 F12 定位）。
 - 3.0.22：Windows 标题栏图标保留（用户决定：既然系统槽关不掉，就让它出现并好看）——按系统度量给对应尺寸 FQ 图标，不再隐藏；去除页面头自设大图标，避免上下重复。含 3.0.21 的 TUN 安装日志；3.0.20/3.0.21 跳过不打 tag。
 - 3.0.21：Windows 标题栏图标三重隐藏（3.0.20 包作废、未打 tag）：3.0.18 真机证明单靠 DLGMODALFRAME 藏不住左上角图标，3.0.20 的 ICON_SMALL 设 NULL 也会被类图标/大图标回退顶回来；改为类图标 GCLP_HICON/GCLP_HICONSM 清零 + 透明小图标挂 ICON_SMALL/ICON_SMALL2 + DLGMODALFRAME 样式，窗口显示前完成，任务栏/Alt-Tab 仍用 ICON_BIG 的 FQ 图标。含 3.0.20 的 TUN 安装日志与退出码。
