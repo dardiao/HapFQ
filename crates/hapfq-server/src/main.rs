@@ -15,7 +15,7 @@ use axum::{
 use rand::RngCore;
 use hapfq_core::{
     core_mgr::{observatory_pick, parse_observatory_log, CoreManager},
-    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_download_routes, route_attempts, route_display_label, RouteKind, RouteProbe, ROUTE_DIRECT_ID, ROUTE_PROXY_ID},
+    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_download_routes, route_display_label, RouteKind, RouteProbe, ROUTE_DIRECT_ID, ROUTE_PROXY_ID},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules},
     selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
@@ -4165,36 +4165,22 @@ fn env_proxy_url() -> Option<String> {
 }
 
 /// 代理路线的 curl 参数（3.0.5 下载路线）：经当前核心本地 SOCKS 入口
-/// 访问 GitHub 官方地址。应用内代理 manual 时用手动代理 URL；none 时
-/// 代理路线不可用；auto 时核心未运行不可用（返回 None，调用方跳过
-/// 该路线不报错）。直连 GitHub 在国内多半不通，有核心时下载直接走
-/// HapFQ 自己的节点出口，不必另开 VPN。
+/// 访问 GitHub 官方地址。核心未运行时代理路线不可用（返回 None，
+/// 调用方跳过该路线不报错）。3.0.19 起应用内代理设置移除，路线
+/// 固定为原「自动」语义。
 async fn proxy_route_args(app: &Shared) -> Option<Vec<String>> {
-    let (mode, manual_url, socks_port) = {
-        let st = app.state.lock().await;
-        (st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url(), st.ports.socks5)
-    };
-    match mode.as_str() {
-        "manual" => manual_url.map(|u| curl_proxy_args(Some(&u))),
-        "none" => None,
-        _ => {
-            if core_running(app).await {
-                Some(curl_proxy_args(Some(&format!("socks5h://127.0.0.1:{socks_port}"))))
-            } else {
-                None
-            }
-        }
+    let socks_port = { app.state.lock().await.ports.socks5 };
+    if core_running(app).await {
+        Some(curl_proxy_args(Some(&format!("socks5h://127.0.0.1:{socks_port}"))))
+    } else {
+        None
     }
 }
 
 /// GitHub API 检查的路线（3.0.5）：版本检查主路径不变（直连官方 API），
 /// 直连失败时回退代理路线（核心运行时经核心 SOCKS），再系统/环境代理。
-/// 应用内代理 manual 时手动代理优先（既有语义）、none 时始终直连。
 async fn api_attempts(app: &Shared) -> Vec<(String, Vec<String>)> {
-    let (mode, manual_url, socks_port) = {
-        let st = app.state.lock().await;
-        (st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url(), st.ports.socks5)
-    };
+    let socks_port = { app.state.lock().await.ports.socks5 };
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     let mut push = |label: &str, url: Option<String>| {
         let args = curl_proxy_args(url.as_deref());
@@ -4203,26 +4189,15 @@ async fn api_attempts(app: &Shared) -> Vec<(String, Vec<String>)> {
         }
         out.push((label.to_string(), args));
     };
-    match mode.as_str() {
-        "manual" => {
-            if let Some(u) = manual_url {
-                push("手动代理", Some(u));
-            }
-            push("直连", None);
-        }
-        "none" => push("直连", None),
-        _ => {
-            push("直连", None);
-            if core_running(app).await {
-                push("HapFQ SOCKS", Some(format!("socks5h://127.0.0.1:{socks_port}")));
-            }
-            if let Some(u) = macos_system_proxy_url(app).await {
-                push("系统代理", Some(u));
-            }
-            if let Some(u) = env_proxy_url() {
-                push("环境代理", Some(u));
-            }
-        }
+    push("直连", None);
+    if core_running(app).await {
+        push("HapFQ SOCKS", Some(format!("socks5h://127.0.0.1:{socks_port}")));
+    }
+    if let Some(u) = macos_system_proxy_url(app).await {
+        push("系统代理", Some(u));
+    }
+    if let Some(u) = env_proxy_url() {
+        push("环境代理", Some(u));
     }
     out
 }
@@ -4289,16 +4264,11 @@ async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, h
     if subscription_host_is_private(url) {
         log(app, "订阅地址指向私网/本机，已按导入要求继续抓取；若非自建订阅请核对链接来源".into()).await;
     }
-    let (mode, socks_port, app_proxy_mode, manual_url) = {
+    let (mode, socks_port) = {
         let st = app.state.lock().await;
-        (st.setting.proxy_mode_when_subscribe.clone(), st.ports.socks5, st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url())
+        (st.setting.proxy_mode_when_subscribe.clone(), st.ports.socks5)
     };
-    // 应用内代理覆盖订阅路线：manual 手动优先、none 始终直连；
-    // auto 时按订阅更新路线设置（代理优先/直连优先）走既有顺序
-    let attempts = match app_proxy_mode.as_str() {
-        "manual" | "none" => route_attempts(&app_proxy_mode, manual_url, false, socks_port, None, None, false),
-        _ => subscription_attempts(&mode, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url()),
-    };
+    let attempts = subscription_attempts(&mode, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url());
     let mut errs: Vec<String> = Vec::new();
     for (label, proxy) in attempts {
         match fetch_subscription_via(url, proxy.as_deref()).await {
@@ -8989,12 +8959,6 @@ fn net_value(s: &Setting) -> Value {
     json!({
         "githubMirror": s.github_mirror,
         "downloadRouteMode": s.normalized_download_route_mode(),
-        "appProxyMode": s.app_proxy_mode,
-        "appProxyKind": s.app_proxy_kind,
-        "appProxyHost": s.app_proxy_host,
-        "appProxyPort": s.app_proxy_port,
-        "appProxyUsername": s.app_proxy_username,
-        "appProxyPassword": s.app_proxy_password,
         "autoUpdateDownload": s.auto_update_download
     })
 }
@@ -9180,58 +9144,6 @@ async fn put_net_route_mode(AxState(app): AxState<Shared>, Json(b): Json<RouteMo
     };
     log(&app, format!("下载路线已保存（{label}）")).await;
     get_net(AxState(app)).await
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AppProxyBody {
-    mode: String,
-    kind: String,
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-}
-
-async fn put_net_proxy(AxState(app): AxState<Shared>, Json(b): Json<AppProxyBody>) -> Response {
-    if let Err(e) = hapfq_core::netroute::validate_app_proxy(&b.mode, &b.kind, &b.host, b.port) {
-        return fail(e);
-    }
-    {
-        let mut st = app.state.lock().await;
-        st.setting.app_proxy_mode = b.mode.clone();
-        st.setting.app_proxy_kind = b.kind.clone();
-        st.setting.app_proxy_host = b.host.trim().to_string();
-        st.setting.app_proxy_port = b.port;
-        st.setting.app_proxy_username = b.username.trim().to_string();
-        st.setting.app_proxy_password = b.password.clone();
-        if let Err(e) = save_state(&st) {
-            return fail(format!("应用内代理保存失败：{e}"));
-        }
-    }
-    log(&app, format!("应用内代理已保存（模式 {}）", b.mode)).await;
-    get_net(AxState(app)).await
-}
-
-/// 测试手动代理：经该代理请求 GitHub API 的 /zen，报耗时或失败原因。
-/// 用表单当前值测试（未保存也可测）；参数全走参数数组，不拼 shell。
-async fn post_net_proxy_test(AxState(app): AxState<Shared>, Json(b): Json<AppProxyBody>) -> Response {
-    let _ = app;
-    let url = match hapfq_core::netroute::manual_proxy_url(&b.kind, &b.host, b.port, &b.username, &b.password) {
-        Ok(u) => u,
-        Err(e) => return fail(e),
-    };
-    let target = format!("{}/zen", github_api_base());
-    let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "10".into(), "--max-time".into(), "15".into(), "-H".into(), format!("User-Agent: hapfq/{VERSION}")];
-    args.extend(win_curl_extra());
-    args.extend(curl_proxy_args(Some(&url)));
-    args.push(target);
-    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-    let t0 = std::time::Instant::now();
-    match run_tool(&refs, Duration::from_secs(20)).await {
-        Ok(_) => ok(json!({"ok": true, "ms": t0.elapsed().as_millis() as u64})),
-        Err(e) => fail(format!("经该代理连接 GitHub 失败: {e}")),
-    }
 }
 
 #[derive(Deserialize)]
@@ -14450,8 +14362,6 @@ fn router(app: Shared) -> Router {
         .route("/api/net/mirror", axum::routing::put(put_net_mirror))
         .route("/api/net/mirror-test", post(post_net_mirror_test))
         .route("/api/net/route-mode", axum::routing::put(put_net_route_mode))
-        .route("/api/net/proxy", axum::routing::put(put_net_proxy))
-        .route("/api/net/proxy-test", post(post_net_proxy_test))
         .route("/api/net/auto-update", axum::routing::put(put_net_auto_update))
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/rescue/entry", get(get_rescue_entry))

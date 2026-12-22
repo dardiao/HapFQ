@@ -348,7 +348,6 @@ input,textarea{max-width:100%}
 <div class="subtabs" id="settingsSubNav">
 <button data-sub="proxy" class="active" onclick="switchSub('proxy')">代理接管</button>
 <button data-sub="subs" onclick="switchSub('subs')">订阅与测速</button>
-<button data-sub="appproxy" onclick="switchSub('appproxy')">应用内代理</button>
 <button data-sub="system" onclick="switchSub('system')">系统与恢复</button>
 <button data-sub="advanced" onclick="switchSub('advanced')">高级设置</button>
 </div>
@@ -389,20 +388,6 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <button onclick="withBusy(this,savePorts)">保存端口</button> <span class="muted" id="portsMsg"></span></p>
 <p class="desc">端口范围 1024–65535，四者不能相同，也不能用核心内部端口 20173/20174；改 SOCKS/HTTP/规则口后核心自动重启、系统代理自动改指新端口（原模式不变）；改页面口后守护自动重启并迁移到新页面口，页面会跳到新地址。定时测速与订阅更新路线在「高级设置」点保存并生效</p>
 <p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="advMsg2"></span></p></div>
-</div>
-<div class="subpage hidden" data-subpage="appproxy">
-<div class="card"><h3>应用内代理</h3>
-<p class="row"><span class="flabel">模式</span><select id="appProxyMode" style="width:auto" onchange="syncAppProxyVis()"><option value="auto">自动（核心在跑经核心，没跑直连）</option><option value="none">不使用代理（始终直连）</option><option value="manual">手动设置</option></select>
-<span class="muted">HapFQ 自己发出的请求走哪条路：版本检查、全部下载（本体/核心/Geo/规则集）与订阅更新。其他 VPN 开着 TUN 时自动模式本就能走通；走不通时在这里手动填一个代理</span></p>
-<div id="appProxyManual" class="hidden">
-<p class="row"><span class="flabel">类型</span><select id="appProxyKind" style="width:auto"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select>
-<span class="flabel">地址</span><input id="appProxyHost" style="width:200px" placeholder="127.0.0.1">
-<span class="flabel">端口</span><input id="appProxyPort" type="number" min="1" max="65535" style="width:90px" placeholder="1080"></p>
-<p class="row"><span class="flabel">用户名（可选）</span><input id="appProxyUser" style="width:180px" placeholder="proxy-user">
-<span class="flabel">密码（可选）</span><input id="appProxyPass" type="password" style="width:180px" placeholder="proxy-password"></p>
-</div>
-<p class="row"><button onclick="withBusy(this,saveAppProxy)">保存</button> <button onclick="withBusy(this,testAppProxy)">测试连接</button> <span class="muted" id="appProxyMsg"></span></p>
-<p class="desc">手动模式下手动代理优先、失败回退直连；与更新页的 GitHub 加速镜像可叠加（先改写下载地址，再按这里的代理路线请求）。测试连接会经所填代理请求 GitHub 并显示耗时</p></div>
 </div>
 <div class="subpage hidden" data-subpage="system">
 <div class="card"><h3>局域网访问管理页面</h3>
@@ -477,7 +462,7 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="row"><span class="flabel">当前版本</span><span id="appUpdVer">读取中…</span> <button id="appUpdCheckBtn" onclick="withBusy(this,checkAppUpdate)">检查更新</button> <button id="appUpdBtn" class="hidden" onclick="withBusy(this,startSelfUpdate)">立即更新</button> <button class="ghost hidden" id="appUpdCancelBtn" onclick="withBusy(this,cancelSelfUpdate)">取消下载</button> <button class="ghost hidden" id="appUpdOpenBtn" onclick="withBusy(this,openInstaller)">手动打开安装包</button> <a id="ghReleaseLink" href="https://github.com/dardiao/HapFQ/releases/latest" target="_blank" rel="noopener noreferrer">在 GitHub 查看发布页</a></p>
 <p class="row hidden" id="appUpdProgRow"><span id="appUpdProg" style="flex:1"></span></p>
 <p class="row"><span class="flabel">自动升级</span><select id="autoUpdSel" style="width:auto" onchange="saveAutoUpdate()"><option value="false">关（手动点立即更新）</option><option value="true">开（发现新版自动下载）</option></select>
-<span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的镜像与应用内代理路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
+<span class="muted">开启后守护发现新版会自动后台下载并校验（走上面的下载路线），下载完成后点「重启并安装」才真正升级；下载失败会在下个周期自动重试</span></p>
 <p class="desc">立即更新分两步：先下载并校验安装包（核心保持运行，不会自动安装），下载完成后点「重启并安装」才开始安装；安装时核心与 TUN 会短暂关闭，装完自动恢复。守护每 24 小时自动查一次 GitHub 最新版（自动升级开启时每小时查），有新版时页面顶部会出现「新版本」徽章。</p></div>
 <div class="card"><h3>核心更新</h3>
 <p class="desc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
@@ -1164,7 +1149,6 @@ async function checkAppUpdate(){const t=toast('正在检查 HapFQ 新版本…',
   else t.update(d.updateAvailable?('有新版本 v'+d.latest+'，点「立即更新」在线升级'):'已是最新版本（v'+d.current+'）','ok');
   loadAppUpdate();loadVersion();
  }catch(e){t.update('检查更新失败：'+e.message,'err')}finally{if(btn)btn.disabled=false;}}
-function syncAppProxyVis(){const m=$('appProxyMode');const w=$('appProxyManual');if(m&&w)w.classList.toggle('hidden',m.value!=='manual');}
 // 下载路线（3.0.5）：四档模式 auto/mirror/proxy/direct，切换即
 // PUT 保存、失败回滚选中态；结果表同表展示镜像+代理+直连全部
 // routes（rank 升序），available=false 灰显并显示 note
@@ -1192,9 +1176,6 @@ async function loadNet(){try{const d=await api('net');
  const mi=$('mirrorInput');if(mi&&document.activeElement!==mi)mi.value=(d.mirrors&&d.mirrors.length)?d.mirrors.map(m=>m.mirror).join('\n'):(d.githubMirror||'');
  applyRouteModeUi(d.downloadRouteMode||'auto');
  renderRouteTest(d);
- const pm=$('appProxyMode');if(pm&&document.activeElement!==pm){pm.value=['auto','none','manual'].includes(d.appProxyMode)?d.appProxyMode:'auto';$('appProxyKind').value=d.appProxyKind==='http'?'http':'socks5';
-  const editing=['appProxyHost','appProxyPort','appProxyUser','appProxyPass'].some(id=>document.activeElement===$(id));
-  if(!editing){$('appProxyHost').value=d.appProxyHost||'';$('appProxyPort').value=d.appProxyPort||'';$('appProxyUser').value=d.appProxyUsername||'';$('appProxyPass').value=d.appProxyPassword||'';}
   syncAppProxyVis();syncCselLabels();}
  const au=$('autoUpdSel');if(au&&document.activeElement!==au){au.value=d.autoUpdateDownload?'true':'false';syncCselLabels();}
 }catch(e){}}
@@ -1209,13 +1190,6 @@ async function testRoutes(){const t=toast('正在测速各路线…','info',unde
   const best=(d.routes||[]).find(r=>r.rank===1);
   t.update(best&&best.ok?('测速完成，最快：'+best.label+'（'+best.ms+' ms）'):'测速完成，暂无可用路线',best&&best.ok?'ok':'info',6000);
  }catch(e){t.update('路线测速失败：'+e.message,'err')}}
-function appProxyBody(){return {mode:$('appProxyMode').value,kind:$('appProxyKind').value,host:$('appProxyHost').value.trim(),port:+$('appProxyPort').value||0,username:$('appProxyUser').value.trim(),password:$('appProxyPass').value};}
-async function saveAppProxy(){const t=toast('正在保存应用内代理…','info',undefined,{key:'appproxy-save'});try{await api('net/proxy',{method:'PUT',body:JSON.stringify(appProxyBody())});
- $('appProxyMsg').textContent='已保存，后续检查/下载/订阅更新按此路线';t.update('应用内代理已保存','ok');}catch(e){$('appProxyMsg').textContent=e.message;t.update('保存失败：'+e.message,'err')}}
-async function testAppProxy(){const b=appProxyBody();if(b.mode!=='manual'){$('appProxyMsg').textContent='先把模式切到「手动设置」并填好代理再测试';return;}
- const t=toast('正在经所填代理连接 GitHub…','info',undefined,{key:'appproxy-test'});$('appProxyMsg').textContent='测试中…';
- try{const d=await api('net/proxy-test',{method:'POST',body:JSON.stringify(b)});$('appProxyMsg').textContent='连接成功（'+d.ms+' ms）';t.update('代理连接成功（'+d.ms+' ms）','ok');}
- catch(e){$('appProxyMsg').textContent=e.message;t.update('代理测试失败：'+e.message,'err',9000)}}
 async function saveAutoUpdate(){return busyGuard('autoupd',saveAutoUpdateInner);}
 async function saveAutoUpdateInner(){const sel=$('autoUpdSel');sel.disabled=true;const on=sel.value==='true';try{await api('net/auto-update',{method:'PUT',body:JSON.stringify({enabled:on})});
  toast(on?'自动升级已开启：发现新版将自动后台下载':'自动升级已关闭','ok');if(on){loadAppUpdate();}}catch(e){toast('保存失败：'+e.message,'err');loadNet();}sel.disabled=false;}
