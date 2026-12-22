@@ -1048,9 +1048,11 @@ fn hide_titlebar_icon(window: &Window) -> bool {
         if big_set {
             let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
         }
-        if small_icon != 0 {
-            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small_icon as LPARAM);
-        }
+        // 3.0.20：ICON_SMALL 显式设 NULL。原先设 FQ 小图标会让
+        // 标题栏图标槽重新显示（DLGMODALFRAME 隐藏被覆盖，
+        // 真机截图左上角仍有图标）；任务栏/Alt-Tab 用 ICON_BIG
+        let _ = small_icon;
+        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, 0);
         // 样式法：扩展样式加 WS_EX_DLGMODALFRAME 后强制重绘边框
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_DLGMODALFRAME as isize);
