@@ -134,7 +134,7 @@ end;
 // {app} 内的核心文件与 ProgramData 的 TUN 副本，数据目录核心由新守护启动对账清理。
 function CoreProcessPipeline: String;
 begin
-  Result := '$names=@(''sing-box.exe'',''hapfq-sing-box.exe'',''xray.exe'',''juicity-client.exe''); $dirs=@("' + ExpandConstant('{app}') + '\","' + ExpandConstant('{%ProgramData}') + '\HapFQ\"); Get-CimInstance Win32_Process | Where-Object { $p=$_; $names -contains $p.Name -and $p.ExecutablePath -and (@($dirs | Where-Object { $p.ExecutablePath.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) }';
+  Result := '$names=@(''sing-box.exe'',''hapfq-sing-box.exe'',''xray.exe'',''juicity-client.exe''); $dirs=@(''' + ExpandConstant('{app}') + '\'',''' + ExpandConstant('{%ProgramData}') + '\HapFQ\''); Get-CimInstance Win32_Process | Where-Object { $p=$_; $names -contains $p.Name -and $p.ExecutablePath -and (@($dirs | Where-Object { $p.ExecutablePath.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) }';
 end;
 
 // 覆盖安装前先停旧进程，否则 exe 被占用写不进去（升级时 TUN 路由也会被 sing-box 退出恢复）

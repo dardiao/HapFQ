@@ -1,6 +1,7 @@
 # 更新日志
 
 HapFQ 各版本变更记录（新版本在前）。
+- 3.0.14：修 Windows 安装器 PrepareToInstall 核心残留复查的 PowerShell 引号：CoreProcessPipeline 的 $dirs 路径原用双引号，嵌在 -Command "..." 里会被命令行解析剥掉，路径（含空格的 Program Files）裸露致脚本解析失败、退出码 1 被误判为「1 个核心残留」，安装必中止。改单引号（与 $names 同口径）并加结构回归测试。v3.0.13 若已打 tag 未发布/已发布均以本版为准，本版合并其全部内容（以下 3.0.13 条目）。
 - 3.0.13：修 CI Inno 编译失败第二处：紧急恢复快捷方式 Parameters 里的 PowerShell 脚本块花括号被 Inno 当常量解析（Unknown constant），开括号改 {{ 转义（[Code] 段字符串不展开常量，不受影响）。v3.0.12 tag 已推但 CI 红、未发布，本版合并其全部内容（以下 3.0.12 条目）。
 - 3.0.12：修 CI Inno 编译失败：ArchitecturesAllowed/InstallIn64BitMode 的 x64 值在 Inno Setup 6.7.1 已被移除（6.5 起改名 x64compatible），ISCC 解析 [Setup] 即报错。改回 x64compatible（与 3.0.4 同值；ARM64 Windows 可经模拟安装 x64 包）。v3.0.11 tag 已推但 CI 红、未发布，本版合并其全部内容（以下 3.0.11 条目）。
 - 3.0.11：Windows 双击 hapfq.exe（便携包/安装目录）不再只弹一个 CMD 黑框：判定为资源管理器双击启动（控制台为本进程新建且可见、控制台里只有自己）时按桌面入口处理——拉起守护并打开应用窗口/浏览器后本进程退出、黑框关闭。终端手动运行、隐藏启动脚本、计划任务行为不变。3.0.10 未打 tag，本版合并其全部内容（以下 3.0.10 条目）。

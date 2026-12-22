@@ -16512,6 +16512,18 @@ mod tests {
     }
 
     #[test]
+    fn iss_core_pipeline_dirs_single_quoted() {
+        // CoreProcessPipeline 嵌在 powershell -Command "..." 里执行：$dirs 路径若用
+        // 双引号会被命令行解析剥掉，含空格路径裸露致解析失败、退出码 1 被误判为
+        // 核心残留而中止安装。路径必须单引号（与 $names 同口径）。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        assert!(iss.contains("$dirs=@(''"), "$dirs 路径须单引号");
+        assert!(!iss.contains("$dirs=@(\""), "$dirs 路径不得双引号（会被 -Command 外层引号剥掉）");
+    }
+
+    #[test]
     fn iss_code_begin_end_balanced() {
         // hapfq.iss [Code] 段 begin/end 必须配平：2.6.9 发布构建曾因 CurStepChanged
         // 多一个 end; 在 ISCC 编译步失败（period expected），本地与 VM 均无 ISCC 可验，
