@@ -1,7 +1,9 @@
 # 更新日志
 
 HapFQ 各版本变更记录（新版本在前）。
-- 3.0.20：Windows 两修（办公室真机截图）：① 标题栏左上角图标去除——ICON_SMALL 改设 NULL（原设 FQ 小图标覆盖 DLGMODALFRAME 隐藏），任务栏仍用 ICON_BIG；② TUN 辅助服务安装提权脚本加 transcript 日志（%TEMP%\hapfq-tun-install.log）且 Start-Process 回传退出码，验证失败带日志尾，不再无声卡在「验证计划任务」。
+- 3.0.22：Windows 标题栏图标保留（用户决定：既然系统槽关不掉，就让它出现并好看）——按系统度量给对应尺寸 FQ 图标，不再隐藏；去除页面头自设大图标，避免上下重复。含 3.0.21 的 TUN 安装日志；3.0.20/3.0.21 跳过不打 tag。
+- 3.0.21：Windows 标题栏图标三重隐藏（3.0.20 包作废、未打 tag）：3.0.18 真机证明单靠 DLGMODALFRAME 藏不住左上角图标，3.0.20 的 ICON_SMALL 设 NULL 也会被类图标/大图标回退顶回来；改为类图标 GCLP_HICON/GCLP_HICONSM 清零 + 透明小图标挂 ICON_SMALL/ICON_SMALL2 + DLGMODALFRAME 样式，窗口显示前完成，任务栏/Alt-Tab 仍用 ICON_BIG 的 FQ 图标。含 3.0.20 的 TUN 安装日志与退出码。
+- 3.0.20（未发布）：Windows 两修（办公室真机截图）：① 标题栏左上角图标去除——ICON_SMALL 改设 NULL（原设 FQ 小图标覆盖 DLGMODALFRAME 隐藏），任务栏仍用 ICON_BIG；② TUN 辅助服务安装提权脚本加 transcript 日志（%TEMP%\hapfq-tun-install.log）且 Start-Process 回传退出码，验证失败带日志尾，不再无声卡在「验证计划任务」。
 - 3.0.19：去掉「应用内代理」设置页签（用户决定，与下载路线重复）：HapFQ 自身请求路线固定为原「自动」语义——下载代理腿经核心 SOCKS（核心未运行跳过）、版本检查直连失败回退核心/系统/环境代理、订阅更新按订阅路线设置；手动代理与强制直连两档移除，存档旧字段保留兼容不再生效。
 - 3.0.18：说明文字统一专用类 .desc（用户决定）：carddesc、段落 span.muted、div.muted 三种说明写法合一，样式只定义一处（11.5px、#94a3b8、行高 1.6）；.muted 只留行内功能灰字（状态/时间/提示槽）。视觉与 3.0.17 一致。
 - 3.0.17：说明文字样式补漏（用户真机截图）：设置页 TUN/网关等 div.muted 说明段落此前未被 3.0.16 的选择器覆盖，现与全站说明统一 11.5px、#94a3b8。

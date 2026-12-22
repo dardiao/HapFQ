@@ -372,10 +372,10 @@ impl AppWindow {
         // 建窗（退化为默认图标显示）
         #[cfg(target_os = "windows")]
         if titlebar.icon_strategy == hapfq_core::tray::TitlebarIconStrategy::HideIconStyle {
-            if hide_titlebar_icon(&window) {
-                log_window_line(data_dir, "titlebar-icon-hidden style=dlgmodalframe sysmenu=off");
+            if set_titlebar_icons(&window) {
+                log_window_line(data_dir, "titlebar-icon-set sized-fq");
             } else {
-                log_window_line(data_dir, "titlebar-icon-hide-failed");
+                log_window_line(data_dir, "titlebar-icon-set-failed");
             }
         }
         let webview_dir: PathBuf = data_dir.join("webview");
@@ -1001,28 +1001,24 @@ fn raise_foreground_windows(window: &Window) -> bool {
 /// 资源图标为共享句柄、本就不该销毁。任一步失败返回
 /// false，调用方留痕、退化为默认图标显示，不阻塞建窗。
 #[cfg(target_os = "windows")]
-fn hide_titlebar_icon(window: &Window) -> bool {
+fn set_titlebar_icons(window: &Window) -> bool {
     use tao::platform::windows::WindowExtWindows;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_SETICON, WS_EX_DLGMODALFRAME,
+        GetSystemMetrics, LoadIconW, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
     };
     unsafe {
         let hwnd = window.hwnd() as HWND;
         if hwnd == 0 {
             return false;
         }
-        // 任务栏/Alt-Tab 图标：显式设 exe 资源 FQ 图标
-        // （winresource set_icon 内嵌资源 ID 1）。3.0.5：按
-        // 系统度量取对应尺寸的图标分别设 ICON_BIG/ICON_SMALL
-        // （LoadIconW 只给默认尺寸，高 DPI 下任务栏缩放发糊/
-        // 取图回退链不可靠）；LoadImageW 取图失败的槽位回退
-        // LoadIconW 路径。标题栏图标槽被样式隐藏后小图标不
-        // 显示，任务栏在任何 DPI 下取到的都是 FQ、不会取到黑块
+        // 3.0.22（用户决定）：标题栏左上角图标保留并按系统
+        // 度量给对应尺寸的 FQ 图标（小图标槽 SM_CXSMICON、
+        // 任务栏/Alt-Tab SM_CXICON），不再隐藏；页面头大
+        // 图标已去除，避免上下两个图标重复
         let hinst = GetModuleHandleW(core::ptr::null());
-        // MAKEINTRESOURCE(1)：winresource 内嵌图标资源 ID 1
         let load_sized = |cx: i32, cy: i32| -> isize {
             if hinst == 0 {
                 return 0;
@@ -1044,83 +1040,18 @@ fn hide_titlebar_icon(window: &Window) -> bool {
                 small_icon = fq_icon;
             }
         }
-        let big_set = big_icon != 0;
-        if big_set {
+        let mut ok = true;
+        if big_icon != 0 {
             let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
+        } else {
+            ok = false;
         }
-        // 3.0.20：ICON_SMALL 显式设 NULL。原先设 FQ 小图标会让
-        // 标题栏图标槽重新显示（DLGMODALFRAME 隐藏被覆盖，
-        // 真机截图左上角仍有图标）；任务栏/Alt-Tab 用 ICON_BIG
-        let _ = small_icon;
-        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, 0);
-        // 样式法：扩展样式加 WS_EX_DLGMODALFRAME 后强制重绘边框
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_DLGMODALFRAME as isize);
-        let style_applied = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_DLGMODALFRAME as isize != 0;
-        if style_applied {
-            let _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            return big_set;
+        if small_icon != 0 {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small_icon as LPARAM);
+        } else {
+            ok = false;
         }
-        // 备选：样式没生效时挂正确构造的透明小图标（掩码全 1）
-        set_transparent_small_icon(hwnd) && big_set
-    }
-}
-
-/// 备选透明小图标（rc.9）：16×16、32bpp DIB 颜色位图全像素
-/// alpha=0 + 1bpp AND 掩码全 1（掩码位 1=透明，rc.8 掩码
-/// 全 0 是黑块根因）。DIBSection 保证 alpha 通道真实保留
-/// （CreateBitmap 的 DDB 不保证）。位图建图标后即可释放
-/// （系统已拷贝）；HICON 与窗口同寿，不 DestroyIcon。
-#[cfg(target_os = "windows")]
-fn set_transparent_small_icon(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-    use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, SendMessageW, ICONINFO, ICON_SMALL, WM_SETICON};
-    unsafe {
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: 16,
-                biHeight: 16,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [windows_sys::Win32::Graphics::Gdi::RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
-        };
-        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
-        let color = CreateDIBSection(0, &mut info, DIB_RGB_COLORS, &mut bits, 0, 0);
-        if color == 0 || bits.is_null() {
-            if color != 0 {
-                let _ = DeleteObject(color as HGDIOBJ);
-            }
-            return false;
-        }
-        // 16×16×4 字节全 0：每像素 alpha=0（全透明）
-        core::ptr::write_bytes(bits as *mut u8, 0, 16 * 16 * 4);
-        // AND 掩码：16×16 1bpp，每行 2 字节、共 32 字节全 0xFF
-        let mask_bits = [0xFFu8; 32];
-        let mask = CreateBitmap(16, 16, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
-        if mask == 0 {
-            let _ = DeleteObject(color as HGDIOBJ);
-            return false;
-        }
-        let icon_info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
-        let icon = CreateIconIndirect(&icon_info);
-        let _ = DeleteObject(color as HGDIOBJ);
-        let _ = DeleteObject(mask as HGDIOBJ);
-        if icon == 0 {
-            return false;
-        }
-        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon as LPARAM);
-        true
+        ok
     }
 }
 
