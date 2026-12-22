@@ -88,11 +88,28 @@ pub struct RsEntry {
     pub value: String,
 }
 
+/// 文本规则集条目上限（3.0.5）：解析达上限即停，防异常大清单爆内存。
+pub const MAX_TEXT_RULESET_ENTRIES: usize = 200_000;
+/// 文本规则集截断时写入 entries_error / 更新提示的文案（3.0.5）。
+pub const TEXT_RULESET_TRUNCATED_ERROR: &str = "条目超过 200000 上限，已截断";
+
 /// 文本解析统计：有效行（产出条目）与无效行（非空非注释但解析失败）。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ParseStats {
     pub valid_lines: usize,
     pub invalid_lines: usize,
+    /// 条目达 MAX_TEXT_RULESET_ENTRIES 上限被截断（3.0.5）：后续行未再解析
+    pub truncated: bool,
+}
+
+/// 截断时的 entries_error 文案（未截断返回空串）：守护构建 ResolvedRuleset
+/// 与规则集更新提示共用，保证口径一致。
+pub fn text_ruleset_entries_error(stats: &ParseStats) -> String {
+    if stats.truncated {
+        TEXT_RULESET_TRUNCATED_ERROR.to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn valid_domain_value(v: &str) -> Option<String> {
@@ -178,7 +195,8 @@ fn parse_text_line(raw: &str) -> Option<RsEntry> {
 }
 
 /// 解析文本规则集：空行与 `#` / `;` / `//` 注释行跳过（不计无效），
-/// 其余逐行解析，条目去重保序。返回 (条目, 统计)。
+/// 其余逐行解析，条目去重保序。条目达 MAX_TEXT_RULESET_ENTRIES 上限
+/// 即停（stats.truncated=true，仍返回已解析部分）。返回 (条目, 统计)。
 pub fn parse_text_ruleset(text: &str) -> (Vec<RsEntry>, ParseStats) {
     let mut seen: HashSet<(RsKind, String)> = HashSet::new();
     let mut entries: Vec<RsEntry> = Vec::new();
@@ -187,6 +205,10 @@ pub fn parse_text_ruleset(text: &str) -> (Vec<RsEntry>, ParseStats) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with("//") {
             continue;
+        }
+        if entries.len() >= MAX_TEXT_RULESET_ENTRIES {
+            stats.truncated = true;
+            break;
         }
         match parse_text_line(line) {
             Some(e) => {
@@ -577,6 +599,33 @@ pub fn expand_to_xray(entries: &[RsEntry], outbound: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_ruleset_truncates_at_entry_limit() {
+        // 超过上限：条目截断在 200000，truncated 置位且 entries_error 文案就绪
+        let mut text = String::new();
+        for i in 0..(MAX_TEXT_RULESET_ENTRIES + 5) {
+            text.push_str(&format!("d{i}.example.com\n"));
+        }
+        let (entries, stats) = parse_text_ruleset(&text);
+        assert_eq!(entries.len(), MAX_TEXT_RULESET_ENTRIES);
+        assert!(stats.truncated);
+        assert_eq!(stats.valid_lines, MAX_TEXT_RULESET_ENTRIES);
+        assert_eq!(text_ruleset_entries_error(&stats), "条目超过 200000 上限，已截断");
+        // 未超限：不截断、文案为空
+        let (entries2, stats2) = parse_text_ruleset("a.example.com\nb.example.com\n");
+        assert_eq!(entries2.len(), 2);
+        assert!(!stats2.truncated);
+        assert_eq!(text_ruleset_entries_error(&stats2), "");
+        // 恰好等于上限且无后续行：不误报截断
+        let mut exact = String::new();
+        for i in 0..MAX_TEXT_RULESET_ENTRIES {
+            exact.push_str(&format!("d{i}.example.com\n"));
+        }
+        let (entries3, stats3) = parse_text_ruleset(&exact);
+        assert_eq!(entries3.len(), MAX_TEXT_RULESET_ENTRIES);
+        assert!(!stats3.truncated);
+    }
 
     #[test]
     fn name_validation() {

@@ -30,7 +30,7 @@ HapFQ 只做管理面：节点与订阅管理、配置生成、进程与系统�
 从 GitHub Releases 下载对应平台的安装包：
 
 - **macOS**：双击 `HapFQ-<版本>-macos-arm64.pkg` 安装（未签名，首次打开需右键 → 打开放行）。安装后在「应用程序」中有 HapFQ.app 入口（Spotlight 可搜），双击即可拉起守护并打开页面；装完自动打开页面，首次使用注册账户后登录。
-- **Windows**：双击 `HapFQ-<版本>-windows-x86_64-setup.exe` 安装（未签名，SmartScreen 弹出时点「更多信息」→「仍要运行」）。安装会创建 TUN 计划任务，开启 TUN 时 Windows 可能弹 UAC 授权，属正常。装完自动启动守护并打开页面，登录时自动启动（可在安装向导里取消）。另有免安装的 portable zip，TUN 需以管理员身份运行包内 `tun-setup.ps1` 一次。
+- **Windows**：双击 `HapFQ-<版本>-windows-x86_64-setup.exe` 安装（未签名，SmartScreen 弹出时点「更多信息」→「仍要运行」）。安装会创建 TUN 计划任务，开启 TUN 时 Windows 可能弹 UAC 授权，属正常。装完自动启动守护并打开页面，登录时自动启动（可在安装向导里取消）。另有免安装的 portable zip，TUN 需以管理员身份运行包内 `tun-setup.ps1` 一次。Windows 仅支持 x64，ARM64 Windows 不支持（TUN 驱动不兼容）。
 
 日常使用顺序：打开页面 → 选节点或自动选最快 → 启动核心 → TUN 或系统代理二选一；停核心一步全关。
 

@@ -19,11 +19,40 @@ function Write-LaunchLog($msg) {
   } catch {}
 }
 
+function Get-ProbePorts {
+  # 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+  $ports = @()
+  $candidates = @((Join-Path $env:USERPROFILE '.hapfq\ui-port.txt'))
+  # SYSTEM 身份时 USERPROFILE 指向系统账户 profile，设置口文件不在那里：
+  # 再按 explorer 属主 SID 查 ProfileList 找交互用户 profile 兜底
+  try {
+    $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+    if ($exp) {
+      $sid = (Invoke-CimMethod -InputObject $exp -MethodName GetOwnerSid).Sid
+      if ($sid) {
+        $profilePath = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
+        if ($profilePath) { $candidates += (Join-Path $profilePath '.hapfq\ui-port.txt') }
+      }
+    }
+  } catch {}
+  foreach ($uiPortFile in $candidates) {
+    if (Test-Path $uiPortFile) {
+      $raw = (Get-Content $uiPortFile -Raw -ErrorAction SilentlyContinue)
+      if ($raw -and $raw.Trim() -match '^\d+$') {
+        $setPort = [int]$raw.Trim()
+        if ($setPort -ge 1 -and $setPort -le 65535) { $ports += $setPort; break }
+      }
+    }
+  }
+  foreach ($p in @(1949, 2017)) { if ($ports -notcontains $p) { $ports += $p } }
+  return $ports
+}
+
 function Get-DaemonVersion {
   # curl.exe 优先并绕系统代理（安装期系统代理可能指向死端口）；无 curl 回退 Invoke-WebRequest
-  # 页面口：新装 1949、已有安装保持原口（2017 或设置值），双口探活
+  # 页面口按探活顺序逐个试（设置口优先，新装 1949、旧安装 2017 兜底）
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-  foreach ($port in @(1949, 2017)) {
+  foreach ($port in (Get-ProbePorts)) {
     if ($curl) {
       $out = & curl.exe --noproxy '*' -s --max-time 2 "http://127.0.0.1:$port/api/version" 2>$null
       if ($out) { return ($out -join '') }

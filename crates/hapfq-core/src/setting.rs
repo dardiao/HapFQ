@@ -129,6 +129,11 @@ pub struct Setting {
     /// 文件下载（本体/核心/Geo/规则集/GFWList）改走镜像，API 检查不改写。
     /// 空 = 直连官方。校验与改写见 netroute。
     pub github_mirror: String,
+    /// 下载路线模式（3.0.5）：auto（默认，镜像+代理→官方+官方直连一起
+    /// 测速排序）| mirror（优先镜像）| proxy（优先代理）| direct（仅官方
+    /// 直连）。代理路线经当前核心本地 SOCKS 入口访问 GitHub 官方地址，
+    /// 核心未运行时该路线不可用并跳过。旧存档无此字段时默认 auto。
+    pub download_route_mode: String,
     /// 应用内代理模式：auto（默认，核心在跑经核心、没跑直连）| none（始终直连）
     /// | manual（手动代理优先）。作用于守护自身请求：版本检查、全部下载、订阅更新。
     pub app_proxy_mode: String,
@@ -153,6 +158,13 @@ pub struct Setting {
     /// （系统浏览器）。托盘菜单/桌面入口/恢复 pill 三入口统一按此判定；
     /// 浏览器模式即 2.6.x 行为。改此项不重启核心。
     pub page_open_mode: String,
+    /// 网关 DNS 上游（3.0.5）：网关模式下转发 DNS 查询的上游地址，
+    /// 形如 IP 或 IP:port（IPv6 可带方括号）。空 = 自动（取自定义 DNS
+    /// 首个纯 IP 条目，再回退 223.5.5.5:53，见 singbox_gen::gateway_dns_upstream_addr）。
+    pub gateway_dns_upstream: String,
+    /// 登录令牌有效期天数（3.0.5）：默认 30 天；0 = 永不过期（仍受
+    /// 闲置过期约束，见 session::session_expired）。范围 0–3650。
+    pub token_ttl_days: i64,
 }
 
 impl Setting {
@@ -172,6 +184,28 @@ impl Setting {
             Ok(())
         } else {
             Err(format!("定时自动测速间隔 {} 不合法：只能选关/1/3/6/12/24 小时", self.auto_speedtest_interval_hours))
+        }
+    }
+
+    /// 网关 DNS 上游校验（3.0.5）：空合法（自动）；非空须为 IP 或 IP:port
+    /// （端口 1–65535，IPv6 可写 [addr] 或 [addr]:port，裸 IPv6 按无端口处理）。
+    pub fn validate_gateway_dns(&self) -> Result<(), String> {
+        let v = self.gateway_dns_upstream.trim();
+        if v.is_empty() {
+            return Ok(());
+        }
+        match parse_ip_port(v) {
+            Some(_) => Ok(()),
+            None => Err(format!("网关 DNS 上游「{v}」不合法：应填 IP 或 IP:端口（如 223.5.5.5 或 223.5.5.5:53），端口须在 1–65535 之间")),
+        }
+    }
+
+    /// 登录令牌有效期校验（3.0.5）：0–3650 天，0 = 永不过期。
+    pub fn validate_token_ttl(&self) -> Result<(), String> {
+        if (0..=3650).contains(&self.token_ttl_days) {
+            Ok(())
+        } else {
+            Err(format!("登录令牌有效期 {} 天不合法：须在 0–3650 天之间（0 = 永不过期）", self.token_ttl_days))
         }
     }
 
@@ -201,7 +235,18 @@ impl Setting {
         // 多镜像：分号/逗号/换行分隔，逐项校验后以 ';' 连接归一（旧单镜像值兼容）
         let mirror = crate::netroute::normalize_github_mirrors(&self.github_mirror)?;
         crate::netroute::validate_app_proxy(&self.app_proxy_mode, &self.app_proxy_kind, &self.app_proxy_host, self.app_proxy_port)?;
+        crate::netroute::validate_download_route_mode(&self.download_route_mode)?;
         Ok(mirror)
+    }
+
+    /// 下载路线模式归一化：非法/空值回退 auto（旧 state 无此字段时 serde default 给 auto）。
+    pub fn normalized_download_route_mode(&self) -> &'static str {
+        match self.download_route_mode.trim() {
+            "mirror" => "mirror",
+            "proxy" => "proxy",
+            "direct" => "direct",
+            _ => "auto",
+        }
     }
 
     /// 手动代理 URL（manual 模式且字段合法时 Some）；auto/none 或字段非法为 None
@@ -222,6 +267,35 @@ impl Setting {
             _ => "leastPing",
         }
     }
+}
+
+/// 解析 IP 或 IP:port（网关 DNS 上游用，3.0.5）：无端口时补 53。
+/// IPv6 接受裸地址（无端口）与 [addr] / [addr]:port 两种写法；
+/// 裸 IPv6 与端口无法区分，按无端口处理。端口须在 1–65535。
+pub(crate) fn parse_ip_port(s: &str) -> Option<(std::net::IpAddr, u16)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // [IPv6] 或 [IPv6]:port
+    if let Some(rest) = s.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        let ip: std::net::IpAddr = addr.parse().ok()?;
+        if tail.is_empty() {
+            return Some((ip, 53));
+        }
+        let port: u16 = tail.strip_prefix(':')?.parse().ok()?;
+        return (port >= 1).then_some((ip, port));
+    }
+    // 纯 IP（IPv4 或裸 IPv6）
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return Some((ip, 53));
+    }
+    // IP:port（IPv4:port；裸 IPv6 已在上一步命中，不会走到这里）
+    let (host, port_s) = s.rsplit_once(':')?;
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    let port: u16 = port_s.parse().ok()?;
+    (port >= 1).then_some((ip, port))
 }
 
 /// 解析 DNS hosts 文本：每行 `域名=IP`，多 IP 逗号分隔；空行与 # 注释行跳过；
@@ -315,6 +389,7 @@ impl Default for Setting {
             allow_lan_ui: false,
             auto_speedtest_interval_hours: 0,
             github_mirror: String::new(),
+            download_route_mode: "auto".into(),
             app_proxy_mode: "auto".into(),
             app_proxy_kind: "socks5".into(),
             app_proxy_host: String::new(),
@@ -324,6 +399,8 @@ impl Default for Setting {
             auto_update_download: false,
             tray_enabled: true,
             page_open_mode: "window".into(),
+            gateway_dns_upstream: String::new(),
+            token_ttl_days: 30,
         }
     }
 }
@@ -356,6 +433,15 @@ mod tests {
         assert!(!s.auto_update_download);
         assert_eq!(v["githubMirror"], "");
         assert_eq!(v["appProxyMode"], "auto");
+        // 3.0.5 下载路线：旧 JSON 缺失时默认自动，非法值归一回自动
+        assert_eq!(s.download_route_mode, "auto");
+        assert_eq!(v["downloadRouteMode"], "auto");
+        assert_eq!(s.normalized_download_route_mode(), "auto");
+        let s3: Setting = serde_json::from_str(r#"{"downloadRouteMode":"proxy"}"#).unwrap();
+        assert_eq!(s3.normalized_download_route_mode(), "proxy");
+        let s4: Setting = serde_json::from_str(r#"{"downloadRouteMode":"bogus"}"#).unwrap();
+        assert_eq!(s4.normalized_download_route_mode(), "auto");
+        assert!(s4.validate_net_settings().is_err());
         assert_eq!(v["autoUpdateDownload"], false);
         // 2.6.0 托盘开关：旧 JSON 缺失时默认开（装包即有菜单栏图标）
         assert!(s.tray_enabled);
@@ -452,6 +538,41 @@ mod tests {
         // 新存档带 uiPort 时读存档值
         let cur: Ports = serde_json::from_str(r#"{"socks5":19490,"http":19491,"httpWithPac":19492,"api":0,"uiPort":1949}"#).unwrap();
         assert_eq!(cur.ui_port, 1949);
+    }
+
+    #[test]
+    fn gateway_dns_and_token_ttl_defaults_and_validation() {
+        // 旧 JSON 缺新字段：网关 DNS 上游默认空（自动）、令牌有效期默认 30 天
+        let s: Setting = serde_json::from_str(r#"{"logLevel":"info"}"#).unwrap();
+        assert_eq!(s.gateway_dns_upstream, "");
+        assert_eq!(s.token_ttl_days, 30);
+        let v = serde_json::to_value(Setting::default()).unwrap();
+        assert_eq!(v["gatewayDnsUpstream"], "");
+        assert_eq!(v["tokenTtlDays"], 30);
+        // 网关 DNS：空 / IP / IP:port / IPv6 合法；坏 IP、端口 0 与越界拒绝
+        let mut s = Setting::default();
+        for ok in ["", "223.5.5.5", "223.5.5.5:53", "223.5.5.5:5353", "::1", "[::1]", "[::1]:53", " 1.1.1.1 "] {
+            s.gateway_dns_upstream = ok.into();
+            assert!(s.validate_gateway_dns().is_ok(), "{ok}");
+        }
+        for bad in ["dns.example.com", "223.5.5.5:0", "223.5.5.5:70000", "223.5.5.5:abc", "999.1.1.1", "[::1]:0", "https://dns.google/dns-query"] {
+            s.gateway_dns_upstream = bad.into();
+            let e = s.validate_gateway_dns().unwrap_err();
+            assert!(e.contains("网关 DNS 上游"), "{bad}: {e}");
+        }
+        // 令牌有效期：0（永不过期）–3650 合法，越界拒绝
+        for ok in [0, 1, 30, 3650] {
+            s.token_ttl_days = ok;
+            assert!(s.validate_token_ttl().is_ok(), "{ok}");
+        }
+        for bad in [-1, 3651] {
+            s.token_ttl_days = bad;
+            assert!(s.validate_token_ttl().is_err(), "{bad}");
+        }
+        // parse_ip_port 规范化口径（无端口补 53）
+        assert_eq!(parse_ip_port("223.5.5.5"), Some(("223.5.5.5".parse().unwrap(), 53)));
+        assert_eq!(parse_ip_port("[2001:db8::1]:5353"), Some(("2001:db8::1".parse().unwrap(), 5353)));
+        assert_eq!(parse_ip_port("223.5.5.5:0"), None);
     }
 
     #[test]

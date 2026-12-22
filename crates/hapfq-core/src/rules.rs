@@ -309,7 +309,15 @@ fn parse_ext_outbound_decl(rest: &str) -> Result<ExtOutbound, String> {
 }
 
 pub fn parse_rules(text: &str) -> Result<Rules, String> {
+    parse_rules_all(text).map_err(|errs| errs.into_iter().next().unwrap_or_default())
+}
+
+/// 全量校验版 parse_rules（3.0.5）：逐行收集全部错误（文案同 parse_rules
+/// 的「第 N 行: ...」），无错误返回 Ok；有错误返回全部错误列表，
+/// 保存校验时可一次报全，不用改一条报一条。
+pub fn parse_rules_all(text: &str) -> Result<Rules, Vec<String>> {
     let mut out = Rules::default();
+    let mut errors: Vec<String> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -319,22 +327,60 @@ pub fn parse_rules(text: &str) -> Result<Rules, String> {
         let err = |e: String| format!("第 {ln} 行: {e}");
         if let Some(rest) = line.strip_prefix("outbound ") {
             // 声明行在 parse_rules 里只做语法校验，提取走 parse_ext_outbounds
-            parse_ext_outbound_decl(rest).map_err(err)?;
+            if let Err(e) = parse_ext_outbound_decl(rest) {
+                errors.push(err(e));
+            }
             continue;
         }
-        let (lhs, rhs) = line.split_once("->").ok_or_else(|| err(format!("规则缺少 '->': {line}")))?;
-        let outbound = check_outbound(rhs).map_err(err)?;
+        let Some((lhs, rhs)) = line.split_once("->") else {
+            errors.push(err(format!("规则缺少 '->': {line}")));
+            continue;
+        };
+        let outbound = match check_outbound(rhs) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(err(e));
+                continue;
+            }
+        };
         let lhs = lhs.trim();
         if lhs == "default" {
             out.default_outbound = outbound;
             continue;
         }
-        let (kind_s, value_s) = lhs.split_once(':').ok_or_else(|| err(format!("规则缺少类型前缀 '<kind>:': {line}")))?;
-        let kind = parse_kind(kind_s).map_err(err)?;
-        let value = check_value(kind, value_s).map_err(err)?;
-        out.rules.push(Rule { kind, value, outbound });
+        let Some((kind_s, value_s)) = lhs.split_once(':') else {
+            errors.push(err(format!("规则缺少类型前缀 '<kind>:': {line}")));
+            continue;
+        };
+        let kind = match parse_kind(kind_s) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(err(e));
+                continue;
+            }
+        };
+        match check_value(kind, value_s) {
+            Ok(value) => out.rules.push(Rule { kind, value, outbound }),
+            Err(e) => errors.push(err(e)),
+        }
     }
-    Ok(out)
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+/// 规则中引用的全部 geosite 类别（3.0.5）：去重保序，供保存校验时
+/// 逐类检查 sing-box 侧支持情况（见 singbox_gen::geosite_category_support）。
+pub fn geosite_categories(rules: &Rules) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in &rules.rules {
+        if r.kind == RuleKind::GeoSite && !out.contains(&r.value) {
+            out.push(r.value.clone());
+        }
+    }
+    out
 }
 
 /// 从规则文本提取全部 `outbound <name> = ...` 声明。
@@ -400,6 +446,8 @@ pub struct GeoAvailability {
     pub geosite_cn: bool,
     pub geosite_gfw: bool,
     pub geoip_cn: bool,
+    /// geosite-category-ads-all 规则集是否就绪（3.0.5）
+    pub geosite_ads: bool,
 }
 
 /// 求值目标核心风味：Xray（AsIs：域名目标不解析 IP 参与 ip 规则）与
@@ -656,6 +704,7 @@ fn singbox_expressible(rule: &Rule, geo: &GeoAvailability, ctx: &RuleEvalCtx) ->
         RuleKind::GeoSite => match rule.value.as_str() {
             "cn" => geo.geosite_cn,
             "gfw" | "geolocation-!cn" => geo.geosite_gfw,
+            "category-ads-all" => geo.geosite_ads,
             _ => false,
         },
         RuleKind::GeoIp => match rule.value.as_str() {
@@ -1511,6 +1560,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_rules_all_collects_every_error() {
+        // 多行多错全报：每条错误带自己的行号，正确行不产生错误
+        let text = "suffix:cn -> direct\nbogus:xx -> proxy\nip:999.1.1.1 -> direct\nmissing-arrow\nsuffix:example.com ->\ndefault -> proxy\n";
+        let errs = parse_rules_all(text).unwrap_err();
+        assert_eq!(errs.len(), 4, "{errs:?}");
+        assert!(errs[0].contains("第 2 行"), "{errs:?}");
+        assert!(errs[1].contains("第 3 行"), "{errs:?}");
+        assert!(errs[2].contains("第 4 行"), "{errs:?}");
+        assert!(errs[3].contains("第 5 行"), "{errs:?}");
+        // parse_rules 仍只返回第一个错误（文案不变）
+        let first = parse_rules(text).unwrap_err();
+        assert_eq!(first, errs[0]);
+        // 无错误时 Ok 且结果与 parse_rules 一致；outbound 声明错误也全量收集
+        let ok_text = "geosite:cn -> direct\ndefault -> proxy\n";
+        assert_eq!(parse_rules_all(ok_text).unwrap(), parse_rules(ok_text).unwrap());
+        let errs2 = parse_rules_all("outbound bad = socks(address: 1.2.3.4)\noutbound bad2 = socks(address: 1.2.3.4)\n").unwrap_err();
+        assert_eq!(errs2.len(), 2, "{errs2:?}");
+    }
+
+    #[test]
+    fn geosite_categories_dedupes_preserving_order() {
+        let r = parse_rules("geosite:category-ads-all -> block\ngeosite:cn -> direct\ngeoip:cn -> direct\ngeosite:gfw -> proxy\ngeosite:cn -> proxy\nsuffix:example.com -> proxy\ndefault -> proxy\n").unwrap();
+        assert_eq!(geosite_categories(&r), vec!["category-ads-all", "cn", "gfw"]);
+        let none = parse_rules("suffix:cn -> direct\ndefault -> proxy\n").unwrap();
+        assert!(geosite_categories(&none).is_empty());
+    }
+
+    #[test]
     fn ext_outbound_decl_parsed_and_validated() {
         let text = "outbound office = socks(address: 192.168.1.10, port: 1080, user: u1, pass: p1)\nsuffix:corp.example -> office\n";
         let obs = parse_ext_outbounds(text).unwrap();
@@ -1577,7 +1654,7 @@ mod tests {
     }
 
     fn geo_all() -> GeoAvailability {
-        GeoAvailability { geosite_cn: true, geosite_gfw: true, geoip_cn: true }
+        GeoAvailability { geosite_cn: true, geosite_gfw: true, geoip_cn: true, geosite_ads: true }
     }
 
     #[test]
@@ -1654,7 +1731,7 @@ mod tests {
         let h = evaluate_conn_rule(&r, CoreFlavor::Singbox, &geo_all(), "whitelist", &tgt(Some("ads.example.com"), None, Some(443)), Some("proxy")).unwrap();
         assert_eq!(h.description, "默认 → 代理", "sing-box 侧广告规则集未随附，应跳过后落默认");
         // 缺 geosite-gfw 时 blacklist 降级：国内直连 + 其余代理
-        let no_gfw = GeoAvailability { geosite_cn: true, geosite_gfw: false, geoip_cn: true };
+        let no_gfw = GeoAvailability { geosite_cn: true, geosite_gfw: false, geoip_cn: true, geosite_ads: false };
         let r = effective_rules("blacklist", "");
         let h = evaluate_conn_rule(&r, CoreFlavor::Singbox, &no_gfw, "blacklist", &tgt(Some("www.google.com"), None, Some(443)), Some("proxy")).unwrap();
         assert_eq!(h.description, "默认 → 代理");

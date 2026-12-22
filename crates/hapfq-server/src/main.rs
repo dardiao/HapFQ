@@ -15,7 +15,7 @@ use axum::{
 use rand::RngCore;
 use hapfq_core::{
     core_mgr::{observatory_pick, parse_observatory_log, CoreManager},
-    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_mirrors, route_attempts, MirrorProbe},
+    netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_download_routes, route_attempts, route_display_label, RouteKind, RouteProbe, ROUTE_DIRECT_ID, ROUTE_PROXY_ID},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules},
     selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
@@ -588,6 +588,12 @@ struct App {
     /// 给页面显示「恢复中」，恢复窗口内用户点停核心走保留偏好路径，防误触
     /// 清掉 TUN 偏好；起始时刻供显示兜底上限判定，阶段更新不重置）
     restoring: Mutex<Option<(String, std::time::Instant)>>,
+    /// 恢复代际（3.0.5 M8）：用户停核心/新一轮恢复 bump，旧恢复任务在
+    /// 每个 await 后复核代际，代际变了即让位，不再把核心拉回来
+    restore_gen: std::sync::atomic::AtomicU64,
+    /// 恢复整轮串行锁（3.0.5 M8）：守护重启恢复与在线更新失败恢复
+    /// 不许并发跑两轮（双轮会重复起核/重复关系统代理）
+    restore_op_lock: Mutex<()>,
     /// helper TUN 运行观测缓存（最近一次成功观测值与时刻）：托盘状态接口
     /// 3 秒超时观测不到时用它兜底落定，防 helper 偶发慢响应让托盘 TUN
     /// 状态抖动；观测到 helper 无响应（调用失败）时清空，不拿旧值冒充
@@ -625,6 +631,14 @@ struct App {
     /// 重拉后置位，GET /api/tray/status 取走（无 12 秒时效——托盘
     /// 启动时机不定）；窗口确认失败/退出托盘时清除，防重复弹窗
     restore_window_pending: std::sync::atomic::AtomicBool,
+    /// 恢复待办投递时刻与重投次数（3.0.5 UI#5）：托盘取走待办后
+    /// 10 秒内没 ack、窗口也没可见，最多重投 2 次，防待办被取走
+    /// 后托盘恰好崩溃/重拉导致窗口永远不回来
+    restore_sent_at_ms: std::sync::atomic::AtomicU64,
+    restore_redeliveries: std::sync::atomic::AtomicU32,
+    /// TUN sing-box 副本落后缓存（3.0.5）：(观测时刻 epoch, 是否落后)，
+    /// 60 秒内复用，免 get_tun 每轮 spawn 两个 sing-box version
+    tun_singbox_cache: Mutex<Option<(i64, bool)>>,
     /// 隐藏应用窗口待办（3.0.0-rc.4）：打开方式切到浏览器/桌面
     /// 入口浏览器路径置位，GET /api/tray/status 取走，托盘隐藏
     /// 窗口（落盘几何+上报显隐）；浏览器模式下窗口不得与浏览器
@@ -684,7 +698,7 @@ struct App {
     rescue_entry: Mutex<RescueEntryState>,
     /// 多镜像测速缓存：镜像列表（归一串）+ 测速时刻 + 每镜像结果；
     /// 10 分钟内复用，镜像列表变更即失效（key 对不上）
-    mirror_probe: Mutex<MirrorProbeCache>,
+    route_probe: Mutex<RouteProbeCache>,
     selfupdate_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// 本次守护进程的启动标识（每次启动都变）：页面探活等它变化才算重启成功，
     /// 避免旧守护还没退出时探活误报「已重启」
@@ -760,11 +774,19 @@ struct SelfUpdateState {
     /// 本次下载实际命中的来源（镜像名或「官方」），进度展示用
     download_via: String,
     started_at: i64,
+    /// 期望 SHA-256（GitHub digest，空=无 digest 只验大小；3.0.5 M2：
+    /// 停核安装前凭它复算，Ready 恢复凭它验大小，防下载后文件被换）
+    expected_sha256: String,
+    /// 期望大小（0=未知）
+    expected_size: u64,
+    /// 本次安装触发的 nonce（3.0.5 H2）：状态文件/结果文件凭它对账，
+    /// 旧残留状态不冒充本次。仅内存，不落盘
+    install_nonce: u64,
 }
 
 impl Default for SelfUpdateState {
     fn default() -> Self {
-        Self { phase: UpdatePhase::Idle, target_version: String::new(), downloaded_bytes: 0, total_bytes: 0, error: String::new(), installer_name: String::new(), download_via: String::new(), started_at: 0 }
+        Self { phase: UpdatePhase::Idle, target_version: String::new(), downloaded_bytes: 0, total_bytes: 0, error: String::new(), installer_name: String::new(), download_via: String::new(), started_at: 0, expected_sha256: String::new(), expected_size: 0, install_nonce: 0 }
     }
 }
 
@@ -809,7 +831,13 @@ impl SelfUpdateState {
         let phase = UpdatePhase::parse(meta.get("phase").and_then(|v| v.as_str()).unwrap_or("idle"));
         let target = meta.get("targetVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let name = sanitize_asset_name(meta.get("installerName").and_then(|v| v.as_str()).unwrap_or("")).unwrap_or_default();
-        let mut s = Self { target_version: target.clone(), installer_name: name.clone(), ..Self::default() };
+        let mut s = Self {
+            target_version: target.clone(),
+            installer_name: name.clone(),
+            expected_sha256: meta.get("expectedSha256").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            expected_size: meta.get("expectedSize").and_then(|v| v.as_u64()).unwrap_or(0),
+            ..Self::default()
+        };
         match phase {
             UpdatePhase::Downloading | UpdatePhase::Verifying => {
                 s.phase = UpdatePhase::Failed;
@@ -819,10 +847,17 @@ impl SelfUpdateState {
                 }
             }
             UpdatePhase::Ready => {
-                if !name.is_empty() && updates_dir().join(&name).exists() {
+                // 3.0.5 M2：Ready 恢复须验大小——文件被截断/替换后大小对不上
+                // 不再冒充就绪（哈希在停核安装前复算）
+                let expected_size = meta.get("expectedSize").and_then(|v| v.as_u64()).unwrap_or(0);
+                let actual_size = if name.is_empty() { 0 } else { file_size(&updates_dir().join(&name)) };
+                if !name.is_empty() && actual_size > 0 && (expected_size == 0 || actual_size == expected_size) {
                     s.phase = UpdatePhase::Ready;
-                    s.total_bytes = file_size(&updates_dir().join(&name));
+                    s.total_bytes = actual_size;
                     s.downloaded_bytes = s.total_bytes;
+                } else if !name.is_empty() && actual_size > 0 {
+                    s.phase = UpdatePhase::Failed;
+                    s.error = format!("已下载的安装包大小异常（期望 {expected_size} B，实际 {actual_size} B），请重新下载");
                 } else {
                     s.phase = UpdatePhase::Failed;
                     s.error = "已下载的安装包不存在，请重新下载".into();
@@ -850,7 +885,8 @@ impl SelfUpdateState {
     fn persist(&self) {
         write_meta("self-update.json", &json!({
             "phase": self.phase.as_str(), "targetVersion": self.target_version,
-            "installerName": self.installer_name, "error": self.error, "at": now_secs()
+            "installerName": self.installer_name, "error": self.error, "at": now_secs(),
+            "expectedSha256": self.expected_sha256, "expectedSize": self.expected_size
         }));
     }
 }
@@ -1896,6 +1932,9 @@ fn apply_backup(st: &mut State, b: BackupData) -> (usize, usize) {
     let counts = (b.nodes.len(), b.subscriptions.len());
     let local_core_path = st.setting.core_path.clone();
     let local_allow_lan_ui = st.setting.allow_lan_ui;
+    // 3.0.5 M5：页面口是本机监听口，备份恢复保留本机值——恢复
+    // 他机备份不得把页面口改到别处让当前页面失联（其余端口随备份走）
+    let local_ui_port = st.ports.ui_port;
     st.servers = b.nodes;
     st.subscriptions = b.subscriptions;
     st.rules_text = b.rules_text;
@@ -1904,6 +1943,7 @@ fn apply_backup(st: &mut State, b: BackupData) -> (usize, usize) {
     st.setting.core_path = local_core_path;
     st.setting.allow_lan_ui = local_allow_lan_ui;
     st.ports = b.ports;
+    st.ports.ui_port = local_ui_port;
     st.outbounds = b.outbounds;
     st.manual_group_name = b.manual_group_name;
     st.manual_groups = b.manual_groups;
@@ -1990,7 +2030,7 @@ async fn post_backup_restore(AxState(app): AxState<Shared>, Json(v): Json<Value>
         counts
     };
     log(&app, format!("配置已从备份恢复：{nodes} 个手动节点、{subscriptions} 个订阅")).await;
-    restart_if_running(&app).await;
+    let _ = restart_if_running(&app).await;
     // 备份可能改了端口：系统代理仍指向旧端口会黑洞，按新端口重写（与改端口同逻辑）
     {
         let (on, mode, ports) = {
@@ -2154,7 +2194,7 @@ fn verify_password(acc: &Account, password: &str) -> (bool, bool) {
             .unwrap_or(false);
         return (ok, false);
     }
-    if !acc.hash_hex.is_empty() && acc.hash_hex == legacy_hash_password(&acc.salt, password) {
+    if !acc.hash_hex.is_empty() && ct_eq_bytes(acc.hash_hex.as_bytes(), legacy_hash_password(&acc.salt, password).as_bytes()) {
         return (true, true);
     }
     (false, false)
@@ -2247,6 +2287,13 @@ async fn post_revoke_session(AxState(app): AxState<Shared>, headers: axum::http:
     let Some(username) = st.token_hashes.get(&current).cloned() else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
     };
+    // 落盘失败回滚点（3.0.5 M16）：注销只改了内存、盘上还在时
+    // 守护重启会让已注销会话复活——失败须把会话放回去
+    let saved_entry = (
+        st.token_hashes.get(&r.id).cloned(),
+        st.token_order.iter().position(|k| k == &r.id),
+        st.session_meta.get(&r.id).cloned(),
+    );
     let revoked = {
         let State { token_hashes, token_order, session_meta, .. } = &mut *st;
         hapfq_core::session::revoke_session(token_hashes, token_order, session_meta, &r.id, &username)
@@ -2255,6 +2302,16 @@ async fn post_revoke_session(AxState(app): AxState<Shared>, headers: axum::http:
         return fail("会话不存在或不属于当前账号");
     }
     if let Err(e) = save_state(&st) {
+        if let (Some(u), pos, meta) = saved_entry {
+            st.token_hashes.insert(r.id.clone(), u);
+            match pos {
+                Some(p) if p <= st.token_order.len() => st.token_order.insert(p, r.id.clone()),
+                _ => st.token_order.push(r.id.clone()),
+            }
+            if let Some(m) = meta {
+                st.session_meta.insert(r.id.clone(), m);
+            }
+        }
         return fail(format!("注销会话失败: {e}"));
     }
     let was_current = r.id == current;
@@ -2368,7 +2425,8 @@ fn page_notice_whitelisted(path: &str) -> bool {
 /// 路径），用户重新登录后再切，不再卡在只有切换按钮的页面。
 const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为应用窗口模式</h1><p>请在 HapFQ 应用窗口中操作（托盘菜单「打开 HapFQ 页面」）。如需改用浏览器页面，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
 const $=id=>document.getElementById(id);
-async function switchMode(token){const r=await fetch('/api/page-mode/browser',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}
+async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/browser',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
+setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&(j.data.windowFallback||j.data.pageOpenMode==='browser'))location.reload();}catch(e){}},2000);
 function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到浏览器模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
 fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到浏览器模式';}).catch(()=>{});
 $('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
@@ -2387,7 +2445,8 @@ boot();
 /// 永远能从浏览器进设置切换，不锁死。
 const BROWSER_NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为浏览器模式</h1><p>请在浏览器中操作 HapFQ（托盘菜单「打开 HapFQ 页面」会打开浏览器页面）。如需改回应用窗口，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
 const $=id=>document.getElementById(id);
-async function switchMode(token){const r=await fetch('/api/page-mode/window',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}
+async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/window',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
+setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&j.data.pageOpenMode==='window')location.reload();}catch(e){}},2000);
 function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到应用窗口模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
 fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到应用窗口模式';}).catch(()=>{});
 $('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
@@ -2402,10 +2461,17 @@ boot();
 /// 切到浏览器模式（3.0.3 互斥提示页专用）：需登录 token（auth_mw
 /// 正常鉴权）；切后应用窗口收起（与设置页切浏览器同口径）。
 async fn post_page_mode_browser(AxState(app): AxState<Shared>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     {
         let mut st = app.state.lock().await;
+        let old = st.setting.page_open_mode.clone();
         st.setting.page_open_mode = "browser".into();
-        let _ = save_state(&st);
+        if let Err(e) = save_state(&st) {
+            st.setting.page_open_mode = old;
+            return fail(format!("切换打开方式失败：{e}"));
+        }
     }
     pend_window_hide(&app, false);
     log(&app, "打开方式已切到浏览器（互斥提示页切换）：应用窗口将隐藏".into()).await;
@@ -2416,11 +2482,19 @@ async fn post_page_mode_browser(AxState(app): AxState<Shared>) -> Response {
 /// （auth_mw 正常鉴权）；切后托盘显示窗口（与设置页切回窗口
 /// 同口径：顺带打开托盘开关、置 show 待办、清隐藏类待办）。
 async fn post_page_mode_window(AxState(app): AxState<Shared>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
     {
         let mut st = app.state.lock().await;
+        let (old_mode, old_tray) = (st.setting.page_open_mode.clone(), st.setting.tray_enabled);
         st.setting.page_open_mode = "window".into();
         st.setting.tray_enabled = true;
-        let _ = save_state(&st);
+        if let Err(e) = save_state(&st) {
+            st.setting.page_open_mode = old_mode;
+            st.setting.tray_enabled = old_tray;
+            return fail(format!("切换打开方式失败：{e}"));
+        }
     }
     app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2502,6 +2576,7 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         .unwrap_or("")
         .to_string();
     let token_hash = sha256_hex(&token);
+    let mut auth_error = "unauthorized";
     let authed = if token.is_empty() {
         false
     } else {
@@ -2509,13 +2584,32 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         let mut st = app.state.lock().await;
         match st.token_hashes.get(&token_hash).cloned() {
             Some(username) => {
-                let ip = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
-                let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let surface = hapfq_core::session::session_surface(Some(&ua), req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()));
-                if hapfq_core::session::touch_session(&mut st.session_meta, &token_hash, &username, &ip, &ua, surface, now_secs(), 300) {
-                    let _ = save_state(&st);
+                // 3.0.5 M16：登录过期（绝对有效期 token_ttl_days + 7 天
+                // 闲置）——过期即注销该会话并明说，不再永久有效。
+                // 无 meta 的旧 token 跳过过期判定，touch 会补建 meta。
+                let expired = st.session_meta.get(&token_hash)
+                    .map(|m| hapfq_core::session::session_expired(m, now_secs(), st.setting.token_ttl_days))
+                    .unwrap_or(false);
+                if expired {
+                    st.token_hashes.remove(&token_hash);
+                    st.token_order.retain(|k| k != &token_hash);
+                    st.session_meta.remove(&token_hash);
+                    if let Err(e) = save_state(&st) {
+                        // 落盘失败不阻断注销（内存已移除；重启后该会话
+                        // 会再次被判过期注销），但留痕
+                        append_daemon_log(&format!("[{}] 过期会话注销落盘失败: {e}", chrono_like()));
+                    }
+                    auth_error = "登录已过期，请重新登录";
+                    false
+                } else {
+                    let ip = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
+                    let ua = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    let surface = hapfq_core::session::session_surface(Some(&ua), req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()));
+                    if hapfq_core::session::touch_session(&mut st.session_meta, &token_hash, &username, &ip, &ua, surface, now_secs(), 300) {
+                        let _ = save_state(&st);
+                    }
+                    true
                 }
-                true
             }
             None => false,
         }
@@ -2523,7 +2617,7 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
     if authed {
         next.run(req).await
     } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response()
+        (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": auth_error}))).into_response()
     }
 }
 
@@ -2547,20 +2641,29 @@ async fn post_account(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectI
     if !registration_allowed(peer.ip()) {
         return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "首次注册只能在本机页面完成（局域网来源已拒绝）"}))).into_response();
     }
-    if c.password.len() < 6 {
-        return fail("密码至少需要 6 个字符");
+    // 3.0.5 M16：注册校验——用户名非空≤64 字无控制字符，密码至少 8 位
+    let username = c.username.trim();
+    if username.is_empty() || username.chars().count() > 64 || username.chars().any(|ch| ch.is_control()) {
+        return fail("用户名不能为空、最多 64 字且不能含控制字符");
+    }
+    if c.password.chars().count() < 8 {
+        return fail("密码至少需要 8 个字符");
     }
     let mut st = app.state.lock().await;
     if st.account.is_some() {
         return fail("已有账号，请直接登录");
     }
+    let pw = c.password.clone();
+    let hash_phc = tokio::task::spawn_blocking(move || argon2_hash(&pw)).await.unwrap_or_default();
     st.account = Some(Account {
-        username: c.username.clone(),
+        username: username.to_string(),
         salt: String::new(),
         hash_hex: String::new(),
-        hash_phc: argon2_hash(&c.password),
+        hash_phc,
     });
     if let Err(e) = save_state(&st) {
+        // 落盘失败回滚内存账号，不留「内存有账号、盘上没有」的半状态
+        st.account = None;
         return fail(e.to_string());
     }
     drop(st);
@@ -2574,19 +2677,25 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     }
     let ip = peer.ip();
     let now = now_secs();
-    if let Some(remain) = login_locked_remaining(&*app.login_attempts.lock().await, ip, now) {
+    // 3.0.5 M16：失败计数锁跨校验全程持有——并发猜测不能在计数
+    // 落账前并行试完一批密码；Argon2 校验走 spawn_blocking，
+    // 不占 async 线程（校验数十毫秒级）。
+    let mut attempts = app.login_attempts.lock().await;
+    if let Some(remain) = login_locked_remaining(&attempts, ip, now) {
         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response();
     }
-    // 先克隆账号出锁再做 Argon2 校验（数十毫秒级），不占 state 锁阻塞全站请求
+    // 先克隆账号出 state 锁再做 Argon2 校验，不占 state 锁阻塞全站请求
     let acc = app.state.lock().await.account.clone();
     let Some(acc) = acc else {
-        register_login_failure(&mut *app.login_attempts.lock().await, ip, now);
+        register_login_failure(&mut attempts, ip, now);
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "还没有账号，请先注册"}))).into_response();
     };
-    let (pw_ok, needs_upgrade) = verify_password(&acc, &c.password);
+    let pw = c.password.clone();
+    let acc2 = acc.clone();
+    let (pw_ok, needs_upgrade) = tokio::task::spawn_blocking(move || verify_password(&acc2, &pw)).await.unwrap_or((false, false));
     if acc.username != c.username || !pw_ok {
         log(&app, format!("登录失败（来源 {ip}）")).await;
-        return match register_login_failure(&mut *app.login_attempts.lock().await, ip, now) {
+        return match register_login_failure(&mut attempts, ip, now) {
             Some(remain) => {
                 log(&app, format!("登录失败次数过多，来源 {ip} 已锁定 {remain} 秒")).await;
                 (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "error": format!("登录失败次数过多，已锁定，请 {remain} 秒后再试")}))).into_response()
@@ -2594,7 +2703,8 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
             None => fail("用户名或密码不正确"),
         };
     }
-    app.login_attempts.lock().await.remove(&ip);
+    attempts.remove(&ip);
+    drop(attempts);
     let mut st = app.state.lock().await;
     // 旧 SHA-256 账号：登录成功后透明升级为 Argon2id 并清空旧哈希
     if needs_upgrade {
@@ -2616,9 +2726,11 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     let surface = hapfq_core::session::session_surface(Some(ua), headers.get("x-hapfq-surface").and_then(|v| v.to_str().ok()));
     hapfq_core::session::record_login(&mut st.session_meta, &new_hash, &c.username, &ip.to_string(), ua, surface, now);
     log(&app, format!("登录成功（来源 {ip}）")).await;
-    // 只保留最近 20 个 token（按签发顺序淘汰最旧，避免无限增长）
+    // 只保留 20 个 token：真 LRU——先按最近活跃（last_seen）重排，
+    // 淘汰最久未用的（活跃中的旧设备不被新登录挤掉；3.0.5 M16）
     {
         let State { token_hashes, token_order, session_meta, .. } = &mut *st;
+        token_order.sort_by_key(|k| session_meta.get(k).map(|m| m.last_seen).unwrap_or(0));
         evict_old_tokens(token_hashes, token_order, &new_hash, 20);
         hapfq_core::session::prune_session_meta(session_meta, token_hashes);
     }
@@ -2628,27 +2740,96 @@ async fn post_login(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectInf
     ok(json!({"token": token}))
 }
 
-async fn get_version(AxState(app): AxState<Shared>) -> Response {
-    let (has_accounts, allow_lan_ui) = {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePasswordBody {
+    old_password: String,
+    new_password: String,
+}
+
+/// 修改密码（3.0.5 M16）：验旧密码后换 Argon2id 哈希并注销
+/// 全部会话（所有设备重新登录）；落盘失败回滚内存状态。
+async fn post_change_password(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap, Json(b): Json<ChangePasswordBody>) -> Response {
+    if !origin_host_ok(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请求来源与页面不一致，已拒绝"}))).into_response();
+    }
+    if b.new_password.chars().count() < 8 {
+        return fail("新密码至少需要 8 个字符");
+    }
+    if b.new_password == b.old_password {
+        return fail("新密码不能与旧密码相同");
+    }
+    let current = bearer_hash(&headers);
+    let acc = {
         let st = app.state.lock().await;
-        (st.account.is_some(), st.setting.allow_lan_ui)
+        if !st.token_hashes.contains_key(&current) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "unauthorized"}))).into_response();
+        }
+        st.account.clone()
+    };
+    let Some(acc) = acc else {
+        return fail("还没有账号");
+    };
+    let old_pw = b.old_password.clone();
+    let acc2 = acc.clone();
+    let (pw_ok, _) = tokio::task::spawn_blocking(move || verify_password(&acc2, &old_pw)).await.unwrap_or((false, false));
+    if !pw_ok {
+        return fail("旧密码不正确");
+    }
+    let new_pw = b.new_password.clone();
+    let hash_phc = tokio::task::spawn_blocking(move || argon2_hash(&new_pw)).await.unwrap_or_default();
+    let mut st = app.state.lock().await;
+    // 快照回滚点：落盘失败恢复旧哈希与全部会话
+    let saved_account = st.account.clone();
+    let saved_hashes = st.token_hashes.clone();
+    let saved_order = st.token_order.clone();
+    let saved_meta = st.session_meta.clone();
+    if let Some(a) = st.account.as_mut() {
+        a.hash_phc = hash_phc;
+        a.salt.clear();
+        a.hash_hex.clear();
+    }
+    st.token_hashes.clear();
+    st.token_order.clear();
+    st.session_meta.clear();
+    if let Err(e) = save_state(&st) {
+        st.account = saved_account;
+        st.token_hashes = saved_hashes;
+        st.token_order = saved_order;
+        st.session_meta = saved_meta;
+        return fail(format!("修改密码保存失败: {e}"));
+    }
+    drop(st);
+    log(&app, "密码已修改，全部登录会话已注销（所有设备需重新登录）".into()).await;
+    ok(json!({"revokedAll": true}))
+}
+
+async fn get_version(AxState(app): AxState<Shared>) -> Response {
+    let (allow_lan_ui, stored_ui_port, page_open_mode) = {
+        let st = app.state.lock().await;
+        (st.setting.allow_lan_ui, st.ports.ui_port, st.setting.page_open_mode.clone())
     };
     let running = core_running(&app).await;
     let env_override = app.env_override;
     let lan_ui = bind_is_lan(&app.bind_addr);
+    let bind_port = app.bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(0);
     let upd = app.update_check.lock().await.clone();
     let update_available = upd.latest.as_deref().map(|l| version_newer(l, VERSION)).unwrap_or(false);
     let su = app.selfupdate.lock().await.clone();
     ok(json!({
-        "version": VERSION, "os": std::env::consts::OS,
-        "hasAccounts": has_accounts, "running": running,
-        "bindAddr": app.bind_addr, "lanUi": lan_ui, "allowLanUi": allow_lan_ui,
+        "version": VERSION,
+        "running": running,
+        "bindAddr": app.bind_addr, "allowLanUi": allow_lan_ui,
         "bootId": app.boot_id, "envOverride": env_override,
-        "restartNeeded": !env_override && allow_lan_ui != lan_ui,
+        // 3.0.5 M5：restartNeeded 覆盖页面口维度（存储口≠监听口也需重启迁移）
+        "restartNeeded": !env_override && (allow_lan_ui != lan_ui || stored_ui_port != bind_port),
+        // 3.0.5 M22：提示页轮询凭这两项自愈（回退/模式变化即刷新）
+        "windowFallback": app.window_fallback.load(std::sync::atomic::Ordering::SeqCst),
+        "pageOpenMode": hapfq_core::tray::normalized_page_open_mode(&page_open_mode),
         "latestVersion": upd.latest, "updateAvailable": update_available,
         "localAhead": upd.latest.as_deref().map(|l| version_newer(VERSION, l)).unwrap_or(false),
         "updateReady": su.phase == UpdatePhase::Ready, "updateReadyVersion": su.target_version,
-        "releaseUrl": APP_RELEASE_URL, "updateCheckedAt": upd.checked_at
+        "releaseUrl": APP_RELEASE_URL
     }))
 }
 
@@ -2722,21 +2903,23 @@ fn current_main_family_is_xray(st: &State) -> bool {
     }
 }
 
-async fn get_state(AxState(app): AxState<Shared>) -> Response {
-    let running = core_running(&app).await;
+/// 完整状态 JSON（与 GET /api/state 同形）：订阅更新等变更接口回同形
+/// 响应，页面 applyState 不缺 rescueEntry/coreNotice 等附加字段。
+async fn state_json(app: &Shared) -> Value {
+    let running = core_running(app).await;
     let mut v = {
         let st = app.state.lock().await;
         state_value(&st, running)
     };
     // 桌面紧急恢复入口自检自愈（设置页按状态显示，缺失时指向 /Applications 保底入口）
-    let re = rescue_entry_status(&app).await;
+    let re = rescue_entry_status(app).await;
     // 守护重启恢复进度：页面核心开关据此显示「恢复中」并置灰，防恢复窗口误触
     // （显示兜底上限内才算恢复中，防恢复任务挂起时页面无限期置灰）
-    let restore_stage_text = restoring_display(&app).await;
+    let restore_stage_text = restoring_display(app).await;
     // 规则集部分展开状态：unsupported/warning/entriesError 从已解析规则集注入，
     // 页面规则集行据此显示「Xray 部分展开，跳过 N 条…」警告（与守护日志同口径）
     {
-        let resolved = resolved_rulesets(&app).await;
+        let resolved = resolved_rulesets(app).await;
         if let Some(arr) = v.get_mut("rulesets").and_then(|r| r.as_array_mut()) {
             for item in arr.iter_mut() {
                 let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
@@ -2765,7 +2948,7 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
         };
         match eff {
             Some(eff) => {
-                let resolved = resolved_rulesets(&app).await;
+                let resolved = resolved_rulesets(app).await;
                 hapfq_core::rules::xray_ruleset_warnings(&eff, &resolved)
             }
             None => Vec::new(),
@@ -2776,6 +2959,14 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
         obj.insert("restoring".into(), json!(restore_stage_text.is_some()));
         obj.insert("restoreStage".into(), json!(restore_stage_text.unwrap_or_default()));
         obj.insert("rulesetWarnings".into(), json!(ruleset_warnings));
+        // Geo 规则文件可用性（3.0.5 M18）：页面据此提示缺失类别
+        {
+            let geo = hapfq_core::singbox_gen::geo_availability(&data_dir().join("rules"));
+            obj.insert("geoAvailability".into(), json!({
+                "geositeCn": geo.geosite_cn, "geoipCn": geo.geoip_cn,
+                "geositeGfw": geo.geosite_gfw, "geositeAds": geo.geosite_ads,
+            }));
+        }
         // 托盘开关状态：页面顶栏据此显示「托盘已关闭」恢复入口，
         // 防退出托盘后用户以为托盘坏了（2026-12-20 真机）
         obj.insert("trayEnabled".into(), json!(app.state.lock().await.setting.tray_enabled));
@@ -2794,7 +2985,11 @@ async fn get_state(AxState(app): AxState<Shared>) -> Response {
         let save_err = std::fs::read_to_string(data_dir().join("save-error.txt")).unwrap_or_default();
         obj.insert("saveError".into(), json!(save_err.trim()));
     }
-    ok(v)
+    v
+}
+
+async fn get_state(AxState(app): AxState<Shared>) -> Response {
+    ok(state_json(&app).await)
 }
 
 #[derive(Deserialize)]
@@ -2838,7 +3033,7 @@ fn import_response_warn(st: &State, imported: usize, skipped: &[String], kind: &
     if let Some(obj) = v.as_object_mut() {
         obj.insert("imported".into(), json!(imported));
         obj.insert("skipped".into(), json!(skipped.iter().take(10).collect::<Vec<_>>()));
-        obj.insert("skippedCount".into(), json!(skipped.len()));
+        obj.insert("skippedCount".into(), json!(hapfq_core::subscription::skipped_total(skipped)));
         obj.insert("importKind".into(), json!(kind));
         obj.insert("cleaned".into(), json!(cleaned));
         obj.insert("deduped".into(), json!(deduped));
@@ -2926,11 +3121,28 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
     if nodes.is_empty() {
         return fail(format!("没有可解析的节点链接（vmess/vless/trojan/ss/socks/http/hysteria2/tuic/anytls/juicity；跳过 {} 条：{}）", skipped.len(), skipped.first().cloned().unwrap_or_default()));
     }
-    let n = nodes.len();
-    st.servers.extend(nodes);
-    let _ = save_state(&st);
-    log(app, format!("import {n} server(s), {} skipped", skipped.len())).await;
-    import_response(&st, n, &skipped, "server", 0)
+    // 3.0.5：手动导入去重（与既有手动节点同身份跳过）+ 总量封顶，
+    // 防重复粘贴把节点列表撑爆
+    const MAX_MANUAL_SERVERS: usize = 2000;
+    let existing: std::collections::HashSet<String> = st.servers.iter().map(|n| n.identity_key()).collect();
+    let mut added = 0usize;
+    let mut deduped = 0usize;
+    for node in nodes {
+        if existing.contains(&node.identity_key()) {
+            deduped += 1;
+            continue;
+        }
+        if st.servers.len() >= MAX_MANUAL_SERVERS {
+            return fail(format!("手动节点已达上限 {MAX_MANUAL_SERVERS} 个，未继续导入（已导入 {added} 个，去重跳过 {deduped} 个）"));
+        }
+        st.servers.push(node);
+        added += 1;
+    }
+    if let Err(e) = save_state(&st) {
+        return fail(format!("导入保存失败：{e}"));
+    }
+    log(app, format!("import {added} server(s), {} skipped, {deduped} deduped", skipped.len())).await;
+    import_response(&st, added, &skipped, "server", 0)
 }
 
 /// 节点定位只认 locator 字符串：server:N | sub:M:N | sub:M（整条订阅）| auto:...
@@ -3436,7 +3648,7 @@ async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> 
         hapfq_core::speedtest::start_temp_socks_juicity(&node, &j, &x, &server_addr).await
     } else if node.uses_singbox() {
         let p = ensure_singbox(app).await.map_err(|e| format!("sing-box 未就绪: {e}"))?;
-        hapfq_core::speedtest::start_temp_socks_singbox(&node, &p).await
+        hapfq_core::speedtest::start_temp_socks_singbox(&node, &p, &setting).await
     } else {
         ensure_pin(app, locator, &mut node).await;
         let x = find_xray(&setting).ok_or("xray 核心未就绪，无法检测该节点")?;
@@ -3583,7 +3795,24 @@ fn home_dir() -> String {
 /// 执行时原子补写；postinstall 另在 /Applications 写保底正本，设置页可下载入口文件手动
 /// 放桌面（三重兜底）。Windows 桌面快捷方式由安装器管理，不在此列。
 const RESCUE_ENTRY_NAME: &str = "HapFQ紧急恢复.command";
-const RESCUE_ENTRY_CONTENT: &str = "#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n";
+/// 恢复入口内容（与 postinstall write_rescue_entry 同文案，3.0.5）：
+/// 二进制可执行则跑 rescue；否则逐服务关系统代理恢复直连并提示
+/// 重装（程序文件损坏时页面与 rescue 都靠不住，先保直连）。
+const RESCUE_ENTRY_CONTENT: &str = r#"#!/bin/zsh
+if [ -x /usr/local/hapfq/hapfq ]; then
+  /usr/local/hapfq/hapfq rescue
+else
+  echo "HapFQ 程序文件缺失或不可执行，正在关闭系统代理恢复直连…"
+  networksetup -listallnetworkservices | tail -n +2 | while IFS= read -r svc; do
+    case "$svc" in \**) svc=${svc#?} ;; esac
+    [ -n "$svc" ] || continue
+    networksetup -setwebproxystate "$svc" off
+    networksetup -setsecurewebproxystate "$svc" off
+    networksetup -setsocksfirewallproxystate "$svc" off
+  done
+  echo "系统代理已关闭。请重新安装 HapFQ 后再使用。"
+fi
+"#;
 
 #[derive(Default)]
 struct RescueEntryState {
@@ -3935,18 +4164,67 @@ fn env_proxy_url() -> Option<String> {
     None
 }
 
-/// 守护自身请求的路线（应用内代理设置驱动，纯选择逻辑在 netroute::route_attempts）：
-/// auto 维持既有多路线（核心 SOCKS -> 系统代理 -> 环境代理 -> 直连）；
-/// manual 手动代理优先、直连兜底；none 始终直连。
-/// 直连 GitHub 在国内多半不通，曾让 TUN 安装卡在下载 sing-box、密码框迟迟不弹；
-/// 有 HapFQ 核心时不必另开 VPN，下载直接走 HapFQ 自己的节点出口。
-async fn download_proxy_attempts(app: &Shared) -> Vec<(String, Vec<String>)> {
+/// 代理路线的 curl 参数（3.0.5 下载路线）：经当前核心本地 SOCKS 入口
+/// 访问 GitHub 官方地址。应用内代理 manual 时用手动代理 URL；none 时
+/// 代理路线不可用；auto 时核心未运行不可用（返回 None，调用方跳过
+/// 该路线不报错）。直连 GitHub 在国内多半不通，有核心时下载直接走
+/// HapFQ 自己的节点出口，不必另开 VPN。
+async fn proxy_route_args(app: &Shared) -> Option<Vec<String>> {
     let (mode, manual_url, socks_port) = {
         let st = app.state.lock().await;
         (st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url(), st.ports.socks5)
     };
-    let attempts = route_attempts(&mode, manual_url, core_running(app).await, socks_port, macos_system_proxy_url(app).await, env_proxy_url(), false);
-    attempts.into_iter().map(|(label, url)| (label, curl_proxy_args(url.as_deref()))).collect()
+    match mode.as_str() {
+        "manual" => manual_url.map(|u| curl_proxy_args(Some(&u))),
+        "none" => None,
+        _ => {
+            if core_running(app).await {
+                Some(curl_proxy_args(Some(&format!("socks5h://127.0.0.1:{socks_port}"))))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// GitHub API 检查的路线（3.0.5）：版本检查主路径不变（直连官方 API），
+/// 直连失败时回退代理路线（核心运行时经核心 SOCKS），再系统/环境代理。
+/// 应用内代理 manual 时手动代理优先（既有语义）、none 时始终直连。
+async fn api_attempts(app: &Shared) -> Vec<(String, Vec<String>)> {
+    let (mode, manual_url, socks_port) = {
+        let st = app.state.lock().await;
+        (st.setting.app_proxy_mode.clone(), st.setting.manual_proxy_url(), st.ports.socks5)
+    };
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut push = |label: &str, url: Option<String>| {
+        let args = curl_proxy_args(url.as_deref());
+        if out.iter().any(|(_, a)| *a == args) {
+            return;
+        }
+        out.push((label.to_string(), args));
+    };
+    match mode.as_str() {
+        "manual" => {
+            if let Some(u) = manual_url {
+                push("手动代理", Some(u));
+            }
+            push("直连", None);
+        }
+        "none" => push("直连", None),
+        _ => {
+            push("直连", None);
+            if core_running(app).await {
+                push("HapFQ SOCKS", Some(format!("socks5h://127.0.0.1:{socks_port}")));
+            }
+            if let Some(u) = macos_system_proxy_url(app).await {
+                push("系统代理", Some(u));
+            }
+            if let Some(u) = env_proxy_url() {
+                push("环境代理", Some(u));
+            }
+        }
+    }
+    out
 }
 
 /// 订阅抓取路线（纯函数，便于单测）。返回 (路线名, 代理 URL)，代理 URL 为 None 表示直连。
@@ -4036,9 +4314,37 @@ async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, h
 
 /// 单条路线抓取：proxy 为 None 时显式 no_proxy（reqwest 默认会读环境变量代理，
 /// 直连路线必须关掉它，否则「直连」名不副实）。
+/// URL 主机是否为私网/本机（IP 字面量 + localhost；域名解析到
+/// 私网的 DNS rebinding 不在此列，订阅抓取另有大小/超时上限）
+fn url_host_is_private(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else { return true };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => false,
+    }
+}
+
 async fn fetch_subscription_via(url: &str, proxy: Option<&str>) -> Result<(String, hapfq_core::subscription::SubHeaders), String> {
+    // 3.0.5：重定向逐跳复检目标主机——公网订阅 302 到私网/本机
+    // 服务时拒绝跟随（初始 URL 是用户自己填的，不在此拦；
+    // 导入时另有私网提示）
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("重定向次数过多");
+        }
+        if url_host_is_private(attempt.url()) {
+            return attempt.error("订阅重定向指向私网/本机地址，已拒绝");
+        }
+        attempt.follow()
+    });
     let mut b = reqwest::Client::builder()
         .user_agent(concat!("hapfq/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirect_policy)
         .timeout(Duration::from_secs(30));
     b = match proxy {
         Some(p) => b.proxy(reqwest::Proxy::all(p).map_err(|e| e.to_string())?),
@@ -4398,33 +4704,34 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
         }
     }
     log(app, format!("sing-box 未找到，自动下载 {tag}（{platform}，分段并行+断点续传）…")).await;
-    // 依次尝试 HapFQ SOCKS、系统代理、直连；分段文件跨路线保留续传。
-    // 设置了 GitHub 镜像时先走镜像地址，下载或安装校验失败再回退官方地址重下
-    let attempts = download_proxy_attempts(app).await;
-    let route_names: Vec<&str> = attempts.iter().map(|(n, _)| n.as_str()).collect();
+    // 下载路线（3.0.5）：按下载路线模式排序逐条尝试（镜像/代理/直连），
+    // 分段文件跨同地址路线保留续传；换到不同地址（镜像↔官方）时全清重下，
+    // 防镜像同大小错文件混拼。校验标准不降（钉值+真核心 version）。
+    let routes = build_download_routes(app, &url, true).await;
+    let route_names: Vec<&str> = routes.iter().map(|r| r.label.as_str()).collect();
     log(app, format!("sing-box 下载路线依次尝试: {}", route_names.join(" -> "))).await;
     let seg_dir = tmp_dir.join("segs");
     let _ = std::fs::create_dir_all(&seg_dir);
-    let candidates = mirror_candidates_dl(&url, &ranked_mirrors(app).await);
     let mut last_err = String::new();
-    for (ci, (dl_url, mirror_name)) in candidates.iter().enumerate() {
-    if ci > 0 {
-        match mirror_name {
-            Some(m) => log(app, format!("sing-box 上一个镜像下载失败，换镜像 {m} 重试")).await,
-            None => log(app, "sing-box 镜像下载失败，已回退官方地址重试".into()).await,
+    let mut prev_url = String::new();
+    for (ri, route) in routes.iter().enumerate() {
+    if route.url != prev_url {
+        if ri > 0 {
+            log(app, format!("sing-box 上一条路线失败，换路线 {} 重试", route.label)).await;
+            // 换地址：上一来源可能给了同大小的错文件，分段与成品全清重下
+            let _ = std::fs::remove_dir_all(&seg_dir);
+            let _ = std::fs::create_dir_all(&seg_dir);
+            let _ = std::fs::remove_file(&tar_path);
         }
-        // 镜像可能给了同大小的错文件：分段与成品全清，官方地址从头下
-        let _ = std::fs::remove_dir_all(&seg_dir);
-        let _ = std::fs::create_dir_all(&seg_dir);
-        let _ = std::fs::remove_file(&tar_path);
+        prev_url = route.url.clone();
     }
-    let mut total: Option<u64> = None;
+    let label = &route.label;
+    let extra = &route.extra;
+    let dl_url = &route.url;
     let mut downloaded = false;
-    for (label, extra) in &attempts {
+    {
         set_install_step(app, format!("下载 sing-box（{label}）…")).await;
-        if total.is_none() {
-            total = remote_size(extra, dl_url).await;
-        }
+        let total = remote_size(extra, dl_url).await;
         let result: Result<(), String> = match total {
             Some(total_bytes) if total_bytes > 0 => {
                 // 6 分段并行
@@ -4503,23 +4810,22 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
             Ok(()) => {
                 downloaded = true;
                 log(app, format!("sing-box 下载成功（路线: {label}）")).await;
-                break;
             }
             Err(e) => {
                 last_err = e;
-                log(app, format!("sing-box 下载尝试失败（{label}）: {last_err}（已下载部分保留，下次续传）")).await;
+                log(app, format!("sing-box 下载尝试失败（{label}）: {last_err}（已下载部分保留，换路线续传）")).await;
             }
         }
     }
     if downloaded {
-        // 安装前验钉值：镜像给了同大小错文件时在这里拦下，换候选重下（校验标准不降）
+        // 安装前验钉值：某路线给了同大小错文件时在这里拦下，换路线重下（校验标准不降）
         if let Err(e) = verify_pinned_asset(&tar_path, SINGBOX_SHA256, &asset) {
             last_err = e;
             let _ = std::fs::remove_dir_all(&seg_dir);
             let _ = std::fs::create_dir_all(&seg_dir);
             let _ = std::fs::remove_file(&tar_path);
-            if mirror_name.is_some() && ci + 1 < candidates.len() {
-                log(app, format!("sing-box 下载包校验失败（{last_err}），换下一个候选重试")).await;
+            if ri + 1 < routes.len() {
+                log(app, format!("sing-box 下载包校验失败（{last_err}），换下一条路线重试")).await;
                 continue;
             }
             set_install_step(app, "").await;
@@ -4531,10 +4837,10 @@ async fn ensure_singbox_download(app: &Shared) -> Result<PathBuf, String> {
                 return Ok(target);
             }
             Err(e) => {
-                // 镜像包安装校验失败（解压/version 不过）：回退官方地址重下；官方也失败才报错
+                // 本路线包安装校验失败（解压/version 不过）：换下一条路线重下；全部失败才报错
                 last_err = e;
-                if mirror_name.is_some() && ci + 1 < candidates.len() {
-                    log(app, format!("sing-box 镜像包安装校验失败（{last_err}），换下一个候选重试")).await;
+                if ri + 1 < routes.len() {
+                    log(app, format!("sing-box 本路线包安装校验失败（{last_err}），换下一条路线重试")).await;
                     continue;
                 }
                 set_install_step(app, "").await;
@@ -4746,10 +5052,12 @@ async fn stop_juicity_clients(app: &Shared) {
 async fn ensure_rulesets(app: &Shared) {
     let dir = rules_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let jobs: [(&str, &str); 3] = [
+    let jobs: [(&str, &str); 4] = [
         ("geosite-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"),
         ("geoip-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"),
         ("geosite-gfw.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-%21cn.srs"),
+        // 3.0.5 M18：广告类别规则集（geosite:category-ads-all 的 sing-box 载体）
+        ("geosite-category-ads-all.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"),
     ];
     // 下载走统一通道（应用内代理路线 + GitHub 镜像，单条路线上限 25 秒）：
     // 直连 raw.githubusercontent.com 在国内常卡满超时，三个规则集串行直连能让 TUN 开启干等几分钟。
@@ -4808,7 +5116,12 @@ async fn ensure_rulesets(app: &Shared) {
 /// 用系统 openssl 抓对端证书 SHA256 指纹（Mac 自带 LibreSSL 的 s_client/x509 均支持）
 async fn fetch_cert_pin(node: &hapfq_core::Node) -> Option<String> {
     let sni = if node.sni.is_empty() { node.address.clone() } else { node.sni.clone() };
-    let target = format!("{}:{}", node.address, node.port);
+    // IPv6 地址补方括号（openssl -connect 要求 [addr]:port 形式）
+    let target = if node.address.contains(':') && !node.address.starts_with('[') {
+        format!("[{}]:{}", node.address, node.port)
+    } else {
+        format!("{}:{}", node.address, node.port)
+    };
     let out = tokio::time::timeout(
         Duration::from_secs(8),
         tokio::process::Command::new("openssl")
@@ -5120,6 +5433,16 @@ async fn wait_observatory_alive(app: &Shared, setting: &hapfq_core::setting::Set
 
 async fn tun_rollback(app: &Shared, reason: &str) {
     let _ = helper_call(helper::stop).await;
+    // 3.0.5 M11：停 TUN 后确认 helper 确实停了（3 秒），未确认
+    // 明说——残留 TUN 与随后非 TUN 核心并存会双重接管流量
+    let stop_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while helper_call(helper::status).await.flatten().unwrap_or(false) && std::time::Instant::now() < stop_deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if helper_call(helper::status).await.flatten().unwrap_or(false) {
+        log(app, "warning: TUN 停止未确认（helper 仍报告运行中），请检查 TUN 状态".into()).await;
+        set_core_notice(app, "TUN 停止未确认：辅助服务仍报告 TUN 运行中，请到 TUN 卡检查状态", "error").await;
+    }
     *app.tun_native.lock().await = false;
     // 不清 tun_enabled/gateway_enabled 偏好：探测/自检多为瞬时失败（更新后路由未就绪、
     // 节点握手慢），清偏好会让 TUN 永久关掉且更新恢复失效。偏好保留，看门狗退避重试；
@@ -5195,6 +5518,12 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
     cidrs.dedup();
     domains.sort();
     domains.dedup();
+    // 3.0.5：observatory 等待+探测窗口内抑制标记可能被写入
+    // （rescue/手动停核心），拉起 TUN 前再复检一次
+    if auto_restore_suppressed() {
+        log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
+        return Err("自动恢复已被抑制，跳过 TUN 启动".into());
+    }
     let gen_ctx = hapfq_core::chain::GenCtx { rulesets, chain: None };
     let chain = hapfq_core::singbox_gen::generate_singbox_tun_chain_ctx(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds, &gen_ctx);
     match helper_start_tun(app, chain).await {
@@ -5549,7 +5878,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     let juicity_originals: Vec<Node> = snapshot_nodes.iter().filter(|n| n.protocol == Protocol::Juicity).cloned().collect();
     let mut provider_keys: Vec<String> = if has_chain { hapfq_core::chain::plan_providers(&graph).into_iter().collect() } else { Vec::new() };
     provider_keys.sort();
-    let chain_ports = hapfq_core::juicity::alloc_chain_ports(juicity_originals.len() + provider_keys.len(), &hapfq_core::juicity::reserved_ports(&ports));
+    // 3.0.5：端口段不足明确报错，不再索引越界 panic
+    let chain_ports = hapfq_core::juicity::alloc_chain_ports(juicity_originals.len() + provider_keys.len(), &hapfq_core::juicity::reserved_ports(&ports))?;
     let mut juicity_port_of: std::collections::HashMap<String, u16> = Default::default();
     let mut juicity_pairs: Vec<(Node, u16)> = Vec::new();
     for (i, n) in juicity_originals.iter().enumerate() {
@@ -5630,6 +5960,17 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                 log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
                 return Box::pin(start_core_tun_locked(app, false)).await;
             }
+            // 3.0.5 H1：原生 TUN 启动前先停旧的本地核心并确认退出——
+            // 旧核心还占着 SOCKS/HTTP 口时 helper 的 sing-box bind 冲突
+            // 起不来（切节点/重启核心必现）。停不掉则 fail-stop 报错，
+            // 不双核心抢端口。start_core_inner 持 core_op_lock，停核
+            // 只能内联（stop_core 会重入死锁）。
+            if let Some(mut old) = app.core.lock().await.take() {
+                if !stop_taken_core_confirmed(&mut old).await {
+                    return Err("旧核心进程未能停止，TUN 启动中止（防双核心抢端口）；请稍后重试或重启守护".into());
+                }
+                log(app, "TUN 原生启动前已停旧核心".into()).await;
+            }
             match helper_start_tun(app, cfg).await {
                 Ok(()) => {}
                 Err(e) => {
@@ -5666,6 +6007,12 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                 return Box::pin(start_core_tun_locked(app, false)).await;
             }
             log(app, "TUN self-check passed (traffic captured)".into()).await;
+            {
+                // 与非原生路径一致记运行意图（崩溃恢复/稳定判定共用）
+                let mut cc = app.core_crash.lock().await;
+                cc.intent = true;
+                cc.started_at = Some(std::time::Instant::now());
+            }
             log(app, format!("core started (TUN native): {} via sing-box helper (socks {})", node_name, ports.socks5)).await;
             traffic_set_source(app, TrafficSource::Singbox, None, CLASH_API_PORT, node_tags).await;
             gateway_on_tun_up(app).await;
@@ -5689,9 +6036,12 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         })?;
         (cfg_path, core_path)
     };
-    // 先停旧核再起新核：否则新核 bind SOCKS 口失败，而等待循环连上旧核误报成功，旧核成孤儿占着端口
+    // 先停旧核再起新核：否则新核 bind SOCKS 口失败，而等待循环连上旧核误报成功，旧核成孤儿占着端口。
+    // 3.0.5 M11：停后确认进程退出（2 秒），停不掉 fail-stop，不双核心抢端口
     if let Some(mut old) = app.core.lock().await.take() {
-        old.stop().await;
+        if !stop_taken_core_confirmed(&mut old).await {
+            return Err("旧核心进程未能停止，启动中止（防双核心抢端口）；请稍后重试或重启守护".into());
+        }
     }
     let mut mgr = CoreManager::new(&core_path, &cfg_path);
     mgr.start().await.map_err(|e| e.to_string())?;
@@ -5943,7 +6293,12 @@ async fn core_start(app: &Shared) -> Result<(), String> {
     // rescue 标记不带快照，只清标记，TUN 仍需用户手动开启。
     let marker = read_no_auto_restore_in(&data_dir());
     let snapshot = marker.as_ref().filter(|m| m.restore_on_manual_start && m.prefs.any()).map(|m| m.prefs.clone());
-    if marker.is_some() {
+    // 3.0.5 M7：rescue 标记（不带手动启动快照）下手动启动核心只起
+    // 核心、TUN 保持关闭——标记留到启动完成后再清，启动途中
+    // start_core_inner 凭抑制跳过 TUN；起完清标记并明说，TUN 由
+    // 用户手动开（开 TUN 本身也会清标记）。快照标记照旧先清。
+    let rescue_marker = marker.as_ref().map(|m| !m.restore_on_manual_start).unwrap_or(false);
+    if marker.is_some() && !rescue_marker {
         clear_no_auto_restore();
     }
     if let Some(snap) = snapshot {
@@ -5963,13 +6318,24 @@ async fn core_start(app: &Shared) -> Result<(), String> {
     if core_start_action(core_running(&app).await) == CoreStartAction::RestartPreservePrefs {
         log(&app, "核心已在运行：按重启处理（保留 TUN/网关偏好，TUN 随核心重启恢复）".into()).await;
     }
-    start_core(&app).await
+    let r = start_core(&app).await;
+    if rescue_marker && r.is_ok() {
+        clear_no_auto_restore();
+        log(&app, "救援后手动启动核心：核心已启动，TUN 保持关闭（需要时手动开 TUN）".into()).await;
+        set_core_notice(&app, "救援后核心已启动，TUN 保持关闭；需要时在 TUN 卡手动开启", "info").await;
+    }
+    r
 }
 
 async fn post_core(AxState(app): AxState<Shared>) -> Response {
     match core_start(&app).await {
         Ok(()) => get_state(AxState(app)).await,
-        Err(e) => fail(e),
+        Err(e) => {
+            // 3.0.5 M9：启动失败日志 + 页面通知双通道，不只回响应
+            log(&app, format!("核心启动失败: {e}")).await;
+            set_core_notice(&app, &format!("核心启动失败：{e}"), "error").await;
+            fail(e)
+        }
     }
 }
 
@@ -5978,6 +6344,9 @@ async fn core_stop(app: &Shared) -> Result<(), String> {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
         return Err("在线更新安装中，核心将在新守护起来后自动恢复".into());
     }
+    // 3.0.5 M8：停核心 bump 恢复代际，进行中的恢复轮次复核到
+    // 代际变化即让位，不再把核心拉回来
+    app.restore_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // 手动停核心：活动 TUN/系统代理偏好照常清（停核一步全关、看门狗与守护
     // 重启都不擅自重开），但停核心前的 TUN/网关/系统代理状态留进抑制标记
     // 快照——下次手动启动核心时按快照一起带回，核心开关关→开即重启语义。
@@ -6163,7 +6532,7 @@ async fn run_http_speedtest(app: &Shared, targets: Vec<(String, hapfq_core::Node
                 }
             } else if node.uses_singbox() {
                 match &singbox_path {
-                    Some(p) => Some(match hapfq_core::speedtest::http_ping_singbox(&node, p, &test_url, Duration::from_secs(8)).await {
+                    Some(p) => Some(match hapfq_core::speedtest::http_ping_singbox(&node, p, &setting2, &test_url, Duration::from_secs(8)).await {
                         Ok(d) => format!("{}ms", d.as_millis()),
                         Err(e) => { log(&app2, format!("http ping {loc} ({}) failed: {e}", node.name)).await; "timeout".to_string() }
                     }),
@@ -6465,6 +6834,13 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
     if let Err(e) = s.validate_enums() {
         return fail(e);
     }
+    // 3.0.5 M19/M16：网关 DNS 上游与登录有效期校验
+    if let Err(e) = s.validate_gateway_dns() {
+        return fail(e);
+    }
+    if let Err(e) = s.validate_token_ttl() {
+        return fail(e);
+    }
     // 下载加速/应用内代理校验并归一化镜像前缀（高级设置保存会原样带回这些字段）
     match s.validate_net_settings() {
         Ok(mirror) => s.github_mirror = mirror,
@@ -6472,7 +6848,7 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
     }
     // 仅界面类开关变化不重启核心（2.6.0 托盘开关；3.0.0-rc.1 页面
     // 打开方式同属界面类，与核心配置无关，保存后托盘轮询即跟随）
-    let tray_only = {
+    let (tray_only, gateway_dns_changed) = {
         let st = app.state.lock().await;
         let mut old = st.setting.clone();
         let mut new = s.clone();
@@ -6480,7 +6856,17 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
         new.tray_enabled = false;
         old.page_open_mode = String::new();
         new.page_open_mode = String::new();
-        old == new
+        // 3.0.5：网关 DNS 上游只影响网关 DNS 中继、登录有效期只
+        // 影响鉴权，都不进核心配置——同属不重启核心的变更
+        let gw_changed = old.gateway_dns_upstream != new.gateway_dns_upstream;
+        old.gateway_dns_upstream = String::new();
+        new.gateway_dns_upstream = String::new();
+        old.token_ttl_days = 0;
+        new.token_ttl_days = 0;
+        // 下载路线模式由 /api/net/route-mode 独立保存，不进核心配置
+        old.download_route_mode = String::new();
+        new.download_route_mode = String::new();
+        (old == new, gw_changed)
     };
     // 打开方式切换的窗口显隐动作（3.0.0-rc.4，判定见
     // hapfq_core::tray::window_visibility_action）：切到浏览器
@@ -6512,8 +6898,16 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
         s.tray_enabled = true;
     }
     let mut st = app.state.lock().await;
+    let old_setting = st.setting.clone();
+    // 下载路线模式由 /api/net/route-mode 独立维护：设置页保存不带此
+    // 字段的表单时不得把它重置回自动，保留存量值
+    s.download_route_mode = old_setting.download_route_mode.clone();
     st.setting = s;
-    let _ = save_state(&st);
+    // 3.0.5 M9：保存失败回滚内存设置并明说，不假装已保存
+    if let Err(e) = save_state(&st) {
+        st.setting = old_setting;
+        return fail(format!("设置保存失败：{e}"));
+    }
     drop(st);
     // 窗口显隐动作落待办（保存成功后执行，托盘下轮轮询取走）：
     // 浏览器模式一律置隐藏待办确保窗口收起（显隐证据同步写
@@ -6547,10 +6941,31 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
     log(&app, "设置已保存".into()).await;
+    let mut warning = String::new();
     if !tray_only {
-        restart_if_running(&app).await;
+        if let Err(e) = restart_if_running(&app).await {
+            warning = format!("设置已保存，但核心重启失败：{e}");
+        }
     }
-    get_settings(AxState(app)).await
+    // 3.0.5 M19：网关 DNS 上游变更且网关运行中 → 重建 DNS 中继即时生效
+    if gateway_dns_changed && app.gateway.lock().await.active {
+        match gateway_apply_on(&app).await {
+            Ok(_) => log(&app, "网关 DNS 上游已更新并生效".into()).await,
+            Err(e) => {
+                log(&app, format!("warning: 网关 DNS 上游更新后重建失败: {e}")).await;
+                if warning.is_empty() {
+                    warning = format!("设置已保存，但网关 DNS 重建失败：{e}");
+                }
+            }
+        }
+    }
+    let mut v = serde_json::to_value(&app.state.lock().await.setting).unwrap_or_else(|_| json!({}));
+    if !warning.is_empty() {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("warning".into(), json!(warning));
+        }
+    }
+    ok(v)
 }
 async fn get_ports(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.ports).unwrap())
@@ -6573,13 +6988,16 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
         (st.ports.clone(), st.sys_proxy_on, st.sys_proxy_mode.clone())
     };
     let running = core_running(&app).await;
-    // 页面口变更预检（3.0.3）：新页面口被占则拒绝、不落盘（与现监听口相同则跳过）
-    let ui_changed = p.ui_port != old.ui_port;
-    if ui_changed {
-        let bind_port = app.bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(0);
-        if p.ui_port != bind_port && !port_free(p.ui_port) {
-            return fail(format!("页面端口 {} 已被其他程序占用，未保存。请换一个空闲端口。", p.ui_port));
-        }
+    // 页面口迁移判定（3.0.5 M5）：以「存储口≠实际监听口」为准，
+    // 不只看本次是否改了存储口——环境覆盖解除后存储口与监听口
+    // 分叉时，保存任意端口都应触发迁移，不再永久分叉。预检按
+    // 实际 bind IP 探（局域网模式 0.0.0.0 被占不再误放行）。
+    let bind_sa = app.bind_addr.parse::<SocketAddr>().ok();
+    let bind_port = bind_sa.map(|a| a.port()).unwrap_or(0);
+    let bind_ip = bind_sa.map(|a| a.ip().to_string()).unwrap_or_else(|| "127.0.0.1".to_string());
+    let ui_migrate = p.ui_port != bind_port;
+    if ui_migrate && !app.env_override && !port_free_on(&bind_ip, p.ui_port) {
+        return fail(format!("页面端口 {} 已被其他程序占用，未保存。请换一个空闲端口。", p.ui_port));
     }
     // 预检：核心在跑时现端口是自家核心占着的（重启会释放），跳过；其余新端口被占直接拒绝、不落盘
     let own = [old.socks5, old.http, old.http_with_pac];
@@ -6594,15 +7012,31 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
     {
         let mut st = app.state.lock().await;
         st.ports = p.clone();
-        let _ = save_state(&st);
+        // 3.0.5 M9：保存失败明说且不继续（内存已改、盘上没改时
+        // 继续重启核心会用未落盘的端口，守护重启后又变回去）
+        if let Err(e) = save_state(&st) {
+            st.ports = old.clone();
+            return fail(format!("端口保存失败：{e}"));
+        }
+    }
+    // 页面口迁移时不单独重启核心/重写系统代理：守护重启的恢复快照
+    // 会按新端口拉起核心/TUN/系统代理；先重启核心再重启守护既多余
+    // 又会撞上 TUN 链异步收尾的 starting 计数（真机：改四口保存报
+    // 「守护重启失败（核心正在启动中）」）。迁移失败时核心仍在旧口
+    // 运行、系统代理仍指向旧口（一致），手动重启守护后全部生效。
+    let defer_core_restart = ui_migrate && !app.env_override;
+    if defer_core_restart {
+        log(&app, format!("ports changed: socks {} http {} rule {}（页面口迁移中，核心随守护重启按新口恢复）", p.socks5, p.http, p.http_with_pac)).await;
     }
     // 核心在跑则以新端口重启；重启失败回滚到原端口并恢复核心，系统代理只在核心确认运行后才重写
-    if running {
+    if running && !defer_core_restart {
         if let Err(e) = start_core(&app).await {
             {
                 let mut st = app.state.lock().await;
                 st.ports = old.clone();
-                let _ = save_state(&st);
+                if let Err(e2) = save_state(&st) {
+                    log(&app, format!("warning: 端口回滚落盘失败: {e2}")).await;
+                }
             }
             let restored = start_core(&app).await;
             if sys_on
@@ -6614,25 +7048,28 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
             return fail(format!("新端口启动核心失败（{e}），已恢复原端口（socks {} http {} 规则 {}）。", old.socks5, old.http, old.http_with_pac));
         }
     }
-    if sys_on {
+    if sys_on && !defer_core_restart {
         let mode = if sys_mode == "rule" { "rule" } else { "global" };
         match set_system_proxy(true, mode, &p).await {
             Ok(()) => log(&app, format!("ports changed: socks {} http {} rule {}; system proxy rewritten ({mode})", p.socks5, p.http, p.http_with_pac)).await,
             Err(e) => return fail(format!("端口已保存且核心已重启，但系统代理重写失败：{e}")),
         }
-    } else {
+    } else if !defer_core_restart {
         log(&app, format!("ports changed: socks {} http {} rule {}", p.socks5, p.http, p.http_with_pac)).await;
     }
-    // 页面口变更（3.0.3）：守护监听口随之迁移——重启守护后新守护
-    // 按新端口监听（恢复意图带核心/TUN/窗口状态）；HAPFQ_ADDR
-    // 环境覆盖时监听口以环境为准，页面口设置不生效、只落盘明示。
-    if ui_changed {
-        let env_override = std::env::var("HAPFQ_ADDR").map(|v| !v.trim().is_empty()).unwrap_or(false);
-        if env_override {
+    // 页面口迁移（3.0.5 M5/M6）：存储口≠监听口即重启守护迁移——
+    // 重启前写迁移标记，新口 bind 失败时新守护回退旧口并回滚
+    // 存储口；HAPFQ_ADDR 环境覆盖时监听口以环境为准、只落盘明示
+    // （覆盖判定用启动时定死的 app.env_override，不重读环境）。
+    if ui_migrate {
+        if app.env_override {
             log(&app, format!("页面端口已保存为 {}，但 HAPFQ_ADDR 环境覆盖中，监听口仍以环境为准", p.ui_port)).await;
             return ok(json!({"uiPort": p.ui_port, "uiPortRestarting": false, "uiPortEnvOverride": true}));
         }
-        log(&app, format!("页面端口 {} -> {}，重启守护迁移监听口", old.ui_port, p.ui_port)).await;
+        if !write_port_migrate_marker(bind_port, p.ui_port) {
+            log(&app, "warning: 页面口迁移标记落盘失败，新口若被占将无法自动回退旧口".into()).await;
+        }
+        log(&app, format!("页面端口 {} -> {}，重启守护迁移监听口", bind_port, p.ui_port)).await;
         match daemon_restart(&app).await {
             Ok(()) => return ok(json!({"uiPort": p.ui_port, "uiPortRestarting": true})),
             Err(e) => return fail(format!("页面端口已保存，但守护重启失败（{e}）：请手动重启守护使新页面口生效")),
@@ -6660,11 +7097,32 @@ struct RulesBody {
     rules: String,
 }
 async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> Response {
-    // parse_rules 的错误串含行号，直接透传给页面
-    let parsed = match parse_rules(&b.rules) {
+    // 3.0.5：一次报全部行错误（parse_rules_all），页面逐条展示，
+    // 不再改一处报一处
+    let parsed = match hapfq_core::rules::parse_rules_all(&b.rules) {
         Ok(r) => r,
-        Err(e) => return fail(e),
+        Err(errors) => {
+            let first = errors.first().cloned().unwrap_or_else(|| "规则解析失败".to_string());
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": first, "errors": errors}))).into_response();
+        }
     };
+    // geosite 类别可用性警告（3.0.5 M18）：类别不在内置表或规则
+    // 文件缺失时该规则不生效，保存时明说，不静默失效
+    let mut warnings: Vec<String> = Vec::new();
+    {
+        let avail = hapfq_core::singbox_gen::geo_availability(&data_dir().join("rules"));
+        for cat in hapfq_core::rules::geosite_categories(&parsed) {
+            match hapfq_core::singbox_gen::geosite_category_support(&cat, &avail) {
+                hapfq_core::singbox_gen::GeositeSupport::Mapped => {}
+                hapfq_core::singbox_gen::GeositeSupport::MissingFile => {
+                    warnings.push(format!("geosite:{cat} 的规则文件缺失，该规则暂不生效（更新 Geo 数据后自动生效）"));
+                }
+                hapfq_core::singbox_gen::GeositeSupport::Unknown => {
+                    warnings.push(format!("geosite:{cat} 不在内置类别中，该规则不生效（内置：cn、gfw、geolocation-!cn、category-ads-all、private）"));
+                }
+            }
+        }
+    }
     // ruleset: 引用的规则集必须存在（2.5.0）：拼错名字在保存时就拦下并明说，
     // 不留到启动时才发现规则集缺失
     {
@@ -6677,14 +7135,41 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
         }
     }
     let mut st = app.state.lock().await;
+    let (old_custom, old_text, old_mode) = (st.custom_rules_text.clone(), st.rules_text.clone(), st.setting.pac_mode.clone());
     st.custom_rules_text = b.rules.clone();
     st.rules_text = b.rules;
     st.setting.pac_mode = "rules".into();
-    let _ = save_state(&st);
+    if let Err(e) = save_state(&st) {
+        st.custom_rules_text = old_custom;
+        st.rules_text = old_text;
+        st.setting.pac_mode = old_mode;
+        return fail(format!("规则保存失败：{e}"));
+    }
     drop(st);
     log(&app, "分流规则已保存".into()).await;
-    restart_if_running(&app).await;
-    get_rules(AxState(app)).await
+    if let Err(e) = restart_if_running(&app).await {
+        warnings.push(format!("规则已保存，但核心重启失败：{e}"));
+    }
+    // 响应带 warning（与 get_rules 同形 + warning 字段）
+    let (rules, mode) = {
+        let st = app.state.lock().await;
+        (st.rules_text.clone(), st.setting.pac_mode.clone())
+    };
+    let gfw = read_meta("gfwlist-meta.json");
+    let geo = read_meta("geo-meta.json");
+    let mut v = json!({
+        "rules": rules,
+        "mode": mode,
+        "gfwlistUpdatedAt": gfw.get("updatedAt").cloned().unwrap_or(json!(0)),
+        "gfwlistDomainCount": gfw.get("domainCount").cloned().unwrap_or(json!(0)),
+        "geoUpdatedAt": geo.get("updatedAt").cloned().unwrap_or(json!(0)),
+    });
+    if !warnings.is_empty() {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("warning".into(), json!(warnings.join("；")));
+        }
+    }
+    ok(v)
 }
 
 // ---------- 规则集订阅与进程/前置端点（2.5.0）----------
@@ -6966,7 +7451,7 @@ async fn put_node_dialer(AxState(app): AxState<Shared>, Json(b): Json<DialerBody
         hapfq_core::chain::chain_display_from_state(&st, &key)
     };
     log(&app, format!("前置节点已更新: {locator} -> {}", if dialer_ref.is_empty() { "（无）".into() } else { label.clone() })).await;
-    restart_if_running(&app).await;
+    let _ = restart_if_running(&app).await;
     ok(json!({"locator": locator, "dialer": dialer_ref, "chain": label}))
 }
 
@@ -6981,23 +7466,106 @@ fn read_meta(name: &str) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn write_meta(name: &str, v: &Value) {
-    // tmp+rename 原子写：恢复意图在停机路径写，断电撕裂会让意图 JSON 损坏
+/// 写元数据 JSON（tmp+rename 原子写）：恢复意图在停机路径写，
+/// 断电撕裂会让意图 JSON 损坏。返回是否落盘成功（3.0.5 M13：
+/// 恢复意图/抑制标记等关键写凭返回值决定要不要明说失败）。
+fn write_meta(name: &str, v: &Value) -> bool {
     let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
     let tmp = dir.join(format!("{name}.tmp-hapfq"));
     if std::fs::write(&tmp, serde_json::to_string(v).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(name));
+        return std::fs::rename(&tmp, dir.join(name)).is_ok();
+    }
+    false
+}
+
+/// 常量时间字节比较（3.0.5）：旧版明文密码比对用，长度不同直接 false
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// 窗口回退状态置位并落盘（3.0.5 M22）：守护重启后回退状态不丢，
+/// 浏览器页仍放行（回退期间托盘不再重拉窗口，丢状态会把浏览器
+/// 重新锁死在提示页）
+fn set_window_fallback(app: &Shared, on: bool) {
+    app.window_fallback.store(on, std::sync::atomic::Ordering::SeqCst);
+    write_meta("window-fallback.json", &json!({ "fallback": on, "at": now_secs() }));
+}
+
+/// 停已取出的旧核心并确认进程确实退出（3.0.5 M11）：stop 后轮询
+/// 2 秒，仍活着再停一轮；仍活着返回 false，调用方不得在此基础
+/// 上起新核心（双核心抢端口）。start_core_inner 持 core_op_lock，
+/// 停核只能内联（stop_core 会重入死锁），故本函数只收已 take 的
+/// CoreManager，不碰 app.core 锁。
+async fn stop_taken_core_confirmed(old: &mut CoreManager) -> bool {
+    old.stop().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while old.running() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if old.running() {
+        old.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while old.running() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    !old.running()
+}
+
+/// 页面口迁移标记（3.0.5 M6）：改页面口重启守护前写
+/// {from,to,at}；新守护 bind to 失败时回退 from 并回滚存储口，
+/// bind 成功删标记。from=当前实际监听口，to=新存储口。
+fn write_port_migrate_marker(from: u16, to: u16) -> bool {
+    write_meta("port-migrate.json", &json!({ "from": from, "to": to, "at": now_secs() }))
+}
+
+fn read_port_migrate_marker() -> Option<(u16, u16)> {
+    let v = read_meta("port-migrate.json");
+    let from = v.get("from").and_then(|x| x.as_u64())? as u16;
+    let to = v.get("to").and_then(|x| x.as_u64())? as u16;
+    if from == 0 || to == 0 || from == to {
+        return None;
+    }
+    Some((from, to))
+}
+
+fn clear_port_migrate_marker() {
+    let _ = std::fs::remove_file(data_dir().join("port-migrate.json"));
+}
+
+/// bind 失败时的回退判定（纯函数，3.0.5 M6）：有迁移标记且当前
+/// 要 bind 的口正是标记的 to（新口被占）→ 回退 from；其余不回退。
+fn port_bind_fallback(marker: Option<(u16, u16)>, bind_port: u16) -> Option<u16> {
+    match marker {
+        Some((from, to)) if to == bind_port && from != bind_port => Some(from),
+        _ => None,
     }
 }
 
-/// 多镜像测速缓存（10 分钟有效；key 为归一后的镜像串，列表变更自动失效）
+/// 端口在指定 IP 上能否绑定（3.0.5 M5）：预检与实际 bind 同 IP，
+/// 局域网模式下 0.0.0.0 被占而 127.0.0.1 空闲时不再误放行
+fn port_free_on(ip: &str, port: u16) -> bool {
+    std::net::TcpListener::bind((ip, port)).is_ok()
+}
+
+/// 下载路线测速缓存（10 分钟有效；key 含镜像串+核心状态+代理配置，
+/// 任一变化自动失效重测）
 #[derive(Default)]
-struct MirrorProbeCache {
+struct RouteProbeCache {
     key: String,
     at: Option<std::time::Instant>,
     at_secs: i64,
-    probes: Vec<MirrorProbe>,
+    probes: Vec<RouteProbe>,
 }
 
 /// 当前配置的镜像列表（解析 Setting.github_mirror；存量坏值按无镜像处理，不阻断下载）
@@ -7030,25 +7598,6 @@ fn mirror_candidates(url: &str, ranked: &[String]) -> Vec<(String, Option<String
     mirror_candidates_multi(url, ranked)
 }
 
-/// 文件下载专用候选：在 mirror_candidates 之外，测试注入基址下的资产 URL
-/// 也产生镜像候选（与 mirror_rewrite_dl 同口径）。
-/// API 抓取（fetch_text_via_attempts）不用这个版本，避免把 API 请求也改写掉。
-fn mirror_candidates_dl(url: &str, ranked: &[String]) -> Vec<(String, Option<String>)> {
-    let c = mirror_candidates(url, ranked);
-    if c.len() > 1 || ranked.is_empty() {
-        return c;
-    }
-    if asset_extra_prefix().map(|p| url.starts_with(&p)).unwrap_or(false) {
-        let mut out: Vec<(String, Option<String>)> = ranked
-            .iter()
-            .filter_map(|m| mirror_rewrite_dl(url, m).map(|u| (u, Some(m.clone()))))
-            .collect();
-        out.push((url.to_string(), None));
-        return out;
-    }
-    c
-}
-
 /// 测速探针目标 URL：geoip.dat 的 release 资产（range 取前 512KB 计时）。
 /// 用 release 资产形态测速而非 raw 小文件：大文件下载（核心、Geo .dat）走的正是
 /// releases/download 重定向链，64KB 小样本测不出镜像对大文件的吞吐与重定向支持，
@@ -7060,38 +7609,31 @@ fn mirror_probe_url() -> String {
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat".to_string()
 }
 
-/// 对单个镜像测速：经当前下载路线依次尝试，range 请求取前 512KB，
-/// 10 秒超时判不可用。返回 (耗时 ms, 吞吐 KB/s)；全路线失败为 None。
-async fn probe_one_mirror(app: &Shared, mirror: &str) -> MirrorProbe {
-    let target = mirror_probe_url();
-    let Some(url) = mirror_rewrite_dl(&target, mirror) else {
-        return MirrorProbe { mirror: mirror.to_string(), ms: None, kbps: None };
-    };
-    let attempts = download_proxy_attempts(app).await;
-    for (_label, extra) in &attempts {
-        let mut args: Vec<String> = vec![
-            "curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(),
-            "--connect-timeout".into(), "5".into(), "--max-time".into(), "10".into(),
-            "-r".into(), "0-524287".into(),
-            "-o".into(), null_dev().into(),
-            "-w".into(), "%{time_total} %{size_download}".into(),
-        ];
-        args.extend(win_curl_extra());
-        args.extend(extra.iter().cloned());
-        args.push(url.clone());
-        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-        if let Ok(out) = run_tool(&refs, Duration::from_secs(13)).await {
-            let mut it = out.split_whitespace();
-            let secs: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let bytes: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            if secs > 0.0 && bytes > 0.0 {
-                let ms = (secs * 1000.0).round() as u64;
-                let kbps = (bytes / secs / 1024.0).round() as u64;
-                return MirrorProbe { mirror: mirror.to_string(), ms: Some(ms.max(1)), kbps: Some(kbps) };
-            }
+/// 对一条路线测速：range 请求取前 512KB，10 秒超时判不可用。
+/// 返回 (耗时 ms, 吞吐 KB/s)；失败为 (None, None)。
+async fn probe_one_route(url: &str, extra: &[String]) -> (Option<u64>, Option<u64>) {
+    let mut args: Vec<String> = vec![
+        "curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(),
+        "--connect-timeout".into(), "5".into(), "--max-time".into(), "10".into(),
+        "-r".into(), "0-524287".into(),
+        "-o".into(), null_dev().into(),
+        "-w".into(), "%{time_total} %{size_download}".into(),
+    ];
+    args.extend(win_curl_extra());
+    args.extend(extra.iter().cloned());
+    args.push(url.to_string());
+    let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    if let Ok(out) = run_tool(&refs, Duration::from_secs(13)).await {
+        let mut it = out.split_whitespace();
+        let secs: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        let bytes: f64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+        if secs > 0.0 && bytes > 0.0 {
+            let ms = (secs * 1000.0).round() as u64;
+            let kbps = (bytes / secs / 1024.0).round() as u64;
+            return (Some(ms.max(1)), Some(kbps));
         }
     }
-    MirrorProbe { mirror: mirror.to_string(), ms: None, kbps: None }
+    (None, None)
 }
 
 /// 空设备路径（curl -o 丢弃响应体用）
@@ -7099,18 +7641,39 @@ fn null_dev() -> &'static str {
     if cfg!(target_os = "windows") { "NUL" } else { "/dev/null" }
 }
 
-/// 测速全部镜像并写缓存（并发逐个测，互不阻塞）；返回排序后的镜像列表。
-async fn probe_mirrors_now(app: &Shared, mirrors: &[String]) -> Vec<MirrorProbe> {
-    // 并发封顶 8：镜像粘贴多少个都不 spawn 等量 curl 进程
+/// 路线测速缓存键：镜像串 + 代理路线可用性 + 代理参数指纹，
+/// 任一变化（改镜像、核心启停、改端口/手动代理）都重测。
+fn route_probe_key(mirrors: &[String], proxy_args: &Option<Vec<String>>) -> String {
+    format!("{}|{}", mirrors.join(";"), proxy_args.as_ref().map(|a| a.join(" ")).unwrap_or_default())
+}
+
+/// 测速全部下载路线并写缓存（3.0.5）：每个镜像（直连传输）、代理路线
+/// （可用时，经核心 SOCKS/手动代理打官方探针）、官方直连，同表测速。
+/// 并发封顶 8。返回测速结果（镜像输入序 → 代理 → 直连）。
+async fn probe_routes_now(app: &Shared) -> Vec<RouteProbe> {
+    let mirrors = github_mirrors(app).await;
+    let proxy_args = proxy_route_args(app).await;
+    let target = mirror_probe_url();
+    let direct_args = curl_proxy_args(None);
+    // (id, kind, url, extra)
+    let mut jobs: Vec<(String, RouteKind, String, Vec<String>)> = Vec::new();
+    for m in &mirrors {
+        if let Some(u) = mirror_rewrite_dl(&target, m) {
+            jobs.push((m.clone(), RouteKind::Mirror, u, direct_args.clone()));
+        }
+    }
+    if let Some(pa) = &proxy_args {
+        jobs.push((ROUTE_PROXY_ID.to_string(), RouteKind::Proxy, target.clone(), pa.clone()));
+    }
+    jobs.push((ROUTE_DIRECT_ID.to_string(), RouteKind::Direct, target.clone(), direct_args));
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut handles = Vec::new();
-    for m in mirrors {
-        let app2 = app.clone();
-        let m2 = m.clone();
+    for (id, kind, url, extra) in jobs {
         let sem2 = sem.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem2.acquire().await.ok();
-            probe_one_mirror(&app2, &m2).await
+            let (ms, kbps) = probe_one_route(&url, &extra).await;
+            RouteProbe { id, kind, ms, kbps }
         }));
     }
     let mut probes = Vec::new();
@@ -7119,49 +7682,107 @@ async fn probe_mirrors_now(app: &Shared, mirrors: &[String]) -> Vec<MirrorProbe>
             probes.push(p);
         }
     }
-    // 保持输入顺序存缓存（排序由 rank_mirrors 做）
-    probes.sort_by_key(|p| mirrors.iter().position(|m| m == &p.mirror).unwrap_or(usize::MAX));
-    let key = mirrors.join(";");
-    let mut cache = app.mirror_probe.lock().await;
-    cache.key = key;
-    cache.at = Some(std::time::Instant::now());
-    cache.at_secs = now_secs();
-    cache.probes = probes.clone();
-    drop(cache);
-    let ranked = rank_mirrors(mirrors, &probes);
+    // 保持默认序存缓存（排序由 rank_download_routes 做）
+    let order = |p: &RouteProbe| match p.kind {
+        RouteKind::Mirror => mirrors.iter().position(|m| m == &p.id).unwrap_or(usize::MAX),
+        RouteKind::Proxy => mirrors.len(),
+        RouteKind::Direct => mirrors.len() + 1,
+    };
+    probes.sort_by_key(order);
+    {
+        let mut cache = app.route_probe.lock().await;
+        cache.key = route_probe_key(&mirrors, &proxy_args);
+        cache.at = Some(std::time::Instant::now());
+        cache.at_secs = now_secs();
+        cache.probes = probes.clone();
+    }
+    let mode = app.state.lock().await.setting.normalized_download_route_mode();
+    let ranked = rank_download_routes(mode, &mirrors, &probes, proxy_args.is_some());
     let desc: Vec<String> = probes
         .iter()
         .map(|p| match (p.ms, p.kbps) {
-            (Some(ms), Some(k)) => format!("{} {ms}ms {k}KB/s", p.mirror),
-            _ => format!("{} 不可用", p.mirror),
+            (Some(ms), Some(k)) => format!("{} {ms}ms {k}KB/s", route_display_label(&p.id)),
+            _ => format!("{} 不可用", route_display_label(&p.id)),
         })
         .collect();
-    log(app, format!("镜像测速完成：{}；下载顺序 {}", desc.join("；"), ranked.join(" -> "))).await;
+    let ranked_labels: Vec<String> = ranked.iter().map(|id| route_display_label(id)).collect();
+    log(app, format!("下载路线测速完成：{}；下载顺序 {}", desc.join("；"), ranked_labels.join(" -> "))).await;
     probes
 }
 
-/// 按测速排序的镜像列表（下载候选顺序）：缓存 10 分钟内复用，
-/// 过期或列表变更时先测速再排序。无镜像返回空。
-async fn ranked_mirrors(app: &Shared) -> Vec<String> {
-    let mirrors = github_mirrors(app).await;
-    if mirrors.is_empty() {
-        return mirrors;
+/// 按当前下载路线模式排序的路线 id（下载尝试顺序）：缓存 10 分钟内复用，
+/// 过期或配置变化时先测速再排序。direct 模式不测速、只有直连一条。
+async fn ranked_route_ids(app: &Shared) -> Vec<String> {
+    let (mode, mirrors) = {
+        let st = app.state.lock().await;
+        (st.setting.normalized_download_route_mode(), parse_github_mirrors(&st.setting.github_mirror).unwrap_or_default())
+    };
+    if mode == "direct" {
+        return vec![ROUTE_DIRECT_ID.to_string()];
     }
-    let key = mirrors.join(";");
+    let proxy_args = proxy_route_args(app).await;
+    let key = route_probe_key(&mirrors, &proxy_args);
     {
-        let cache = app.mirror_probe.lock().await;
+        let cache = app.route_probe.lock().await;
         let fresh = cache.key == key && cache.at.map(|t| t.elapsed() < Duration::from_secs(600)).unwrap_or(false);
         if fresh {
-            return rank_mirrors(&mirrors, &cache.probes);
+            return rank_download_routes(mode, &mirrors, &cache.probes, proxy_args.is_some());
         }
     }
-    let probes = probe_mirrors_now(app, &mirrors).await;
-    rank_mirrors(&mirrors, &probes)
+    let probes = probe_routes_now(app).await;
+    rank_download_routes(mode, &mirrors, &probes, proxy_args.is_some())
 }
 
-/// 通用文件下载：依次尝试 download_proxy_attempts 的路线，curl -fL 落临时文件后改名，
+/// 一条可执行的下载路线：目标 URL + curl 代理参数 + 展示名。
+#[derive(Clone, Debug, PartialEq)]
+struct DlRoute {
+    id: String,
+    label: String,
+    url: String,
+    extra: Vec<String>,
+}
+
+/// 路线 id 列表 → 可执行路线（纯函数）：镜像路线改写 URL（不可镜像的
+/// URL 或 use_mirror=false 时跳过镜像）、代理路线用官方 URL+代理参数
+/// （proxy_args 为 None 时跳过）、直连用官方 URL+直连参数。
+/// 结果为空时兜底一条官方直连，保证下载永远有路可试。
+fn routes_for_url(url: &str, ranked_ids: &[String], proxy_args: Option<&[String]>, use_mirror: bool) -> Vec<DlRoute> {
+    let mut out: Vec<DlRoute> = Vec::new();
+    for id in ranked_ids {
+        match id.as_str() {
+            ROUTE_PROXY_ID => {
+                if let Some(pa) = proxy_args {
+                    out.push(DlRoute { id: id.clone(), label: route_display_label(id), url: url.to_string(), extra: pa.to_vec() });
+                }
+            }
+            ROUTE_DIRECT_ID => {
+                out.push(DlRoute { id: id.clone(), label: route_display_label(id), url: url.to_string(), extra: curl_proxy_args(None) });
+            }
+            mirror => {
+                if use_mirror {
+                    if let Some(u) = mirror_rewrite_dl(url, mirror) {
+                        out.push(DlRoute { id: id.clone(), label: route_display_label(id), url: u, extra: curl_proxy_args(None) });
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(DlRoute { id: ROUTE_DIRECT_ID.to_string(), label: route_display_label(ROUTE_DIRECT_ID), url: url.to_string(), extra: curl_proxy_args(None) });
+    }
+    out
+}
+
+/// 为目标 URL 构建按下载路线模式排序的执行路线（全部下载共用：
+/// 本体更新、核心、Geo、规则集、GFWList 同一路线选择）。
+async fn build_download_routes(app: &Shared, url: &str, use_mirror: bool) -> Vec<DlRoute> {
+    let ranked = ranked_route_ids(app).await;
+    let proxy_args = proxy_route_args(app).await;
+    routes_for_url(url, &ranked, proxy_args.as_deref(), use_mirror)
+}
+
+/// 通用文件下载：按下载路线模式排序逐条路线尝试，curl -fL 落临时文件后改名，
 /// 避免半截文件被当成品。timeout_secs 为单条路线上限。
-/// GitHub 文件下载先走加速镜像（设置了镜像时），镜像全路线失败则回退官方地址重试。
 async fn download_file(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64) -> Result<u64, String> {
     download_file_opts(app, url, dest, timeout_secs, true).await
 }
@@ -7172,50 +7793,44 @@ async fn download_file_opts(app: &Shared, url: &str, dest: &std::path::Path, tim
     download_file_opts_via(app, url, dest, timeout_secs, use_mirror).await.map(|(size, _)| size)
 }
 
-/// 同 download_file_opts，另返回实际命中的来源（镜像名或「官方」），
-/// 供进度展示（Geo 每文件 via、本体更新进度）与日志核对。
+/// 同 download_file_opts，另返回实际命中的路线展示名（镜像地址 /
+/// 代理 → GitHub 官方 / 官方直连），供进度展示与日志核对。
+/// 路线按下载路线模式排序逐条尝试（3.0.5），失败换下一条。
 async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path, timeout_secs: u64, use_mirror: bool) -> Result<(u64, String), String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     let tmp = dest.with_extension("dl-tmp");
-    let attempts = download_proxy_attempts(app).await;
-    let ranked = if use_mirror { ranked_mirrors(app).await } else { Vec::new() };
-    let candidates = mirror_candidates_dl(url, &ranked);
+    let routes = build_download_routes(app, url, use_mirror).await;
     let mut errs: Vec<String> = Vec::new();
-    for (ci, (cand_url, mirror_name)) in candidates.iter().enumerate() {
-        if ci > 0 {
-            match mirror_name {
-                Some(m) => log(app, format!("上一个镜像下载失败，换镜像 {m} 重试: {url}")).await,
-                None => log(app, format!("镜像下载失败，已回退官方地址重试: {url}")).await,
-            }
+    for (ri, route) in routes.iter().enumerate() {
+        if ri > 0 {
+            log(app, format!("上一条路线下载失败，换路线 {} 重试: {url}", route.label)).await;
         }
-        for (label, extra) in &attempts {
-            // 速度下限：30 秒内平均低于 10KB/s 判死换路线，死路线不再烧满 --max-time
-            let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--http1.1".into(), "--max-time".into(), timeout_secs.to_string(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
-            args.extend(win_curl_extra());
-            args.extend(extra.iter().cloned());
-            args.push("-o".into());
-            args.push(tmp.to_string_lossy().to_string());
-            args.push(cand_url.clone());
-            let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
-            match run_tool(&refs, Duration::from_secs(timeout_secs + 30)).await {
-                Ok(_) => {
-                    let size = file_size(&tmp);
-                    if size == 0 {
-                        errs.push(format!("{label}: 下载结果为空"));
-                        continue;
-                    }
-                    if let Err(e) = std::fs::rename(&tmp, dest) {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(format!("保存下载文件失败: {e}"));
-                    }
-                    let via = mirror_name.clone().unwrap_or_else(|| "官方".to_string());
-                    log(app, format!("download ok via {label}（{via}）: {url} ({size} B)")).await;
-                    return Ok((size, via));
+        // 速度下限：30 秒内平均低于 10KB/s 判死换路线，死路线不再烧满 --max-time
+        // --max-filesize 512MB 兜底：异常大响应不撑爆磁盘（3.0.5）
+        let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--connect-timeout".into(), "15".into(), "--http1.1".into(), "--max-time".into(), timeout_secs.to_string(), "--max-filesize".into(), "536870912".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
+        args.extend(win_curl_extra());
+        args.extend(route.extra.iter().cloned());
+        args.push("-o".into());
+        args.push(tmp.to_string_lossy().to_string());
+        args.push(route.url.clone());
+        let refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        match run_tool(&refs, Duration::from_secs(timeout_secs + 30)).await {
+            Ok(_) => {
+                let size = file_size(&tmp);
+                if size == 0 {
+                    errs.push(format!("{}: 下载结果为空", route.label));
+                    continue;
                 }
-                Err(e) => errs.push(format!("{label}: {e}")),
+                if let Err(e) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("保存下载文件失败: {e}"));
+                }
+                log(app, format!("download ok via {}: {url} ({size} B)", route.label)).await;
+                return Ok((size, route.label.clone()));
             }
+            Err(e) => errs.push(format!("{}: {e}", route.label)),
         }
     }
     let _ = std::fs::remove_file(&tmp);
@@ -7322,9 +7937,10 @@ fn geo_jsdelivr_url(name: &str) -> Option<String> {
     }
 }
 
-/// 大文件续传下载：候选 = 镜像（测速排序）-> extra_candidates（如 jsDelivr）
-/// -> 官方；每候选依次试代理路线。进度经 progress 通道回报 (已下载, 总大小, 来源)。
-/// 返回 (大小, 命中来源)。
+/// 大文件续传下载：路线按下载路线模式排序逐条尝试（3.0.5），
+/// extra_candidates（如 jsDelivr）作为直连路线插在官方直连之前。
+/// 停滞看门狗触发或路线失败时换下一条并续传（总大小一致才续）。
+/// 进度经 progress 通道回报 (已下载, 总大小, 路线)。返回 (大小, 命中路线)。
 async fn download_file_resumable(
     app: &Shared,
     url: &str,
@@ -7338,33 +7954,24 @@ async fn download_file_resumable(
     }
     let tmp = dest.with_extension("dl-tmp");
     let err_file = dest.with_extension("dl-err");
-    let attempts = download_proxy_attempts(app).await;
-    let ranked = if use_mirror { ranked_mirrors(app).await } else { Vec::new() };
-    let mut candidates: Vec<(String, String)> = mirror_candidates_dl(url, &ranked)
-        .into_iter()
-        .map(|(u, m)| (u, m.unwrap_or_else(|| "官方".to_string())))
-        .collect();
-    // extra 候选插在官方之前
+    let mut routes = build_download_routes(app, url, use_mirror).await;
+    // extra 候选（jsDelivr 等）插在官方直连之前
     if !extra_candidates.is_empty() {
-        let official = candidates.pop();
-        candidates.extend(extra_candidates.iter().cloned());
-        if let Some(o) = official {
-            candidates.push(o);
+        let pos = routes.iter().position(|r| r.id == ROUTE_DIRECT_ID).unwrap_or(routes.len());
+        for (i, (u, label)) in extra_candidates.iter().enumerate() {
+            routes.insert(pos + i, DlRoute { id: format!("extra:{label}"), label: label.clone(), url: u.clone(), extra: curl_proxy_args(None) });
         }
     }
     let mut errs: Vec<String> = Vec::new();
     let mut tmp_total: Option<u64> = None;
     let mut tmp_cand: Option<usize> = None;
-    for (ci, (cand_url, via)) in candidates.iter().enumerate() {
-        // 本候选总大小：依次试代理路线 HEAD，任一成功即用
-        let mut cand_total: Option<u64> = None;
-        for (_label, extra) in &attempts {
-            if let Some(t) = head_content_length(cand_url, extra).await {
-                cand_total = Some(t);
-                break;
-            }
-        }
-        for (label, extra) in &attempts {
+    for (ci, route) in routes.iter().enumerate() {
+        let cand_url = &route.url;
+        let via = &route.label;
+        let extra = &route.extra;
+        // 本路线总大小：经本路线 HEAD 拿（失败不阻断，续传判定退化为同路线续）
+        let cand_total = head_content_length(cand_url, extra).await;
+        {
             let mut retried_fresh = false;
             loop {
                 let tmp_size = file_size(&tmp);
@@ -7375,7 +7982,7 @@ async fn download_file_resumable(
                             let _ = std::fs::remove_file(&tmp);
                             return Err(format!("保存下载文件失败: {e}"));
                         }
-                        log(app, format!("download ok via {label}（{via}，续传已完整）: {url} ({size} B)")).await;
+                        log(app, format!("download ok via {via}（续传已完整）: {url} ({size} B)")).await;
                         return Ok((size, via.clone()));
                     }
                     ResumeAction::Discard => {
@@ -7415,7 +8022,7 @@ async fn download_file_resumable(
                 let mut child = match cmd.spawn() {
                     Ok(c) => c,
                     Err(e) => {
-                        errs.push(format!("{label}（{via}）: 启动 curl 失败: {e}"));
+                        errs.push(format!("{via}: 启动 curl 失败: {e}"));
                         break;
                     }
                 };
@@ -7459,18 +8066,18 @@ async fn download_file_resumable(
                 match outcome {
                     Ok(0) => {
                         if size == 0 {
-                            errs.push(format!("{label}（{via}）: 下载结果为空"));
+                            errs.push(format!("{via}: 下载结果为空"));
                             break;
                         }
                         if total > 0 && size < total {
-                            errs.push(format!("{label}（{via}）: 文件不完整（{size}/{total} B），换路线续传"));
+                            errs.push(format!("{via}: 文件不完整（{size}/{total} B），换路线续传"));
                             break;
                         }
                         if let Err(e) = std::fs::rename(&tmp, dest) {
                             let _ = std::fs::remove_file(&tmp);
                             return Err(format!("保存下载文件失败: {e}"));
                         }
-                        log(app, format!("download ok via {label}（{via}）: {url} ({size} B)")).await;
+                        log(app, format!("download ok via {via}: {url} ({size} B)")).await;
                         return Ok((size, via.clone()));
                     }
                     Ok(code) => {
@@ -7484,18 +8091,18 @@ async fn download_file_resumable(
                             log(app, format!("{via} 不支持续传或区间无效，已清除已下部分重下: {url}")).await;
                             continue;
                         }
-                        errs.push(format!("{label}（{via}）: {}（curl 退出码 {code}）{}", curl_exit_human(Some(code)), if tail.is_empty() { String::new() } else { format!(": {tail}") }));
+                        errs.push(format!("{via}: {}（curl 退出码 {code}）{}", curl_exit_human(Some(code)), if tail.is_empty() { String::new() } else { format!(": {tail}") }));
                         break;
                     }
                     Err(e) => {
-                        errs.push(format!("{label}（{via}）: {e}"));
+                        errs.push(format!("{via}: {e}"));
                         break;
                     }
                 }
             }
         }
-        if ci + 1 < candidates.len() {
-            log(app, format!("下载候选 {via} 失败，换下一个候选（已下 {} B 保留续传）: {url}", file_size(&tmp))).await;
+        if ci + 1 < routes.len() {
+            log(app, format!("路线 {via} 失败，换下一条路线（已下 {} B 保留续传）: {url}", file_size(&tmp))).await;
         }
     }
     let _ = std::fs::remove_file(&tmp);
@@ -7503,11 +8110,12 @@ async fn download_file_resumable(
     Err(errs.join("; "))
 }
 
-/// 通用文本抓取（GitHub API 等小响应）：同 download_file 的路线，curl 输出到 stdout。
-/// API 地址不走镜像（改写规则只认文件下载主机）；镜像候选失败回退官方。
+/// 通用文本抓取（GitHub API 等小响应）：curl 输出到 stdout。
+/// 版本检查主路径不变（直连官方 API），直连失败回退代理路线（3.0.5）；
+/// API 地址不走镜像（改写规则只认文件下载主机）。
 async fn fetch_text_via_attempts(app: &Shared, url: &str) -> Result<String, String> {
-    let attempts = download_proxy_attempts(app).await;
-    let candidates = mirror_candidates(url, &ranked_mirrors(app).await);
+    let attempts = api_attempts(app).await;
+    let candidates = mirror_candidates(url, &github_mirrors(app).await);
     let mut errs: Vec<String> = Vec::new();
     for (ci, (cand_url, _)) in candidates.iter().enumerate() {
         if ci > 0 {
@@ -7593,49 +8201,85 @@ async fn put_rules_preset(AxState(app): AxState<Shared>, Json(b): Json<PresetBod
         if let Some(domains) = gfwlist_cached_domains() {
             let text = gfwlist_rules_text(&domains);
             if parse_rules(&text).is_ok() {
-                {
+                let save_err = {
                     let mut st = app.state.lock().await;
                     preserve_custom(&mut st);
                     st.rules_text = text.clone();
                     st.setting.pac_mode = "gfwlist".into();
-                    let _ = save_state(&st);
-                }
+                    save_state(&st).err()
+                };
                 log(&app, format!("分流模式切换为 gfwlist（用缓存域名清单 {} 个）", domains.len())).await;
-                restart_if_running(&app).await;
-                return ok(json!({"rules": text, "mode": "gfwlist"}));
+                let mut v = json!({"rules": text, "mode": "gfwlist"});
+                let mut warns: Vec<String> = Vec::new();
+                if let Some(e) = save_err {
+                    warns.push(format!("模式已切换，但保存失败（重启后可能回退）：{e}"));
+                }
+                if let Err(e) = restart_if_running(&app).await {
+                    warns.push(format!("模式已切换，但核心重启失败：{e}"));
+                }
+                if !warns.is_empty() {
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("warning".into(), json!(warns.join("；")));
+                    }
+                }
+                return ok(v);
             }
         }
     }
-    let text = {
+    let (text, save_err) = {
         let mut st = app.state.lock().await;
         match apply_preset(&mut st, &b.mode) {
             Ok(t) => {
-                let _ = save_state(&st);
-                t
+                let e = save_state(&st).err();
+                (t, e)
             }
             Err(e) => return fail(e),
         }
     };
     log(&app, format!("分流模式切换为 {}", b.mode)).await;
-    restart_if_running(&app).await;
-    ok(json!({"rules": text, "mode": b.mode}))
+    let mut v = json!({"rules": text, "mode": b.mode});
+    let mut warns: Vec<String> = Vec::new();
+    if let Some(e) = save_err {
+        warns.push(format!("模式已切换，但保存失败（重启后可能回退）：{e}"));
+    }
+    if let Err(e) = restart_if_running(&app).await {
+        warns.push(format!("模式已切换，但核心重启失败：{e}"));
+    }
+    if !warns.is_empty() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("warning".into(), json!(warns.join("；")));
+        }
+    }
+    ok(v)
 }
 
 async fn post_rules_reset_default(AxState(app): AxState<Shared>) -> Response {
     let gfwlist_cached = gfwlist_cached_domains().map(|d| gfwlist_rules_text(&d));
-    let (text, mode) = {
+    let (text, mode, save_err) = {
         let mut st = app.state.lock().await;
         match reset_rules_default(&mut st, gfwlist_cached) {
             Ok(t) => {
-                let _ = save_state(&st);
-                (t, st.setting.pac_mode.clone())
+                let e = save_state(&st).err();
+                (t, st.setting.pac_mode.clone(), e)
             }
             Err(e) => return fail(e),
         }
     };
     log(&app, format!("分流规则已重置为 {mode} 默认预设")).await;
-    restart_if_running(&app).await;
-    ok(json!({"rules": text, "mode": mode}))
+    let mut v = json!({"rules": text, "mode": mode});
+    let mut warns: Vec<String> = Vec::new();
+    if let Some(e) = save_err {
+        warns.push(format!("规则已重置，但保存失败（重启后可能回退）：{e}"));
+    }
+    if let Err(e) = restart_if_running(&app).await {
+        warns.push(format!("规则已重置，但核心重启失败：{e}"));
+    }
+    if !warns.is_empty() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("warning".into(), json!(warns.join("；")));
+        }
+    }
+    ok(v)
 }
 
 const GFWLIST_URL: &str = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt";
@@ -7672,6 +8316,8 @@ struct GfwlistParsed {
     domains: Vec<String>,
     skipped_whitelist: usize,
     skipped_other: usize,
+    /// 超上限被截断的域名数（3.0.5：截断明说，不静默丢）
+    truncated: usize,
 }
 
 /// 解析解码后的 GFWList 全文：提取域名、去重排序、封顶。
@@ -7697,8 +8343,9 @@ fn parse_gfwlist(text: &str) -> GfwlistParsed {
         }
     }
     let mut domains: Vec<String> = set.into_iter().collect();
+    let truncated = domains.len().saturating_sub(GFWLIST_MAX_DOMAINS);
     domains.truncate(GFWLIST_MAX_DOMAINS);
-    GfwlistParsed { domains, skipped_whitelist, skipped_other }
+    GfwlistParsed { domains, skipped_whitelist, skipped_other, truncated }
 }
 
 fn gfwlist_rules_text(domains: &[String]) -> String {
@@ -7762,10 +8409,11 @@ async fn update_gfwlist(app: &Shared, apply: bool) -> Result<(usize, usize, usiz
         "domainCount": n,
         "skippedWhitelist": parsed.skipped_whitelist,
         "skippedOther": parsed.skipped_other,
+        "truncated": parsed.truncated,
     }));
-    log(app, format!("GFWList 已更新：{n} 个域名（跳过白名单 {}、其他 {}{}）", parsed.skipped_whitelist, parsed.skipped_other, if applied { "" } else { "；仅刷新缓存，未切换分流模式" })).await;
+    log(app, format!("GFWList 已更新：{n} 个域名（跳过白名单 {}、其他 {}{}{}）", parsed.skipped_whitelist, parsed.skipped_other, if parsed.truncated > 0 { format!("、超上限截断 {}", parsed.truncated) } else { String::new() }, if applied { "" } else { "；仅刷新缓存，未切换分流模式" })).await;
     if applied {
-        restart_if_running(app).await;
+        let _ = restart_if_running(app).await;
     }
     Ok((n, parsed.skipped_whitelist, parsed.skipped_other, applied))
 }
@@ -7870,7 +8518,8 @@ async fn geo_singbox_gate(dl_dir: &std::path::Path) -> Result<(), String> {
             "rule_set": [
                 rs("geosite-cn", "geosite-cn.srs"),
                 rs("geoip-cn", "geoip-cn.srs"),
-                rs("geosite-gfw", "geosite-gfw.srs")
+                rs("geosite-gfw", "geosite-gfw.srs"),
+                rs("geosite-category-ads-all", "geosite-category-ads-all.srs")
             ],
             "rules": [{"rule_set": "geosite-cn", "action": "route", "outbound": "direct"}],
             "final": "direct",
@@ -7993,7 +8642,7 @@ async fn post_geo_update(AxState(app): AxState<Shared>) -> Response {
         st.running = true;
         st.phase = "downloading".into();
         st.error = String::new();
-        st.files = ["geoip.dat", "geosite.dat", "geosite-cn.srs", "geoip-cn.srs", "geosite-gfw.srs"]
+        st.files = ["geoip.dat", "geosite.dat", "geosite-cn.srs", "geoip-cn.srs", "geosite-gfw.srs", "geosite-category-ads-all.srs"]
             .iter()
             .map(|n| GeoFileProgress { name: n.to_string(), status: "pending".into(), size: 0, error: String::new(), via: String::new(), downloaded: 0, total: 0 })
             .collect();
@@ -8014,12 +8663,13 @@ async fn run_geo_update(app: Shared) {
     let _ = std::fs::remove_dir_all(&dl_dir);
     let _ = std::fs::create_dir_all(&dl_dir);
     // (文件名, 官方 URL, 是否 .srs)
-    let jobs: [(&str, &str, bool); 5] = [
+    let jobs: [(&str, &str, bool); 6] = [
         ("geoip.dat", "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", false),
         ("geosite.dat", "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", false),
         ("geosite-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs", true),
         ("geoip-cn.srs", "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs", true),
         ("geosite-gfw.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-%21cn.srs", true),
+        ("geosite-category-ads-all.srs", "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs", true),
     ];
     // 阶段一：5 个文件下载（大文件优先占位、最多 3 路并发，避免 5 路抢带宽
     // 把 .dat 拖进涓流）。任一失败直接收工，目标文件一个不动。
@@ -8338,6 +8988,7 @@ async fn get_update_status(AxState(app): AxState<Shared>) -> Response {
 fn net_value(s: &Setting) -> Value {
     json!({
         "githubMirror": s.github_mirror,
+        "downloadRouteMode": s.normalized_download_route_mode(),
         "appProxyMode": s.app_proxy_mode,
         "appProxyKind": s.app_proxy_kind,
         "appProxyHost": s.app_proxy_host,
@@ -8348,33 +8999,113 @@ fn net_value(s: &Setting) -> Value {
     })
 }
 
-/// 多镜像状态：解析列表 + 最近测速（时延/吞吐/可用）+ 当前下载排序。
-async fn mirrors_value(app: &Shared) -> Value {
+/// 下载路线状态（3.0.5）：全部路线（镜像+代理+直连）的最近测速、
+/// 当前模式下的下载排序与可用性。available=false 表示当前模式/状态下
+/// 不参与下载（仅官方直连模式下的镜像与代理、核心未运行时的代理），
+/// note 给页面展示原因。旧 mirrors 数组保留兼容（由路线测速派生）。
+async fn routes_value(app: &Shared) -> Value {
     let mirrors = github_mirrors(app).await;
-    let cache = app.mirror_probe.lock().await;
-    let ranked = rank_mirrors(&mirrors, &cache.probes);
+    // 先取模式再释放 state 锁：proxy_route_args 内部会再锁 state，
+    // 持锁跨 await 调它会自死锁（tokio Mutex 不可重入，3.0.5 真机：
+    // 页面一打开更新页 /api/net 就把 state 锁死、全站接口挂起）
+    let mode = app.state.lock().await.setting.normalized_download_route_mode();
+    let proxy_args = proxy_route_args(app).await;
+    let core_on = core_running(app).await;
+    let cache = app.route_probe.lock().await;
+    let ranked = rank_download_routes(mode, &mirrors, &cache.probes, proxy_args.is_some());
+    let rank_of = |id: &str| ranked.iter().position(|r| r == id).map(|i| i + 1).unwrap_or(0);
+    let probe_of = |id: &str| cache.probes.iter().find(|p| p.id == id);
+    let mut routes: Vec<Value> = Vec::new();
+    for m in &mirrors {
+        let p = probe_of(m);
+        let (available, note) = if mode == "direct" {
+            (false, "仅官方直连模式下不使用")
+        } else {
+            (true, "")
+        };
+        routes.push(json!({
+            "id": m,
+            "kind": "mirror",
+            "label": route_display_label(m),
+            "ms": p.and_then(|p| p.ms),
+            "kbps": p.and_then(|p| p.kbps),
+            "ok": p.map(|p| p.ms.is_some()).unwrap_or(false),
+            "tested": p.is_some(),
+            "available": available,
+            "note": note,
+            "rank": rank_of(m),
+        }));
+    }
+    {
+        let p = probe_of(ROUTE_PROXY_ID);
+        let (available, note) = if mode == "direct" {
+            (false, "仅官方直连模式下不使用")
+        } else if proxy_args.is_none() {
+            (false, "核心未运行")
+        } else {
+            (true, "")
+        };
+        routes.push(json!({
+            "id": ROUTE_PROXY_ID,
+            "kind": "proxy",
+            "label": route_display_label(ROUTE_PROXY_ID),
+            "ms": p.and_then(|p| p.ms),
+            "kbps": p.and_then(|p| p.kbps),
+            "ok": p.map(|p| p.ms.is_some()).unwrap_or(false),
+            "tested": p.is_some(),
+            "available": available,
+            "note": note,
+            "rank": rank_of(ROUTE_PROXY_ID),
+        }));
+    }
+    {
+        let p = probe_of(ROUTE_DIRECT_ID);
+        routes.push(json!({
+            "id": ROUTE_DIRECT_ID,
+            "kind": "direct",
+            "label": route_display_label(ROUTE_DIRECT_ID),
+            "ms": p.and_then(|p| p.ms),
+            "kbps": p.and_then(|p| p.kbps),
+            "ok": p.map(|p| p.ms.is_some()).unwrap_or(false),
+            "tested": p.is_some(),
+            "available": true,
+            "note": "",
+            "rank": rank_of(ROUTE_DIRECT_ID),
+        }));
+    }
+    // 旧 mirrors 数组（兼容旧页面字段）：rank 为镜像组内名次
+    let mirror_ranked: Vec<&String> = ranked.iter().filter(|id| mirrors.contains(id)).collect();
     let items: Vec<Value> = mirrors
         .iter()
         .map(|m| {
-            let p = cache.probes.iter().find(|p| &p.mirror == m);
+            let p = probe_of(m);
             json!({
                 "mirror": m,
                 "ms": p.and_then(|p| p.ms),
                 "kbps": p.and_then(|p| p.kbps),
                 "ok": p.map(|p| p.ms.is_some()).unwrap_or(false),
                 "tested": p.is_some(),
-                "rank": ranked.iter().position(|r| r == m).map(|i| i + 1).unwrap_or(0),
+                "rank": mirror_ranked.iter().position(|r| *r == m).map(|i| i + 1).unwrap_or(0),
             })
         })
         .collect();
-    json!({ "mirrors": items, "mirrorTestedAt": cache.at_secs })
+    json!({
+        "routes": routes,
+        "routeTestedAt": cache.at_secs,
+        "coreOn": core_on,
+        "mirrors": items,
+        "mirrorTestedAt": cache.at_secs,
+    })
 }
 
 async fn get_net(AxState(app): AxState<Shared>) -> Response {
     let mut v = net_value(&app.state.lock().await.setting);
-    let mv = mirrors_value(&app).await;
-    v["mirrors"] = mv["mirrors"].clone();
-    v["mirrorTestedAt"] = mv["mirrorTestedAt"].clone();
+    let rv = routes_value(&app).await;
+    v["routes"] = rv["routes"].clone();
+    v["routeTestedAt"] = rv["routeTestedAt"].clone();
+    v["coreOn"] = rv["coreOn"].clone();
+    v["mirrors"] = rv["mirrors"].clone();
+    v["mirrorTestedAt"] = rv["mirrorTestedAt"].clone();
     ok(v)
 }
 
@@ -8394,9 +9125,9 @@ async fn put_net_mirror(AxState(app): AxState<Shared>, Json(b): Json<MirrorBody>
         st.setting.github_mirror = normalized.clone();
         let _ = save_state(&st);
     }
-    // 列表变更：测速缓存失效，下次下载重新测速排序
+    // 列表变更：路线测速缓存失效，下次下载重新测速排序
     {
-        let mut cache = app.mirror_probe.lock().await;
+        let mut cache = app.route_probe.lock().await;
         cache.key.clear();
         cache.at = None;
         cache.at_secs = 0;
@@ -8407,15 +9138,48 @@ async fn put_net_mirror(AxState(app): AxState<Shared>, Json(b): Json<MirrorBody>
     get_net(AxState(app)).await
 }
 
-/// 立即测速全部镜像并返回排序结果（页面「测试镜像」按钮）。
+/// 立即测速全部下载路线并返回排序结果（页面「测试路线」按钮，3.0.5）。
+/// 无镜像也可测（代理+直连两行）；路径沿用 /api/net/mirror-test。
 async fn post_net_mirror_test(AxState(app): AxState<Shared>) -> Response {
-    let mirrors = github_mirrors(&app).await;
-    if mirrors.is_empty() {
-        return fail("还没有设置镜像：先填至少一个镜像地址并保存".to_string());
+    probe_routes_now(&app).await;
+    let rv = routes_value(&app).await;
+    let mode = app.state.lock().await.setting.normalized_download_route_mode();
+    ok(json!({
+        "routes": rv["routes"].clone(),
+        "routeTestedAt": rv["routeTestedAt"].clone(),
+        "coreOn": rv["coreOn"].clone(),
+        "downloadRouteMode": mode,
+        "mirrors": rv["mirrors"].clone(),
+        "mirrorTestedAt": rv["mirrorTestedAt"].clone(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct RouteModeBody {
+    mode: String,
+}
+
+/// 保存下载路线模式（3.0.5）：自动/优先镜像/优先代理/仅官方直连。
+/// 模式只影响排序分组，测速缓存不失效（排序在读取时按模式重算）。
+async fn put_net_route_mode(AxState(app): AxState<Shared>, Json(b): Json<RouteModeBody>) -> Response {
+    if let Err(e) = hapfq_core::netroute::validate_download_route_mode(&b.mode) {
+        return fail(e);
     }
-    probe_mirrors_now(&app, &mirrors).await;
-    let mv = mirrors_value(&app).await;
-    ok(json!({ "mirrors": mv["mirrors"].clone(), "mirrorTestedAt": mv["mirrorTestedAt"].clone() }))
+    {
+        let mut st = app.state.lock().await;
+        st.setting.download_route_mode = b.mode.clone();
+        if let Err(e) = save_state(&st) {
+            return fail(format!("下载路线保存失败：{e}"));
+        }
+    }
+    let label = match b.mode.as_str() {
+        "mirror" => "优先镜像",
+        "proxy" => "优先代理",
+        "direct" => "仅官方直连",
+        _ => "自动",
+    };
+    log(&app, format!("下载路线已保存（{label}）")).await;
+    get_net(AxState(app)).await
 }
 
 #[derive(Deserialize)]
@@ -8441,7 +9205,9 @@ async fn put_net_proxy(AxState(app): AxState<Shared>, Json(b): Json<AppProxyBody
         st.setting.app_proxy_port = b.port;
         st.setting.app_proxy_username = b.username.trim().to_string();
         st.setting.app_proxy_password = b.password.clone();
-        let _ = save_state(&st);
+        if let Err(e) = save_state(&st) {
+            return fail(format!("应用内代理保存失败：{e}"));
+        }
     }
     log(&app, format!("应用内代理已保存（模式 {}）", b.mode)).await;
     get_net(AxState(app)).await
@@ -8477,7 +9243,9 @@ async fn put_net_auto_update(AxState(app): AxState<Shared>, Json(b): Json<AutoUp
     {
         let mut st = app.state.lock().await;
         st.setting.auto_update_download = b.enabled;
-        let _ = save_state(&st);
+        if let Err(e) = save_state(&st) {
+            return fail(format!("自动升级开关保存失败：{e}"));
+        }
     }
     log(&app, if b.enabled { "自动升级已开启（发现新版自动后台下载，安装等你确认）".into() } else { "自动升级已关闭".into() }).await;
     if b.enabled {
@@ -8579,24 +9347,23 @@ async fn selfupdate_download_task(app: Shared) {
         s.downloaded_bytes = 0;
         s.installer_name = asset_name.clone();
         s.error = String::new();
+        // 3.0.5 M2：期望哈希/大小随状态落盘，停核安装前凭它复算
+        s.expected_sha256 = asset.digest.as_deref().map(|d| d.trim().trim_start_matches("sha256:").to_string()).unwrap_or_default();
+        s.expected_size = asset.size;
         s.persist();
     }
     log(&app, format!("在线更新：开始下载 {}（{} B）", asset.name, asset.size)).await;
-    // 多镜像候选：按测速排序逐个镜像下载+校验，失败换下一个，最后官方（校验标准不降）
-    let candidates = mirror_candidates_dl(&asset.url, &ranked_mirrors(&app).await);
-    let mut last_fail = String::new();
-    for (ci, (dl_url, mirror_name)) in candidates.iter().enumerate() {
-        if ci > 0 {
-            match mirror_name {
-                Some(m) => log(&app, format!("在线更新：上一个镜像下载校验失败，换镜像 {m} 重试")).await,
-                None => log(&app, "在线更新：镜像下载校验失败，已回退官方地址重试".into()).await,
-            }
-        }
-        {
-            let mut s = app.selfupdate.lock().await;
-            s.download_via = mirror_name.clone().unwrap_or_else(|| "官方".to_string());
-        }
-        match selfupdate_try_download(&app, &asset, dl_url, &part).await {
+    // 下载路线（3.0.5）：按下载路线模式排序逐条路线下载+校验，停滞/失败
+    // 换下一条并续传，校验失败删文件换路线重下（校验标准不降）。
+    // 3.0.5 M2：资产无 digest 时只能验大小——镜像给同大小的错文件验不出来，
+    // 无 digest 只走官方地址路线（代理/直连），不经镜像。
+    let has_digest = asset.digest.as_deref().map(|d| !d.trim().is_empty()).unwrap_or(false);
+    if !has_digest {
+        log(&app, "在线更新：该资产无 SHA-256 摘要，只走官方地址下载（不经镜像）".into()).await;
+    }
+    let last_fail: String;
+    {
+        match selfupdate_try_download(&app, &asset, &part, has_digest).await {
             DlOutcome::Verified(size) => {
                 if selfupdate_advance(&app, UpdateEvent::DownloadOk).await.is_err() {
                     return;
@@ -8611,7 +9378,9 @@ async fn selfupdate_download_task(app: Shared) {
                     s.downloaded_bytes = size;
                     s.total_bytes = size;
                 }
-                let _ = selfupdate_advance(&app, UpdateEvent::VerifyOk).await;
+                if let Err(e) = selfupdate_advance(&app, UpdateEvent::VerifyOk).await {
+                    log(&app, format!("在线更新：校验通过但状态推进失败: {e}")).await;
+                }
                 log(&app, format!("在线更新：校验通过，{} 已就绪，等待安装", asset.name)).await;
                 // 清理 updates/ 里旧版本的安装包（只留当前就绪的这个），防逐版累积
                 if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -8626,113 +9395,173 @@ async fn selfupdate_download_task(app: Shared) {
             }
             DlOutcome::Cancelled => {
                 let _ = std::fs::remove_file(&part);
-                let _ = selfupdate_advance(&app, UpdateEvent::Cancel).await;
+                if let Err(e) = selfupdate_advance(&app, UpdateEvent::Cancel).await {
+                    log(&app, format!("在线更新：取消后状态推进失败: {e}")).await;
+                }
                 log(&app, "在线更新：下载已取消".into()).await;
                 return;
             }
             DlOutcome::Failed(msg) => {
                 last_fail = msg;
-                if let Some(m) = mirror_name {
-                    log(&app, format!("在线更新：镜像 {m} 下载失败（{last_fail}）")).await;
-                }
+                log(&app, format!("在线更新：下载失败（{last_fail}）")).await;
             }
         }
     }
-    let _ = std::fs::remove_file(&part);
-    fail(&app, last_fail).await;
+    // 3.0.5 M15：网络类失败保留 .part，下次下载断点续传（校验失败
+    // 已在 try_download 内删文件，不会拿坏文件续）
+    fail(&app, format!("{last_fail}（已下载部分保留，下次下载将续传）")).await;
 }
 
-/// 单个下载地址的一轮尝试：多路线下载（进度轮询、可取消）+ SHA-256/大小校验。
+/// 本体更新一轮下载：多路线下载（进度轮询、可取消）+ SHA-256/大小校验。
 /// 校验通过返回 Verified(字节数)（文件仍在 .part，调用方改名）；阶段推进由调用方做，
-/// 这样镜像失败回退官方时仍停留在 Downloading 阶段，不与状态机打架。
+/// 这样换路线重试时仍停留在 Downloading 阶段，不与状态机打架。
 enum DlOutcome {
     Verified(u64),
     Failed(String),
     Cancelled,
 }
 
-async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, dl_url: &str, part: &std::path::Path) -> DlOutcome {
-    let attempts = download_proxy_attempts(app).await;
+/// 本体更新下载（3.0.5 下载路线）：按下载路线模式排序逐条路线尝试，
+/// 停滞看门狗触发或路线失败时换下一条并续传（.part 跨路线保留，
+/// 同一资产总大小一致才续）；每条路线下载完成后立即校验（流式
+/// SHA-256 + 大小），校验失败删文件换下一条路线重下。
+/// use_mirror=false（资产无 digest）时只走官方地址路线（代理/直连）。
+async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, part: &std::path::Path, use_mirror: bool) -> DlOutcome {
+    let routes = build_download_routes(app, &asset.url, use_mirror).await;
+    let route_names: Vec<&str> = routes.iter().map(|r| r.label.as_str()).collect();
+    log(app, format!("在线更新：下载路线依次尝试: {}", route_names.join(" -> "))).await;
     let mut last_err = String::new();
-    let mut downloaded = false;
-    for (label, extra) in &attempts {
+    // 3.0.5 M15：断点续传——.part 跨路线/跨下载轮次保留，curl -C - 续下；
+    // .part 比资产还大说明不是同一文件，删掉重下。
+    if asset.size > 0 && file_size(part) > asset.size {
+        let _ = std::fs::remove_file(part);
+    }
+    for route in &routes {
         if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return DlOutcome::Cancelled;
         }
-        let _ = std::fs::remove_file(part);
-        app.selfupdate.lock().await.downloaded_bytes = 0;
-        // 速度下限同通用下载：30 秒内平均低于 10KB/s 判死换路线/镜像
-        let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
-        args.extend(win_curl_extra());
-        args.extend(extra.iter().cloned());
-        args.push("-o".into());
-        args.push(part.to_string_lossy().to_string());
-        args.push(dl_url.to_string());
-        let mut cmd = tokio::process::Command::new("curl");
-        cmd.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-        hapfq_core::no_window_tokio(&mut cmd);
-        let child = cmd.spawn();
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = format!("{label}: 启动 curl 失败 {e}");
-                continue;
+        let label = &route.label;
+        {
+            let mut s = app.selfupdate.lock().await;
+            s.download_via = label.clone();
+        }
+        let mut downloaded = false;
+        if asset.size > 0 && file_size(part) == asset.size {
+            downloaded = true;
+            log(app, "在线更新：已下载部分完整，直接校验".into()).await;
+        }
+        if !downloaded {
+            let resume_from = file_size(part);
+            app.selfupdate.lock().await.downloaded_bytes = resume_from;
+            if resume_from > 0 {
+                log(app, format!("在线更新：断点续传（已下 {resume_from} B，经 {label}）")).await;
             }
-        };
-        // 进度轮询：临时文件大小即已下载字节；取消标记置位则杀掉 curl
-        let mut cancelled = false;
-        let status = loop {
-            if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = child.kill().await;
-                cancelled = true;
-                break None;
+            let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into()];
+            if resume_from > 0 {
+                args.push("-C".into());
+                args.push("-".into());
             }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => {
-                    let n = file_size(part);
-                    app.selfupdate.lock().await.downloaded_bytes = n;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
+            args.extend(win_curl_extra());
+            args.extend(route.extra.iter().cloned());
+            args.push("-o".into());
+            args.push(part.to_string_lossy().to_string());
+            args.push(route.url.clone());
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+            hapfq_core::no_window_tokio(&mut cmd);
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
                 Err(e) => {
+                    last_err = format!("{label}: 启动 curl 失败 {e}");
+                    continue;
+                }
+            };
+            // 进度轮询 + 停滞看门狗（3.0.5 M15）：启动 15 秒宽限后，
+            // 10 秒无新增字节判死换路线（保留已下部分续传）；
+            // 取消标记置位则杀掉 curl。
+            let mut cancelled = false;
+            let mut stalled = false;
+            let spawn_at = std::time::Instant::now();
+            let mut last_size = resume_from;
+            let mut last_growth = std::time::Instant::now();
+            let status = loop {
+                if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    last_err = format!("{label}: {e}");
+                    cancelled = true;
                     break None;
                 }
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        let n = file_size(part);
+                        app.selfupdate.lock().await.downloaded_bytes = n;
+                        if n > last_size {
+                            last_size = n;
+                            last_growth = std::time::Instant::now();
+                        } else if spawn_at.elapsed() > Duration::from_secs(15) && last_growth.elapsed() > Duration::from_secs(10) {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            stalled = true;
+                            last_err = format!("{label}: 下载停滞（10 秒无新增字节），已换路线续传");
+                            break None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    Err(e) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        last_err = format!("{label}: {e}");
+                        break None;
+                    }
+                }
+            };
+            if cancelled {
+                return DlOutcome::Cancelled;
             }
-        };
-        if cancelled {
-            return DlOutcome::Cancelled;
-        }
-        match status {
-            Some(st) if st.success() && file_size(part) > 0 => {
-                downloaded = true;
-                log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
-                break;
+            if stalled {
+                log(app, format!("在线更新：{last_err}")).await;
+                continue;
             }
-            Some(st) => last_err = format!("{label}: {}（curl 退出码 {:?}）", curl_exit_human(st.code()), st.code()),
-            None => {}
+            match status {
+                Some(st) if st.success() && file_size(part) > 0 => {
+                    downloaded = true;
+                    log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
+                }
+                Some(st) => {
+                    last_err = format!("{label}: {}（curl 退出码 {:?}）", curl_exit_human(st.code()), st.code());
+                    // 续传被服务端拒绝（416 等）：.part 与服务端不一致，删掉从零下
+                    if resume_from > 0 && st.code() == Some(33) {
+                        let _ = std::fs::remove_file(part);
+                    }
+                    continue;
+                }
+                None => continue,
+            }
+        }
+        if !downloaded {
+            continue;
+        }
+        // 校验：流式 SHA-256（有 digest）+ 大小（3.0.5 M2）；失败删文件换路线重下
+        let part2 = part.to_path_buf();
+        let expected_sha = asset.digest.as_deref().map(|d| d.trim().trim_start_matches("sha256:").to_string()).unwrap_or_default();
+        let expected_size = asset.size;
+        let verify = tokio::task::spawn_blocking(move || {
+            let size = std::fs::metadata(&part2).map(|m| m.len()).unwrap_or(0);
+            (size, hapfq_core::selfupdate::verify_install_file(&part2, &expected_sha, expected_size))
+        })
+        .await
+        .unwrap_or((0, Err("校验任务异常".to_string())));
+        match verify.1 {
+            Ok(()) => return DlOutcome::Verified(verify.0),
+            Err(e) => {
+                let _ = std::fs::remove_file(part);
+                last_err = format!("{label}: 安装包校验失败：{e}");
+                log(app, format!("在线更新：{last_err}，换下一条路线重下")).await;
+                continue;
+            }
         }
     }
-    if !downloaded {
-        return DlOutcome::Failed(format!("下载失败: {last_err}"));
-    }
-    // 校验：SHA-256（有 digest）或大小（无 digest）；失败删文件不进安装
-    let part2 = part.to_path_buf();
-    let hash = tokio::task::spawn_blocking(move || {
-        let data = std::fs::read(&part2).unwrap_or_default();
-        (data.len() as u64, hapfq_core::selfupdate::sha256_hex(&data))
-    })
-    .await
-    .unwrap_or((0, String::new()));
-    match verify_asset(hash.0, &hash.1, asset) {
-        Ok(()) => DlOutcome::Verified(hash.0),
-        Err(e) => {
-            let _ = std::fs::remove_file(part);
-            DlOutcome::Failed(e)
-        }
-    }
+    DlOutcome::Failed(format!("下载失败: {last_err}"))
 }
 
 /// 启动本体更新下载（手动按钮与自动升级共用）：互斥检查 + 状态机推进 + 拉起任务。
@@ -8800,25 +9629,44 @@ async fn post_update_cancel(AxState(app): AxState<Shared>) -> Response {
     get_update_status(AxState(app)).await
 }
 
+/// 安装通道（3.0.5 H2）：接管判定按通道分流——更新任务看状态
+/// 文件心跳，UAC 看安装器进程存活，macOS 看 helper 结果文件。
+/// 变体按平台 cfg 构造，非本平台变体在本平台构建下未构造。
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+enum InstallChannel {
+    WinTask,
+    WinUac,
+    MacHelper,
+}
+
 /// 安装触发（平台分发）：macOS 经 helper update；Windows 经更新任务或 UAC 回退。
-/// 返回 Ok 表示安装已拉起（守护即将被替换）；Err 时守护与核心保持原状（由调用方恢复）。
-async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, target: &str) -> Result<(), String> {
-    let _ = (app, target);
+/// 返回 Ok(通道) 表示安装已拉起（守护即将被替换）；Err 时守护与核心保持原状（由调用方恢复）。
+/// nonce 随请求下发，状态/结果文件凭它对账（旧残留不冒充本次）。
+async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, target: &str, nonce: u64) -> Result<InstallChannel, String> {
     #[cfg(target_os = "macos")]
     {
+        let _ = app; // macOS 通道不读状态（Windows 通道用它取页面口）
         let caps = helper_call(helper::caps).await.unwrap_or_default();
         if !caps.iter().any(|c| c == "update") {
             return Err("TUN 辅助服务是旧版本，不支持在线安装：请点「手动打开安装包」装一次新版，之后即可在线更新".into());
         }
         let pkg = installer.display().to_string();
-        helper_call(move || helper::update(&pkg)).await.ok_or_else(|| "辅助服务无响应".to_string()).and_then(|r| r)
+        let asset_name = installer.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let target = target.to_string();
+        helper_call(move || helper::update(&pkg, &asset_name, &target, nonce)).await.ok_or_else(|| "辅助服务无响应".to_string()).and_then(|r| r)?;
+        return Ok(InstallChannel::MacHelper);
     }
     #[cfg(target_os = "windows")]
     {
         if helper::win_update_task_ready() {
             let setup = installer.display().to_string();
             let target = target.to_string();
-            return helper_call(move || helper::win_request_update(&setup, &target)).await.ok_or_else(|| "更新任务通道无响应".to_string()).and_then(|r| r);
+            let asset_name = installer.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            // 3.0.5 M4：请求带当前页面口，SYSTEM 侧探活不再猜端口
+            let ui_port = app.state.lock().await.ports.ui_port;
+            helper_call(move || helper::win_request_update(&setup, &target, nonce, ui_port, &asset_name)).await.ok_or_else(|| "更新任务通道无响应".to_string()).and_then(|r| r)?;
+            return Ok(InstallChannel::WinTask);
         }
         // 回退：以管理员身份拉起安装器（UAC 弹窗由用户点确认）
         let ps = format!("Start-Process '{}' -Verb RunAs -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'", installer.display().to_string().replace('\'', "''"));
@@ -8827,63 +9675,157 @@ async fn selfupdate_trigger_install(app: &Shared, installer: &std::path::Path, t
         hapfq_core::no_window_tokio(&mut cmd);
         let out = cmd.output().await.map_err(|e| e.to_string())?;
         if out.status.success() {
-            return Ok(());
+            return Ok(InstallChannel::WinUac);
         }
         Err("以管理员身份启动安装器失败（UAC 被取消？），可点「手动打开安装包」重试".into())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = installer;
+        let _ = (app, installer, target, nonce);
         Err("当前系统不支持在线安装".into())
     }
 }
 
-/// 安装接管等待：安装成功则本进程被新守护替换（永不返回）；返回即失败原因。
-/// Windows 轮询更新任务状态文件，明确失败/任务未启动都立即返回，不干等超时。
-async fn wait_install_takeover() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        use hapfq_core::selfupdate::{win_update_verdict, WinUpdateVerdict};
-        let min_at = now_secs() - 2;
-        let start = tokio::time::Instant::now();
-        let mut seen_running = false;
-        let mut done_since: Option<tokio::time::Instant> = None;
-        loop {
-            let verdict = helper::win_update_state_raw().map(|s| win_update_verdict(&s, min_at)).unwrap_or(WinUpdateVerdict::Unknown);
-            match verdict {
-                WinUpdateVerdict::Failed(e) => return format!("安装失败：{e}"),
-                WinUpdateVerdict::Done => {
-                    let since = *done_since.get_or_insert_with(tokio::time::Instant::now);
-                    if since.elapsed() > Duration::from_secs(20) {
-                        return "安装已完成但新守护未接管（旧守护仍在运行，端口可能被占）".into();
-                    }
-                }
-                WinUpdateVerdict::Running => seen_running = true,
-                WinUpdateVerdict::Unknown => {
-                    if !seen_running && start.elapsed() > Duration::from_secs(15) {
-                        return "更新任务未启动（触发后 15 秒内无运行状态，计划任务 HapFQUpdate 可能异常）".into();
-                    }
-                }
-            }
-            if start.elapsed() > Duration::from_secs(180) {
-                return "新守护未在 180 秒内接管".into();
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+/// Windows 安装器进程是否存活（UAC 通道接管判定用）：tasklist 按
+/// 安装包文件名查。查不到/命令失败按不存在处理（判定函数另有
+/// 20 秒宽限，不会误杀刚拉起的安装器）。
+#[cfg(target_os = "windows")]
+async fn win_setup_alive(installer_name: &str) -> bool {
+    let filter = format!("IMAGENAME eq {installer_name}");
+    match run_tool(&["tasklist", "/FI", &filter, "/NH"], Duration::from_secs(5)).await {
+        Ok(out) => out.to_lowercase().contains(&installer_name.to_lowercase()),
+        Err(_) => false,
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        tokio::time::sleep(Duration::from_secs(180)).await;
-        "新守护未在 180 秒内接管".into()
+}
+
+/// 安装接管等待（3.0.5 H2/M1/M14）：安装成功则本进程被新守护
+/// 替换（永不返回）；返回即失败原因。按通道判定：
+/// - 更新任务：状态文件 nonce 对账 + 10 秒心跳，明确失败/任务
+///   未启动/心跳停滞都立即返回，总上限 900 秒（心跳活着不误杀慢安装）；
+/// - UAC：安装器进程存活判定，进程退出且 20 秒宽限后版本未变
+///   （本进程未被替换）即失败，总上限 600 秒；
+/// - macOS：helper 结果文件 nonce 对账，明确失败立即返回。
+async fn wait_install_takeover(channel: InstallChannel, target: &str, nonce: u64, installer_name: &str) -> String {
+    use hapfq_core::selfupdate::{win_update_verdict, WinUpdateVerdict};
+    let start = tokio::time::Instant::now();
+    let mut seen_running = false;
+    let mut done_since: Option<tokio::time::Instant> = None;
+    // UAC 通道：见过安装器存活才开始计「已退出」宽限，防 tasklist
+    // 偶发查不到/安装器解压期进程名切换误判失败（仅 Windows 臂使用）
+    #[allow(unused_mut, unused_variables)]
+    let mut setup_seen_alive = false;
+    #[allow(unused_mut, unused_variables)]
+    let mut setup_gone_since: Option<tokio::time::Instant> = None;
+    loop {
+        match channel {
+            InstallChannel::WinTask => {
+                // WinTask 通道只在 Windows 产生；非 Windows 构建下此臂不可达
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = nonce;
+                    if start.elapsed() > Duration::from_secs(900) {
+                        return "新守护未在 900 秒内接管".into();
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                let verdict = helper::win_update_state_raw().map(|s| win_update_verdict(&s, nonce)).unwrap_or(WinUpdateVerdict::Unknown);
+                match verdict {
+                    WinUpdateVerdict::Failed(e) => return format!("安装失败：{e}"),
+                    WinUpdateVerdict::Done => {
+                        let since = *done_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() > Duration::from_secs(20) {
+                            return "安装已完成但新守护未接管（旧守护仍在运行，端口可能被占）".into();
+                        }
+                    }
+                    WinUpdateVerdict::Running(at) => {
+                        seen_running = true;
+                        if now_secs() - at > 30 {
+                            return "更新任务心跳停滞（30 秒无状态刷新，安装器可能已退出或卡死）".into();
+                        }
+                    }
+                    WinUpdateVerdict::Unknown => {
+                        if !seen_running && start.elapsed() > Duration::from_secs(15) {
+                            return "更新任务未启动（触发后 15 秒内无运行状态，计划任务 HapFQUpdate 可能异常）".into();
+                        }
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(900) {
+                    return "新守护未在 900 秒内接管（安装可能仍在进行，请看 %ProgramData%\\HapFQ\\update-install.log）".into();
+                }
+                }
+            }
+            InstallChannel::WinUac => {
+                #[cfg(target_os = "windows")]
+                {
+                    let alive = win_setup_alive(installer_name).await;
+                    if alive {
+                        setup_seen_alive = true;
+                        setup_gone_since = None;
+                    } else if setup_seen_alive && setup_gone_since.is_none() {
+                        setup_gone_since = Some(tokio::time::Instant::now());
+                    }
+                    let gone_secs = setup_gone_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    match hapfq_core::selfupdate::uac_update_verdict(VERSION, target, alive, setup_seen_alive, gone_secs, start.elapsed().as_secs()) {
+                        // Done 只可能发生在重装同版本等边缘：本进程还在
+                        // 即接管失败（成功路径本进程已被替换）
+                        hapfq_core::selfupdate::UacVerdict::Done => {
+                            if !alive {
+                                return "安装已完成但新守护未接管（旧守护仍在运行，端口可能被占）".into();
+                            }
+                        }
+                        hapfq_core::selfupdate::UacVerdict::Failed(e) => return format!("安装失败：{e}"),
+                        hapfq_core::selfupdate::UacVerdict::Pending => {}
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = (target, installer_name);
+                    if start.elapsed() > Duration::from_secs(600) {
+                        return "新守护未在 600 秒内接管".into();
+                    }
+                }
+            }
+            InstallChannel::MacHelper => {
+                let verdict = helper::update_result_raw().map(|s| win_update_verdict(&s, nonce)).unwrap_or(WinUpdateVerdict::Unknown);
+                match verdict {
+                    WinUpdateVerdict::Failed(e) => return format!("安装失败：{e}"),
+                    WinUpdateVerdict::Done => {
+                        let since = *done_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() > Duration::from_secs(20) {
+                            return "安装已完成但新守护未接管（旧守护仍在运行，端口可能被占）".into();
+                        }
+                    }
+                    WinUpdateVerdict::Running(at) => {
+                        seen_running = true;
+                        // helper 只在开始写一次 running（无心跳，终态由
+                        // sh 包装落盘）：慢速磁盘安装可能数分钟，只在
+                        // 接近总上限时才判卡死，不误杀慢安装
+                        if now_secs() - at > 570 {
+                            return "安装器长时间无结果（近 10 分钟），可能卡在系统安装环节".into();
+                        }
+                    }
+                    WinUpdateVerdict::Unknown => {
+                        if !seen_running && start.elapsed() > Duration::from_secs(30) {
+                            return "辅助服务未开始安装（触发后 30 秒内无结果文件）".into();
+                        }
+                    }
+                }
+                if start.elapsed() > Duration::from_secs(600) {
+                    return "新守护未在 600 秒内接管".into();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
 /// 安装任务：先写恢复意图并停核心/关系统代理，再触发安装；
 /// 若 180 秒后旧守护还在（安装没把守护换掉），判定安装失败并按意图恢复核心/系统代理。
 async fn selfupdate_install_task(app: Shared) {
-    let (installer, target) = {
+    let (installer, target, expected_sha, expected_size) = {
         let s = app.selfupdate.lock().await;
-        (updates_dir().join(&s.installer_name), s.target_version.clone())
+        (updates_dir().join(&s.installer_name), s.target_version.clone(), s.expected_sha256.clone(), s.expected_size)
     };
     // 平台能力先检：通道不可用时不许停核心（旧 helper 提示手动装一次，核心保持运行）
     #[cfg(target_os = "macos")]
@@ -8894,19 +9836,39 @@ async fn selfupdate_install_task(app: Shared) {
             return;
         }
     }
+    // 3.0.5 M2：停核前复算安装包哈希/大小——下载校验通过后文件
+    // 若被替换/截断，在这里拦住，核心不停、不进安装
+    {
+        let path = installer.clone();
+        let verify = tokio::task::spawn_blocking(move || hapfq_core::selfupdate::verify_install_file(&path, &expected_sha, expected_size)).await;
+        match verify {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                selfupdate_fail(&app, UpdateEvent::InstallFail, format!("安装包校验失败（{e}），核心未停；请重新下载")).await;
+                return;
+            }
+            Err(e) => {
+                selfupdate_fail(&app, UpdateEvent::InstallFail, format!("安装包校验任务异常（{e}），核心未停；请重试")).await;
+                return;
+            }
+        }
+    }
+    let nonce = now_ms().saturating_mul(1000) + (u64::from_str_radix(&random_hex(2), 16).unwrap_or(0) % 1000);
+    app.selfupdate.lock().await.install_nonce = nonce;
     // 恢复意图快照（与守护重启同语义）：新守护起来后 restore_after_restart 自动恢复
     let (running, tun_enabled, sys_on, sys_mode) = write_restart_intent(&app).await;
     log(&app, format!("在线更新：安装包已就绪，停核心/关系统代理后安装 v{target}（恢复意图：核心={running} TUN={tun_enabled} 系统代理={sys_on} {sys_mode}）")).await;
     stop_core(&app, false).await;
     turn_off_sysproxy_now(&app).await;
-    match selfupdate_trigger_install(&app, &installer, &target).await {
-        Ok(()) => {
+    match selfupdate_trigger_install(&app, &installer, &target, nonce).await {
+        Ok(channel) => {
             log(&app, "在线更新：安装已拉起，等待新守护接管…".into()).await;
             // 守护看门狗：安装成功则本进程会被新守护替换（走不到这里之后）。
-            // Windows 轮询更新任务状态：明确失败立即报出原因并恢复核心，
-            // 不再干等 180 秒让页面无声超时（2026-12-20 真机：setup 未完成
+            // 按通道判定接管（3.0.5 H2/M1/M14）：明确失败立即报出原因并恢复核心，
+            // 不再干等超时让页面无声卡住（2026-12-20 真机：setup 未完成
             // 文件替换，页面只剩「等待接管」无任何原因）。
-            let fail_msg = wait_install_takeover().await;
+            let installer_name = installer.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let fail_msg = wait_install_takeover(channel, &target, nonce, &installer_name).await;
             log(&app, format!("在线更新：{fail_msg}，判定安装失败并恢复核心")).await;
             selfupdate_fail(&app, UpdateEvent::InstallFail, format!("{fail_msg}。日志：/tmp/hapfq-install.log（Mac）或 %ProgramData%\\HapFQ\\update-install.log（Windows）；可点「手动打开安装包」重试，或双击桌面紧急恢复")).await;
             restore_after_restart(&app).await;
@@ -9004,18 +9966,32 @@ async fn app_update_loop(app: Shared) {
 /// 一键重启守护：先优雅停核心/关系统代理，再拉起新守护进程后退出。
 /// Mac：launchd KeepAlive 会自动拉起，兜底脚本再 kickstart/bootstrap/直跑；
 /// Windows：隐藏脚本等 1 秒后经 run-hidden.vbs 拉起。改监听地址后用它生效。
+/// 重启守护前等核心启动/真测速收尾：预算内每 250ms 探一次，
+/// 全闲即放行；超时按仍忙的那一项报错（文案与旧即时拒绝一致）。
+async fn wait_restart_ready(app: &Shared, budget: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if *app.starting.lock().await == 0 && !app.speedtest.lock().await.running {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if *app.starting.lock().await > 0 {
+                return Err("核心正在启动中，请等启动完成后再重启守护".into());
+            }
+            return Err("真测速正在进行中，请等本轮完成后再重启守护".into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
 /// 重启守护（网页与托盘共用）：校验后异步停核、写恢复意图、拉起新守护并退出。
 async fn daemon_restart(app: &Shared) -> Result<(), String> {
     if app.selfupdate.lock().await.phase == UpdatePhase::Installing {
         return Err("在线更新安装中，守护即将被新版本替换，无需手动重启".into());
     }
-    // 与核心启动/真测速互斥：进行中重启会把半成品状态带进恢复快照
-    if *app.starting.lock().await > 0 {
-        return Err("核心正在启动中，请等启动完成后再重启守护".into());
-    }
-    if app.speedtest.lock().await.running {
-        return Err("真测速正在进行中，请等本轮完成后再重启守护".into());
-    }
+    // 与核心启动/真测速互斥：进行中重启会把半成品状态带进恢复快照。
+    // 等其收尾再重启（最长 30 秒），等不到才报错——改端口保存流程
+    // 会先重启核心（TUN 链异步收尾），立刻拒绝会把迁移打回手动。
+    wait_restart_ready(app, Duration::from_secs(30)).await?;
     let app2 = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -9030,13 +10006,18 @@ async fn daemon_restart(app: &Shared) -> Result<(), String> {
         app2.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
         kill_tray(&app2).await;
         // 探活口用重启后的目标监听口：页面口刚变更时新守护绑新口，
-        // 按旧口探活会误判守护未起（HAPFQ_ADDR 覆盖时仍以实际绑口为准）
-        let probe_port = if std::env::var("HAPFQ_ADDR").map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        // 按旧口探活会误判守护未起（HAPFQ_ADDR 覆盖时仍以实际绑口为准；
+        // 覆盖判定用启动时定死的 env_override）
+        let probe_port = if app2.env_override {
             app2.bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(hapfq_core::setting::DEFAULT_UI_PORT)
         } else {
             app2.state.lock().await.ports.ui_port
         };
-        spawn_daemon_restarter(&format!("127.0.0.1:{probe_port}"));
+        // 3.0.5 M6：页面口迁移重启时新守护可能因新口被占回退旧口，
+        // restarter 双口探活（新口或回退口任一应答即算起来），
+        // 否则会反复拉起守护撞「已在运行」探活白等
+        let fallback_port = if app2.env_override { None } else { read_port_migrate_marker().map(|(from, _)| from) };
+        spawn_daemon_restarter(&format!("127.0.0.1:{probe_port}"), fallback_port);
         std::process::exit(0);
     });
     Ok(())
@@ -9067,7 +10048,10 @@ async fn write_restart_intent(app: &Shared) -> (bool, bool, bool, String) {
         (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
     };
     let window_visible = app.window_visible.load(std::sync::atomic::Ordering::SeqCst);
-    write_meta("restart-intent.json", &restart_intent_json(running, tun_enabled, gateway_enabled, sys_on, &sys_mode, window_visible, now_secs()));
+    // 3.0.5 M13：意图写失败明说（新守护将走隐式恢复兜底，不静默丢恢复）
+    if !write_meta("restart-intent.json", &restart_intent_json(running, tun_enabled, gateway_enabled, sys_on, &sys_mode, window_visible, now_secs())) {
+        log(app, "warning: 恢复意图写入失败，新守护将按偏好走隐式恢复".into()).await;
+    }
     (running, tun_enabled, sys_on, sys_mode)
 }
 
@@ -9268,10 +10252,17 @@ fn implicit_restart_intent(tun_enabled: bool, gateway_enabled: bool, sys_proxy_o
     Some(restart_intent_json(true, tun_enabled, gateway_enabled && tun_enabled, sys_proxy_on && !tun_enabled, mode, window_visible, at))
 }
 
-/// 写抑制标记到指定目录（文件操作，可测）。
-fn write_no_auto_restore_in(dir: &Path, marker: &NoAutoRestoreMarker) {
-    let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(no_auto_restore_path_in(dir), serde_json::to_string(&no_auto_restore_json(marker)).unwrap_or_default());
+/// 写抑制标记到指定目录（文件操作，可测）：tmp+rename 原子写，
+/// 返回是否落盘成功（3.0.5 M13：写失败要明说，不能静默丢抑制）
+fn write_no_auto_restore_in(dir: &Path, marker: &NoAutoRestoreMarker) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let tmp = dir.join("no-auto-restore.json.tmp-hapfq");
+    if std::fs::write(&tmp, serde_json::to_string(&no_auto_restore_json(marker)).unwrap_or_default()).is_ok() {
+        return std::fs::rename(&tmp, no_auto_restore_path_in(dir)).is_ok();
+    }
+    false
 }
 
 /// 读抑制标记：文件不存在返回 None；存在但内容损坏时仍返回标记
@@ -9300,7 +10291,9 @@ fn suppress_auto_restore_in(dir: &Path, reason: &str) {
         restore_on_manual_start: false,
         prefs: RestorePrefsSnapshot { tun_enabled: false, gateway_enabled: false, sys_proxy_on: false, sys_proxy_mode: "global".to_string() },
     };
-    write_no_auto_restore_in(dir, &marker);
+    if !write_no_auto_restore_in(dir, &marker) {
+        append_daemon_log(&format!("[{}] warning: 自动恢复抑制标记写入失败（{reason}），守护重启后可能自动恢复核心/TUN", chrono_like()));
+    }
     let _ = std::fs::remove_file(dir.join("restart-intent.json"));
 }
 
@@ -9308,7 +10301,9 @@ fn suppress_auto_restore_in(dir: &Path, reason: &str) {
 /// 下次手动启动核心时按快照恢复 TUN/网关/系统代理。
 fn suppress_auto_restore_with_prefs(reason: &str, prefs: RestorePrefsSnapshot) {
     let marker = NoAutoRestoreMarker { at: now_secs(), reason: reason.to_string(), restore_on_manual_start: true, prefs };
-    write_no_auto_restore_in(&data_dir(), &marker);
+    if !write_no_auto_restore_in(&data_dir(), &marker) {
+        append_daemon_log(&format!("[{}] warning: 自动恢复抑制标记写入失败（{reason}），守护重启后可能自动恢复核心/TUN", chrono_like()));
+    }
     let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
 }
 
@@ -9328,6 +10323,13 @@ fn auto_restore_suppressed() -> bool {
 /// State.sys_proxy_on，待恢复证据保留在运行时字段里供看门狗下轮继续恢复。
 /// 返回核心是否启动成功（系统代理恢复失败不算核心失败，日志明说且保留待恢复模式）。
 async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: String) -> Result<(), String> {
+    // 3.0.5 M8：整轮串行 + 代际。两轮恢复不并发（守护重启恢复与
+    // 在线更新失败恢复可能撞车）；用户恢复窗口内停核心 bump 代际，
+    // 本轮在每个 await 后复核，代际变了即让位并撤销已起的核心，
+    // 不把用户刚停掉的核心又拉回来。
+    let _restore_op = app.restore_op_lock.lock().await;
+    let my_gen = app.restore_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let gen_stale = |app: &Shared| app.restore_gen.load(std::sync::atomic::Ordering::SeqCst) != my_gen;
     // 恢复全程可见：阶段文案进状态接口（页面核心开关显示「恢复中」），每步日志带耗时，
     // 杜绝 9 分钟静默让用户以为卡死（2026-12-17 23:09 真机事故）。
     let restore_t0 = std::time::Instant::now();
@@ -9343,6 +10345,13 @@ async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: Stri
     log(app, begin_log).await;
     let result = match start_core(app).await {
         Ok(()) => {
+            if gen_stale(app) {
+                // 用户在恢复窗口内停了核心：撤销本轮刚起的核心，尊重停核
+                log(app, "守护重启恢复：恢复期间用户已停核心，本轮让位并停回核心".into()).await;
+                stop_core(app, false).await;
+                *app.restoring.lock().await = None;
+                return Ok(());
+            }
             log(app, format!("守护重启恢复：核心已启动（耗时 {} 秒）", restore_t0.elapsed().as_secs())).await;
             // TUN 偏好开但没随核心恢复（冷启动探测瞬时失败）：不等看门狗 30 秒节拍，
             // 立即补开一次（observatory 等待缩短到 15 秒 + 双目标探测）；仍失败则看门狗退避重试
@@ -9358,7 +10367,7 @@ async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: Stri
                     Err(e) => log(app, format!("守护重启恢复：TUN 立即重试未成功（{e}），看门狗将退避重试")).await,
                 }
             }
-            if sys_on {
+            if sys_on && !gen_stale(app) {
                 if helper_call(helper::status).await.flatten().unwrap_or(false) {
                     // TUN 已接管全机流量：系统代理待恢复证据作废，状态同步为关（互斥）
                     *app.sysproxy_restore_mode.lock().await = None;
@@ -9394,7 +10403,9 @@ async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: Stri
             Err(e)
         }
     };
-    *app.restoring.lock().await = None;
+    if !gen_stale(app) {
+        *app.restoring.lock().await = None;
+    }
     result
 }
 
@@ -9402,62 +10413,71 @@ async fn run_restore(app: &Shared, sys_on: bool, sys_mode: &str, begin_log: Stri
 /// 意图超过 30 分钟视为过期（守护长时间没起来时不擅自恢复旧状态）。
 /// 无意图时走隐式恢复：TUN 或系统代理偏好开着且无抑制标记则按偏好自动恢复（2.3.6，
 /// 补旧版守护未写意图的过渡坑）；两者都关的冷启动不恢复。
+/// 隐式恢复（无恢复意图或意图过期时）：偏好开着且无抑制标记则按偏好恢复。
+async fn implicit_restore(app: &Shared) {
+    // 无恢复意图：正常冷启动（TUN 与系统代理偏好都关）不恢复。任一偏好开着
+    // 却没有意图时，只可能是旧版守护被 bootout/强杀未写意图（2.3.4 及更早
+    // 手动装包、Windows 安装器强杀）或守护崩溃——手动停核心会清活动偏好并写
+    // 抑制标记、手动关 TUN/系统代理会清对应偏好，偏好开着就是「升级前在用
+    // 代理」的证据，按隐式意图恢复，核心数秒起，不等看门狗慢带；
+    // 抑制标记存在（rescue/手动停核心）则跳过，尊重明确意图。
+    // 系统代理证据以 State.sys_proxy_on 为准：旧守护优雅停机会关系统代理并清
+    // 该状态，纯系统代理模式从旧版优雅停机过渡时无证据可恢复（2.3.5 起的
+    // 显式意图路径覆盖此情形）；强杀/崩溃时状态仍在，隐式恢复照常带回。
+    let (tun_pref, gw_pref, sys_pref, sys_mode) = {
+        let st = app.state.lock().await;
+        (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
+    };
+    let marker = read_no_auto_restore_in(&data_dir());
+    // 窗口恢复与核心恢复解耦（3.0.0-rc.1）：核心偏好都关/被抑制
+    // 时窗口证据仍可单独恢复显示（窗口开着与核心开着是两回事）
+    let window_visible = read_window_visible_meta();
+    match implicit_restore_decision(tun_pref, sys_pref, marker.is_some()) {
+        ImplicitRestore::SkipNoPref => {
+            pend_window_restore(app, window_visible).await;
+            return;
+        }
+        ImplicitRestore::SkipSuppressed => {
+            let reason = marker.as_ref().map(|m| m.reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("未注明原因");
+            log(app, format!("隐式恢复：无恢复意图但存在自动恢复抑制标记（{reason}），跳过自动恢复（点页面核心开关手动启动即可）")).await;
+            pend_window_restore(app, window_visible).await;
+            return;
+        }
+        ImplicitRestore::Restore => {}
+    }
+    let implicit = implicit_restart_intent(tun_pref, gw_pref, sys_pref, &sys_mode, window_visible, now_secs());
+    let Some(implicit) = implicit else {
+        pend_window_restore(app, window_visible).await;
+        return;
+    };
+    let sys_on = implicit.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mode = implicit.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
+    let begin_log = match (tun_pref, sys_on) {
+        (true, true) => "隐式恢复：无意图但 TUN 与系统代理偏好开，按偏好自动恢复核心、TUN 与系统代理（旧版守护未写意图/强杀场景）".to_string(),
+        (true, false) => "隐式恢复：无意图但 TUN 偏好开，按偏好自动恢复核心与 TUN（旧版守护未写意图/强杀场景）".to_string(),
+        _ => format!("隐式恢复：无意图但系统代理偏好开，按偏好自动恢复核心与系统代理（{mode}，旧版守护未写意图/强杀场景）"),
+    };
+    let _ = run_restore(app, sys_on, &mode, begin_log).await;
+    pend_window_restore(app, implicit.get("windowVisible").and_then(|v| v.as_bool()).unwrap_or(false)).await;
+    return;
+}
+
 async fn restore_after_restart(app: &Shared) {
     let intent = read_meta("restart-intent.json");
     let at = intent.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
     if at <= 0 {
-        // 无恢复意图：正常冷启动（TUN 与系统代理偏好都关）不恢复。任一偏好开着
-        // 却没有意图时，只可能是旧版守护被 bootout/强杀未写意图（2.3.4 及更早
-        // 手动装包、Windows 安装器强杀）或守护崩溃——手动停核心会清活动偏好并写
-        // 抑制标记、手动关 TUN/系统代理会清对应偏好，偏好开着就是「升级前在用
-        // 代理」的证据，按隐式意图恢复，核心数秒起，不等看门狗慢带；
-        // 抑制标记存在（rescue/手动停核心）则跳过，尊重明确意图。
-        // 系统代理证据以 State.sys_proxy_on 为准：旧守护优雅停机会关系统代理并清
-        // 该状态，纯系统代理模式从旧版优雅停机过渡时无证据可恢复（2.3.5 起的
-        // 显式意图路径覆盖此情形）；强杀/崩溃时状态仍在，隐式恢复照常带回。
-        let (tun_pref, gw_pref, sys_pref, sys_mode) = {
-            let st = app.state.lock().await;
-            (st.tun_enabled, st.gateway_enabled, st.sys_proxy_on, st.sys_proxy_mode.clone())
-        };
-        let marker = read_no_auto_restore_in(&data_dir());
-        // 窗口恢复与核心恢复解耦（3.0.0-rc.1）：核心偏好都关/被抑制
-        // 时窗口证据仍可单独恢复显示（窗口开着与核心开着是两回事）
-        let window_visible = read_window_visible_meta();
-        match implicit_restore_decision(tun_pref, sys_pref, marker.is_some()) {
-            ImplicitRestore::SkipNoPref => {
-                pend_window_restore(app, window_visible).await;
-                return;
-            }
-            ImplicitRestore::SkipSuppressed => {
-                let reason = marker.as_ref().map(|m| m.reason.as_str()).filter(|r| !r.is_empty()).unwrap_or("未注明原因");
-                log(app, format!("隐式恢复：无恢复意图但存在自动恢复抑制标记（{reason}），跳过自动恢复（点页面核心开关手动启动即可）")).await;
-                pend_window_restore(app, window_visible).await;
-                return;
-            }
-            ImplicitRestore::Restore => {}
-        }
-        let implicit = implicit_restart_intent(tun_pref, gw_pref, sys_pref, &sys_mode, window_visible, now_secs());
-        let Some(implicit) = implicit else {
-            pend_window_restore(app, window_visible).await;
-            return;
-        };
-        let sys_on = implicit.get("sysProxyOn").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mode = implicit.get("sysProxyMode").and_then(|v| v.as_str()).unwrap_or("global").to_string();
-        let begin_log = match (tun_pref, sys_on) {
-            (true, true) => "隐式恢复：无意图但 TUN 与系统代理偏好开，按偏好自动恢复核心、TUN 与系统代理（旧版守护未写意图/强杀场景）".to_string(),
-            (true, false) => "隐式恢复：无意图但 TUN 偏好开，按偏好自动恢复核心与 TUN（旧版守护未写意图/强杀场景）".to_string(),
-            _ => format!("隐式恢复：无意图但系统代理偏好开，按偏好自动恢复核心与系统代理（{mode}，旧版守护未写意图/强杀场景）"),
-        };
-        let _ = run_restore(app, sys_on, &mode, begin_log).await;
-        pend_window_restore(app, implicit.get("windowVisible").and_then(|v| v.as_bool()).unwrap_or(false)).await;
+        implicit_restore(app).await;
         return;
     }
     let clear = || {
         let _ = std::fs::remove_file(data_dir().join("restart-intent.json"));
     };
     if intent_expired(at, now_secs()) {
-        log(app, "守护重启恢复意图已过期（超过 30 分钟），丢弃不恢复".into()).await;
+        // 3.0.5 M8：意图过期不再直接丢弃恢复——转隐式恢复判定
+        // （偏好开着且无抑制标记仍按偏好恢复，窗口证据同样带回）
+        log(app, "守护重启恢复意图已过期（超过 30 分钟），转隐式恢复判定".into()).await;
         clear();
+        implicit_restore(app).await;
         return;
     }
     // 窗口恢复先于核心判定（3.0.0-rc.1）：更新前核心关着但窗口
@@ -9510,13 +10530,18 @@ async fn restore_after_restart(app: &Shared) {
 /// 带空格参数加引号，`C:\Program Files\...` 不加引号会被 wscript 截成 `C:\Program`
 /// （2026-12-20 真机：托盘守护重启后守护回不来 + WScript「没有文件扩展名」错误框）。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn win_restarter_script(port: u16, dir_s: &str, exe_s: &str) -> String {
+fn win_restarter_script(port: u16, fallback_port: Option<u16>, dir_s: &str, exe_s: &str) -> String {
+    // 双口探活（3.0.5 M6）：新口被占回退旧口时旧口应答也算起来
+    let ports = match fallback_port {
+        Some(fb) if fb != port => format!("$ports=@({port},{fb})"),
+        _ => format!("$ports=@({port})"),
+    };
     format!(
-        "$port={port}; function Probe {{ try {{ $r=Invoke-RestMethod -Uri \"http://127.0.0.1:$port/api/version\" -TimeoutSec 2; return ($null -ne $r.data.version) }} catch {{ return $false }} }}; function Launch {{ $vbs=Join-Path '{dir_s}' 'run-hidden.vbs'; if (Test-Path $vbs) {{ Start-Process wscript.exe -ArgumentList ('\"' + $vbs + '\"') }} else {{ Start-Process '{exe_s}' }} }}; Start-Sleep -Seconds 1; for($i=0;$i -lt 10;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}"
+        "{ports}; function Probe {{ foreach($p in $ports){{ try {{ $r=Invoke-RestMethod -Uri \"http://127.0.0.1:$p/api/version\" -TimeoutSec 2; if($null -ne $r.data.version){{ return $true }} }} catch {{ }} }}; return $false }}; function Launch {{ $vbs=Join-Path '{dir_s}' 'run-hidden.vbs'; if (Test-Path $vbs) {{ Start-Process wscript.exe -ArgumentList ('\"' + $vbs + '\"') }} else {{ Start-Process '{exe_s}' }} }}; Start-Sleep -Seconds 1; for($i=0;$i -lt 10;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}; Launch; for($i=0;$i -lt 20;$i++){{ if(Probe){{exit 0}}; Start-Sleep -Milliseconds 500 }}"
     )
 }
 
-fn spawn_daemon_restarter(bind_addr: &str) {
+fn spawn_daemon_restarter(bind_addr: &str, fallback_port: Option<u16>) {
     let port = bind_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(hapfq_core::setting::DEFAULT_UI_PORT);
     #[cfg(target_os = "windows")]
     {
@@ -9527,7 +10552,7 @@ fn spawn_daemon_restarter(bind_addr: &str) {
                 let exe_s = exe.display().to_string().replace('\'', "''");
                 // 三段兜底（对齐 Mac）：先探活等守护自起 -> 拉起 -> 探活重试 -> 再拉起 -> 探活重试；
                 // 探活校验响应含 version 字段，防把别的服务误判为守护已起
-                let script = win_restarter_script(port, &dir_s, &exe_s);
+                let script = win_restarter_script(port, fallback_port, &dir_s, &exe_s);
                 let mut cmd = std::process::Command::new("powershell");
                 cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
                 hapfq_core::no_window(&mut cmd);
@@ -9540,9 +10565,14 @@ fn spawn_daemon_restarter(bind_addr: &str) {
         if let Ok(exe) = std::env::current_exe() {
             // sh 单引号转义：' -> '\''
             let exe_s = exe.display().to_string().replace('\'', "'\\''");
-            // 按实际监听端口探活并校验响应含 version；三段兜底：等 KeepAlive -> kickstart/bootstrap/直跑 -> 复探
+            // 按实际监听端口探活并校验响应含 version；三段兜底：等 KeepAlive -> kickstart/bootstrap/直跑 -> 复探。
+            // 双口探活（3.0.5 M6）：页面口迁移回退旧口时旧口应答也算起来
+            let probe_ports = match fallback_port {
+                Some(fb) if fb != port => format!("{port} {fb}"),
+                _ => format!("{port}"),
+            };
             let script = format!(
-                "sleep 1; for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf --max-time 2 http://127.0.0.1:{port}/api/version 2>/dev/null | grep -q '\"version\"' && exit 0; sleep 0.5; done; launchctl kickstart -k gui/$(id -u)/com.hapfq 2>/dev/null || launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist 2>/dev/null || nohup '{exe_s}' >>/tmp/hapfq-daemon.log 2>&1 & sleep 2; for i in 1 2 3 4 5 6 7 8 9 10; do curl -sf --max-time 2 http://127.0.0.1:{port}/api/version 2>/dev/null | grep -q '\"version\"' && exit 0; sleep 0.5; done"
+                "probe() {{ for p in {probe_ports}; do curl -sf --max-time 2 http://127.0.0.1:$p/api/version 2>/dev/null | grep -q '\"version\"' && return 0; done; return 1; }}; sleep 1; for i in 1 2 3 4 5 6 7 8 9 10; do probe && exit 0; sleep 0.5; done; launchctl kickstart -k gui/$(id -u)/com.hapfq 2>/dev/null || launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.hapfq.plist 2>/dev/null || nohup '{exe_s}' >>/tmp/hapfq-daemon.log 2>&1 & sleep 2; for i in 1 2 3 4 5 6 7 8 9 10; do probe && exit 0; sleep 0.5; done"
             );
             let _ = std::process::Command::new("/bin/sh").args(["-c", &script]).spawn();
         }
@@ -9956,10 +10986,17 @@ async fn post_core_update(AxState(app): AxState<Shared>, Json(b): Json<CoreUpdat
     }
 }
 
-async fn restart_if_running(app: &Shared) {
+/// 核心运行中则重启应用新配置（3.0.5 M9）：失败不再静默——日志 +
+/// 页面通知双通道，并把错误回给调用方（设置/规则保存据此带 warning）
+async fn restart_if_running(app: &Shared) -> Result<(), String> {
     if core_running(app).await {
-        let _ = start_core(app).await;
+        if let Err(e) = start_core(app).await {
+            log(app, format!("核心重启失败: {e}")).await;
+            set_core_notice(app, &format!("核心重启失败：{e}"), "error").await;
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 async fn get_outbounds(AxState(app): AxState<Shared>) -> Response {
@@ -10021,7 +11058,9 @@ struct SubscriptionBody {
 
 /// 更新一条订阅：拉取 -> 解析 -> 替换节点；连接中的节点按 (name,address,port,protocol)
 /// 在新列表中找回并修正 locator，找不到则断开连接并停核；核心在跑且节点还在则以新参数重载。
-async fn update_subscription(app: &Shared, address: &str) -> Result<usize, String> {
+/// 返回 (节点数, 跳过明细)：跳过明细供页面提示「跳过 N 条无法解析」
+/// 及前几条原因（3.0.5；真实总数用 skipped_total 还原）
+async fn update_subscription(app: &Shared, address: &str) -> Result<(usize, Vec<String>), String> {
     // per-订阅互斥：手动与定时并发更新同一订阅只跑一轮，后到者直接报错不双写
     {
         let mut set = app.sub_inflight.lock().await;
@@ -10042,11 +11081,20 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         }
     }
     let _guard = SubInflightGuard(app.clone(), address.to_string());
-    let (body, headers) = fetch_subscription_routed(app, address).await?;
+    let (body, headers) = match fetch_subscription_routed(app, address).await {
+        Ok(v) => v,
+        Err(e) => {
+            log(app, format!("subscription {address} update failed: {e}")).await;
+            return Err(e);
+        }
+    };
     let (nodes, skipped) = parse_subscription_report(&body, address);
     if nodes.is_empty() {
-        return Err(format!("订阅里没有可解析的节点（跳过 {} 条）", skipped.len()));
+        let first = skipped.first().cloned().unwrap_or_default();
+        log(app, format!("subscription {address} update failed: no parseable nodes ({} skipped: {first})", skipped.len())).await;
+        return Err(format!("订阅里没有可解析的节点（跳过 {} 条：{first}）", skipped.len()));
     }
+    let skipped_count = hapfq_core::subscription::skipped_total(&skipped);
     // 去重 + 按该订阅的过滤设置过滤；过滤为 0 时报错且保留旧列表（不进下面的替换）
     let (inc, exc) = {
         let st = app.state.lock().await;
@@ -10067,7 +11115,7 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
             apply_sub_headers(&mut sub, &headers);
             st.subscriptions.push(sub);
             let _ = save_state(&st);
-            return Ok(n);
+            return Ok((n, skipped));
         };
         // 连接节点保活：先记下旧节点身份（名字四元组 + 身份键；去重后保留的可能是
         // 同身份的另一个名字，四元组对不上时用身份键兜底找回）
@@ -10117,19 +11165,27 @@ async fn update_subscription(app: &Shared, address: &str) -> Result<usize, Strin
         log(app, format!("subscription {address} updated: connected node disappeared, core stopped")).await;
     } else if reload && core_running(app).await {
         match start_core(app).await {
-            Ok(()) => log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered), core reloaded")).await,
+            Ok(()) => log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered, {skipped_count} skipped), core reloaded")).await,
             Err(e) => log(app, format!("subscription {address} updated but core reload failed: {e}")).await,
         }
     } else {
-        log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered)")).await;
+        log(app, format!("subscription {address} updated: {n} nodes ({deduped} deduped, {filtered} filtered, {skipped_count} skipped)")).await;
     }
-    Ok(n)
+    Ok((n, skipped))
 }
 
 async fn put_subscription(AxState(app): AxState<Shared>, Json(b): Json<SubscriptionBody>) -> Response {
     // 更新一条订阅
     match update_subscription(&app, &b.address).await {
-        Ok(_) => get_state(AxState(app)).await,
+        Ok((_, skipped)) => {
+            // 响应同 get_state 形 + 跳过数/明细（页面据此提示「跳过 N 条」）
+            let mut v = state_json(&app).await;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("skippedCount".into(), json!(hapfq_core::subscription::skipped_total(&skipped)));
+                obj.insert("skipped".into(), json!(skipped.iter().take(10).collect::<Vec<_>>()));
+            }
+            ok(v)
+        }
         Err(e) => fail(e),
     }
 }
@@ -10225,7 +11281,7 @@ async fn post_update_all_subscriptions(AxState(app): AxState<Shared>) -> Respons
     let mut results = Vec::new();
     for addr in addresses {
         match update_subscription(&app, &addr).await {
-            Ok(n) => results.push(json!({"address": addr, "ok": true, "nodes": n})),
+            Ok((n, skipped)) => results.push(json!({"address": addr, "ok": true, "nodes": n, "skippedCount": hapfq_core::subscription::skipped_total(&skipped)})),
             Err(e) => results.push(json!({"address": addr, "ok": false, "error": e})),
         }
     }
@@ -10456,7 +11512,14 @@ async fn core_watchdog_loop(app: Shared) {
                 handle_core_death(&app, "链式 provider 核心").await;
                 continue;
             }
-            if should_cleanup_dead_core(core_present, core_alive, false) {
+            // 3.0.5 H1：持锁后复算核心在册/存活（循环头探针到拿锁之间
+            // 可能刚完成一次原生 TUN 启动，旧核心已被停并摘册）；原生
+            // 模式核心在 helper 里，本地无核心不是死亡，不进清理分支
+            let (core_present_now, core_alive_now) = {
+                let mut g = app.core.lock().await;
+                (g.is_some(), g.as_mut().map(|c| c.running()).unwrap_or(false))
+            };
+            if !*app.tun_native.lock().await && should_cleanup_dead_core(core_present_now, core_alive_now, false) {
                 let _ = app.core.lock().await.take();
                 handle_core_death(&app, "核心进程").await;
                 continue;
@@ -10871,7 +11934,7 @@ async fn subscription_auto_update_loop(app: Shared) {
                 continue;
             }
             match update_subscription(&app, &addr).await {
-                Ok(n) => log(&app, format!("auto-update subscription {addr}: {n} nodes")).await,
+                Ok((n, skipped)) => log(&app, format!("auto-update subscription {addr}: {n} nodes ({} skipped)", hapfq_core::subscription::skipped_total(&skipped))).await,
                 Err(e) => {
                     attempts[&addr] = json!(now_secs());
                     write_meta("sub-auto-attempt.json", &attempts);
@@ -10954,6 +12017,13 @@ fn build_resolved_rulesets(st: &State) -> Vec<hapfq_core::ruleset::ResolvedRules
             let warning = if xray_dropped > 0 {
                 let limit = expand_limit_warning(xray_dropped);
                 if warning.is_empty() { limit } else { format!("{warning}；{limit}") }
+            } else {
+                warning
+            };
+            // 3.0.5：文本条目达解析上限（200000）时页面明说可能已截断
+            let warning = if entries.as_ref().map(|e| e.len() >= hapfq_core::ruleset::MAX_TEXT_RULESET_ENTRIES).unwrap_or(false) {
+                let t = "条目已达 200000 上限，超出部分已截断";
+                if warning.is_empty() { t.to_string() } else { format!("{warning}；{t}") }
             } else {
                 warning
             };
@@ -11114,7 +12184,14 @@ async fn update_ruleset(app: &Shared, name: &str) -> Result<RulesetUpdateOutcome
             match write_file_atomic(&ruleset_txt_path(name), &bytes).and_then(|()| write_file_atomic(&ruleset_json_path(name), src.as_bytes())) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(ruleset_srs_path(name));
-                    Ok(("text".to_string(), entries.len(), format!("有效 {} 行、无效 {} 行", stats.valid_lines, stats.invalid_lines)))
+                    // 3.0.5：条目超上限截断明说（note 进更新响应与日志）
+                    let trunc_note = hapfq_core::ruleset::text_ruleset_entries_error(&stats);
+                    let note = if trunc_note.is_empty() {
+                        format!("有效 {} 行、无效 {} 行", stats.valid_lines, stats.invalid_lines)
+                    } else {
+                        format!("有效 {} 行、无效 {} 行；{trunc_note}", stats.valid_lines, stats.invalid_lines)
+                    };
+                    Ok(("text".to_string(), entries.len(), note))
                 }
                 Err(e) => Err(e),
             }
@@ -11339,7 +12416,12 @@ async fn detect_lan_ipv4() -> Option<std::net::Ipv4Addr> {
 async fn gateway_apply_on(app: &Shared) -> Result<Value, String> {
     let ip = detect_lan_ipv4().await.ok_or("未检测到本机局域网 IP：请确认已连接 Wi-Fi/网线")?;
     let ip_str = ip.to_string();
-    let g = helper_call(move || helper::gateway(true, &ip_str))
+    // 3.0.5 M19：网关 DNS 上游随设置（显式设置 → DNS 设置首个纯 IP → 223.5.5.5）
+    let upstream = {
+        let st = app.state.lock().await;
+        hapfq_core::singbox_gen::gateway_dns_upstream_addr(&st.setting)
+    };
+    let g = helper_call(move || helper::gateway(true, &ip_str, &upstream))
         .await
         .ok_or("TUN 辅助服务无响应")??;
     let forwarding = g.get("forwarding").and_then(|v| v.as_bool());
@@ -11354,7 +12436,7 @@ async fn gateway_apply_on(app: &Shared) -> Result<Value, String> {
         log(app, format!("网关模式已开启：局域网设备把网关与 DNS 填 {ip} 即可经 HapFQ 分流出网")).await;
         Ok(g)
     } else {
-        let _ = helper_call(|| helper::gateway(false, "")).await;
+        let _ = helper_call(|| helper::gateway(false, "", "")).await;
         Err(format!(
             "网关未完全生效（转发读回={} DNS={}），已回滚",
             match forwarding {
@@ -11407,7 +12489,7 @@ async fn gateway_off(app: &Shared, clear_pref: bool) {
         was
     };
     if was_active {
-        match helper_call(|| helper::gateway(false, "")).await {
+        match helper_call(|| helper::gateway(false, "", "")).await {
             Some(Ok(_)) => log(app, "网关模式已关闭（IP 转发与 DNS 转发已恢复）".into()).await,
             Some(Err(e)) => log(app, format!("warning: 网关关闭未完全恢复: {e}")).await,
             None => log(app, "warning: 网关关闭无响应（辅助服务未运行）".into()).await,
@@ -11519,6 +12601,46 @@ fn tun_on_sysproxy_gate(sys_proxy_on: bool, off_error: Option<&str>) -> Result<(
     }
 }
 
+/// TUN 特权 sing-box 副本路径（与 helper 安装落点一致）
+fn tun_singbox_copy_path() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(std::path::PathBuf::from("/Library/PrivilegedHelperTools/hapfq-sing-box"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("ProgramData").ok().map(|d| std::path::PathBuf::from(d).join("HapFQ").join("sing-box.exe"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// TUN sing-box 副本是否落后于守护侧 sing-box（3.0.5）：两边
+/// 版本都读得到且不一致才算落后；结果缓存 60 秒。
+async fn tun_singbox_outdated(app: &Shared) -> bool {
+    {
+        let cache = app.tun_singbox_cache.lock().await;
+        if let Some((at, outdated)) = *cache {
+            if now_secs() - at < 60 {
+                return outdated;
+            }
+        }
+    }
+    let daemon_ver = match find_singbox() {
+        Some(p) => binary_version(&p, &["version"], parse_singbox_version).await,
+        None => String::new(),
+    };
+    let copy_ver = match tun_singbox_copy_path() {
+        Some(p) if p.exists() => binary_version(&p, &["version"], parse_singbox_version).await,
+        _ => String::new(),
+    };
+    let outdated = !daemon_ver.is_empty() && !copy_ver.is_empty() && daemon_ver != copy_ver;
+    *app.tun_singbox_cache.lock().await = Some((now_secs(), outdated));
+    outdated
+}
+
 async fn get_tun(AxState(app): AxState<Shared>) -> Response {
     let enabled = app.state.lock().await.tun_enabled;
     // helper 三查并行 + 各 3 秒超时（3.0.0-rc.1 D7）：旧实现顺序
@@ -11589,8 +12711,11 @@ async fn get_tun(AxState(app): AxState<Shared>) -> Response {
             suppressed,
         ))
     };
+    // TUN sing-box 副本版本落后（3.0.5）：守护升级只换守护侧
+    // sing-box，特权副本仍是装它时的版本；落后时页面给一键重装
+    let tun_singbox_outdated = if installed { tun_singbox_outdated(&app).await } else { false };
     ok(json!({"enabled": enabled, "installed": installed, "installedUnknown": installed_unknown, "running": running, "suppressed": suppressed, "displayState": display_state, "installStep": install_step,
-        "helperVersion": helper_version, "helperOutdated": outdated,
+        "helperVersion": helper_version, "helperOutdated": outdated, "tunSingboxOutdated": tun_singbox_outdated,
         "externalProxyOn": external_on, "externalProxyServer": external_server,
         "gatewayActive": gw_active, "gatewayLanIp": gw_lan_ip, "retry": retry}))
 }
@@ -12141,8 +13266,17 @@ async fn list_network_services() -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// 系统代理写操作全局串行锁（3.0.5）：set_system_proxy 是无 app
+/// 的自由函数，全部调用点（开关/端口变更/恢复/看门狗/回滚）经
+/// 此锁串行，OS 设置不被并发写成交错混合态
+fn sysproxy_write_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[allow(unreachable_code)] // cfg 分支提前 return 后其余平台代码在本平台不可达，属平台门控形态
 async fn set_system_proxy(on: bool, mode: &str, ports: &Ports) -> Result<(), String> {
+    let _write_guard = sysproxy_write_lock().lock().await;
     #[cfg(target_os = "windows")]
     {
         for cmd in win_sysproxy_commands(ports, on, mode) {
@@ -12765,11 +13899,37 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
     } else {
         hapfq_core::tray::WindowPresence::Hidden
     };
-    let restore_action = if restore {
+    let mut restore_action = if restore {
         hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending)
     } else {
         hapfq_core::tray::WindowAction::None
     };
+    // 3.0.5 UI#5：恢复待办重投——待办被取走后 10 秒内托盘没 ack、
+    // 窗口也没可见（托盘取走待办后恰好崩溃/重拉），最多重投 2 次
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        let sent_at = app.restore_sent_at_ms.load(SeqCst);
+        if app.window_visible.load(SeqCst) {
+            app.restore_sent_at_ms.store(0, SeqCst);
+            app.restore_redeliveries.store(0, SeqCst);
+        } else if restore_action == hapfq_core::tray::WindowAction::Show {
+            app.restore_sent_at_ms.store(now_ms(), SeqCst);
+        } else if sent_at > 0 {
+            let acked = app.window_ack_at.load(SeqCst) >= sent_at;
+            let redeliveries = app.restore_redeliveries.load(SeqCst);
+            if hapfq_core::tray::restore_redelivery_due(sent_at, now_ms(), acked, redeliveries) {
+                let action = hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending);
+                if action == hapfq_core::tray::WindowAction::Show {
+                    restore_action = action;
+                    app.restore_redeliveries.store(redeliveries + 1, SeqCst);
+                    app.restore_sent_at_ms.store(now_ms(), SeqCst);
+                    log(&app, format!("接管恢复：窗口未确认显示，重投恢复待办（第 {} 次）", redeliveries + 1)).await;
+                } else {
+                    app.restore_sent_at_ms.store(0, SeqCst);
+                }
+            }
+        }
+    }
     if restore_action == hapfq_core::tray::WindowAction::Show {
         log(&app, "接管恢复：重新显示应用窗口".into()).await;
     } else if restore {
@@ -12811,8 +13971,14 @@ async fn post_tray_hide_window(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_shown.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    // 3.0.5 M22：桌面入口已回退浏览器（窗口确认超时）——置回退
+    // 状态放行浏览器页面，窗口成功显示后清除；否则浏览器打开
+    // 的正是互斥提示页，用户被锁在提示页与超时之间
+    set_window_fallback(&app, true);
+    app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
     pend_window_hide(&app, false);
-    log(&app, "隐藏应用窗口待办已置（桌面入口浏览器路径）".into()).await;
+    log(&app, "隐藏应用窗口待办已置（桌面入口浏览器路径，浏览器页面已放行）".into()).await;
     ok(json!({"hidePending": true}))
 }
 
@@ -12833,21 +13999,31 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
     app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     if b.shown {
-        // 窗口成功显示：回退状态清除，互斥恢复（3.0.3）
-        app.window_fallback.store(false, std::sync::atomic::Ordering::SeqCst);
+        // 窗口成功显示：回退状态清除，互斥恢复（3.0.3）；恢复待办
+        // 重投跟踪一并清（3.0.5 UI#5）
+        set_window_fallback(&app, false);
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
     }
     if !b.shown {
         app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
         app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
         write_window_visible_meta(false);
         if b.reason.trim() == "open-mode=browser" {
             // 浏览器模式在途待办（rc.2）：托盘已改开浏览器，不是
             // 创建失败——只留痕，不弹失败通知
             log(&app, "打开方式为浏览器：显示窗口待办已改开浏览器".into()).await;
+        } else if b.reason.trim() == "loading-page-browser" {
+            // 3.0.5 M22：窗口加载页上用户主动选浏览器打开——置回退
+            // 放行浏览器页面，只留痕不弹失败通知
+            set_window_fallback(&app, true);
+            log(&app, "应用窗口加载页选择浏览器打开，浏览器页面已放行".into()).await;
         } else {
             let reason = if b.reason.trim().is_empty() { "（托盘未带原因）".to_string() } else { b.reason.clone() };
             // 回退状态置位：互斥期间浏览器放行，窗口成功显示后清除（3.0.3）
-            app.window_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
+            set_window_fallback(&app, true);
             log(&app, format!("应用窗口创建失败，已回退浏览器：{reason}")).await;
             set_core_notice(&app, hapfq_core::tray::window_create_failure_notice(cfg!(target_os = "windows")), "err").await;
         }
@@ -12868,7 +14044,9 @@ async fn post_tray_window_visibility(AxState(app): AxState<Shared>, Json(b): Jso
     if b.visible {
         // 窗口已在显示：恢复待办使命完成，清掉防重复弹窗；回退状态一并清除（3.0.3）
         app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-        app.window_fallback.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
+        set_window_fallback(&app, false);
     }
     write_window_visible_meta(b.visible);
     ok(json!({"visible": b.visible}))
@@ -12915,6 +14093,9 @@ async fn pend_window_restore(app: &Shared, intent_window_visible: bool) -> bool 
     let show_pending = app.show_window_pending.load(std::sync::atomic::Ordering::SeqCst);
     if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, &open_mode, show_pending) {
         app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        // 新一轮恢复待办：重投计数清零（3.0.5 UI#5）
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
         log(app, "接管恢复：更新/重启前应用窗口开着，托盘起来后自动重新显示".into()).await;
         true
     } else {
@@ -12952,6 +14133,8 @@ async fn post_page_restore_tray(AxState(app): AxState<Shared>) -> Response {
         // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
         // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
         app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
     } else {
         // 浏览器模式（rc.4）：托盘回来后确保应用窗口隐藏，
         // 不与当前浏览器页面双开（托盘关闭期间窗口本不存在，
@@ -12971,7 +14154,13 @@ async fn post_tray_core(AxState(app): AxState<Shared>, Json(b): Json<TrayToggleB
     let r = if b.on { core_start(&app).await } else { core_stop(&app).await };
     match r {
         Ok(()) => ok(tray_status_value(&app).await),
-        Err(e) => fail(e),
+        Err(e) => {
+            // 3.0.5 M9：托盘动作失败留痕（托盘侧只看状态快照，
+            // 守护日志 + 页面通知是用户能看到失败原因的通道）
+            log(&app, format!("托盘{}核心失败: {e}", if b.on { "启动" } else { "停止" })).await;
+            set_core_notice(&app, &format!("托盘{}核心失败：{e}", if b.on { "启动" } else { "停止" }), "error").await;
+            fail(e)
+        }
     }
 }
 
@@ -13199,6 +14388,7 @@ fn router(app: Shared) -> Router {
         .route("/apple-touch-icon-precomposed.png", get(get_apple_touch_icon))
         .route("/api/version", get(get_version))
         .route("/api/account", get(get_account).post(post_account))
+        .route("/api/account/password", post(post_change_password))
         .route("/api/login", post(post_login))
         .route("/api/logout-all", post(post_logout_all))
         .route("/api/sessions", get(get_sessions))
@@ -13259,6 +14449,7 @@ fn router(app: Shared) -> Router {
         .route("/api/net", get(get_net))
         .route("/api/net/mirror", axum::routing::put(put_net_mirror))
         .route("/api/net/mirror-test", post(post_net_mirror_test))
+        .route("/api/net/route-mode", axum::routing::put(put_net_route_mode))
         .route("/api/net/proxy", axum::routing::put(put_net_proxy))
         .route("/api/net/proxy-test", post(post_net_proxy_test))
         .route("/api/net/auto-update", axum::routing::put(put_net_auto_update))
@@ -13470,6 +14661,7 @@ fn parse_route_residue(out: &str) -> Vec<(String, String)> {
 }
 
 /// 从 /api/version 响应里取版本号（rescue 打印用）。
+#[cfg_attr(target_os = "windows", allow(dead_code))] // Windows 重启拉起走 PowerShell 探活，不用此解析
 fn parse_version_field(resp: &str) -> Option<String> {
     let v: Value = serde_json::from_str(resp).ok()?;
     v.get("data")?.get("version")?.as_str().map(|s| s.to_string())
@@ -13864,7 +15056,10 @@ fn open_page_cmd() {
                     let (ack_at, ack_shown) = local_http(port, "GET", "/api/tray/window-state", Some(&token))
                         .map(|r| (json_u64_field(&r, "ackAt").unwrap_or(0), json_bool_field(&r, "ackShown").unwrap_or(false)))
                         .unwrap_or((0, false));
-                    match hapfq_core::tray::open_ack_decision(ack_at, ack_shown, requested_at, waited, 8000) {
+                    // 等确认预算 10 秒：窗口 ack 的可见兜底在 8 秒触发、
+                    // tick 交付约再晚 150ms，预算须盖住 8.15 秒（3.0.5），
+                    // 否则桌面入口抢先开浏览器与迟到的窗口双开
+                    match hapfq_core::tray::open_ack_decision(ack_at, ack_shown, requested_at, waited, 10000) {
                         hapfq_core::tray::OpenAckDecision::Shown => {
                             shown = true;
                             break;
@@ -13895,6 +15090,28 @@ fn open_page_cmd() {
     }
 }
 
+/// 是否为 Windows 资源管理器双击启动：有控制台、控制台窗口可见、
+/// 且控制台进程列表里只有本进程（双击时系统为本进程新建控制台）。
+/// 非 Windows 恒为 false（macOS 走 .app 入口，终端运行照旧）。
+#[cfg(target_os = "windows")]
+fn double_click_launch() -> bool {
+    use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd == 0 || IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+        let mut pids = [0u32; 4];
+        GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn double_click_launch() -> bool {
+    false
+}
+
 fn main() {
     // panic 先落盘再走默认输出：崩溃证据进 ~/.hapfq/daemon.log，不只活在 /tmp
     install_panic_hook();
@@ -13908,7 +15125,140 @@ fn main() {
         open_page_cmd();
         return;
     }
+    // Windows 双击 exe（便携包/安装目录直接双击）：控制台是为本进程新建
+    // 且可见、控制台里只有自己——按桌面入口处理，拉起守护并打开页面后
+    // 本进程退出、黑框随之关闭，不再留一个不知所以的 CMD 窗口（关掉它
+    // 还会把守护一起带走）。终端里手动运行（控制台与 shell 共享）、
+    // run-hidden.vbs 隐藏启动（控制台不可见）、计划任务（无控制台）
+    // 都不命中，照旧前台跑守护。
+    if std::env::args().len() == 1 && double_click_launch() {
+        println!("正在打开 HapFQ…");
+        open_page_cmd();
+        return;
+    }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime").block_on(daemon_main());
+}
+
+/// 探测某监听地址上是否已有 HapFQ 守护在应答（3.0.5）：GET
+/// /api/version 回 JSON 且含 version 字段才算。bind 失败时用它
+/// 区分「自家守护已在跑」与「别的程序占口」。
+async fn hapfq_present_on(addr: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(sa) = addr.parse::<SocketAddr>() else { return false };
+    let probe_addr = if sa.ip().is_unspecified() {
+        SocketAddr::new(IpAddr::from([127, 0, 0, 1]), sa.port())
+    } else {
+        sa
+    };
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(probe_addr).await.ok()?;
+        s.write_all(b"GET /api/version HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await.ok()?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match s.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 8192 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+        let v: Value = serde_json::from_str(body.trim()).ok()?;
+        v.get("data").and_then(|d| d.get("version")).and_then(|x| x.as_str()).map(|_| true)
+    };
+    tokio::time::timeout(Duration::from_millis(1500), fut).await.ok().flatten().unwrap_or(false)
+}
+
+/// 组装守护共享状态（daemon_main 与回归测试共用同一构造，避免测试与生产分叉）。
+fn build_app(initial_state: State, local_addr: String, env_override: bool) -> Shared {
+    Arc::new(App {
+    state: Mutex::new(initial_state),
+    core: Mutex::new(None),
+    juicity: Mutex::new(Vec::new()),
+    logs: Mutex::new(VecDeque::new()),
+    tun_native: Mutex::new(false),
+    tun_retry: Mutex::new(TunRetryState::default()),
+    sysproxy_restore_mode: Mutex::new(None),
+    core_notice: Mutex::new(CoreNotice::default()),
+    install_step: Mutex::new(String::new()),
+    starting: Mutex::new(0),
+    restoring: Mutex::new(None),
+    restore_gen: std::sync::atomic::AtomicU64::new(0),
+    restore_op_lock: Mutex::new(()),
+    tun_helper_cache: Mutex::new(None),
+    tray_sysproxy_cache: Mutex::new(None),
+    core_op_lock: Mutex::new(()),
+    sysproxy_op_lock: Mutex::new(()),
+    mode_op_lock: Mutex::new(()),
+    mode_switch_busy: std::sync::atomic::AtomicBool::new(false),
+    show_window_pending: std::sync::atomic::AtomicBool::new(false),
+    window_req_at: std::sync::atomic::AtomicU64::new(0),
+    window_ack_at: std::sync::atomic::AtomicU64::new(0),
+    window_ack_shown: std::sync::atomic::AtomicBool::new(false),
+    window_visible: std::sync::atomic::AtomicBool::new(false),
+    window_fallback: std::sync::atomic::AtomicBool::new(false),
+    restore_window_pending: std::sync::atomic::AtomicBool::new(false),
+    restore_sent_at_ms: std::sync::atomic::AtomicU64::new(0),
+    restore_redeliveries: std::sync::atomic::AtomicU32::new(0),
+    tun_singbox_cache: Mutex::new(None),
+    hide_window_pending: std::sync::atomic::AtomicBool::new(false),
+    open_browser_pending: std::sync::atomic::AtomicBool::new(false),
+    shutting_down: std::sync::atomic::AtomicBool::new(false),
+    core_update_busy: std::sync::atomic::AtomicBool::new(false),
+    sub_inflight: Mutex::new(std::collections::HashSet::new()),
+    tun_install_busy: std::sync::atomic::AtomicBool::new(false),
+    core_crash: Mutex::new(CoreCrashState::default()),
+    traffic: Mutex::new(TrafficState::load()),
+    hist: Mutex::new(HistState::default()),
+    gateway: Mutex::new(GatewayRuntimeState::default()),
+    conn_prev: Mutex::new(None),
+    tun_bytes_cache: Mutex::new(hapfq_core::traffic::TunBytesCache::default()),
+    tun_match_log_at: Mutex::new(0),
+    bind_addr: local_addr.clone(),
+    boot_id: format!("{}-{}", now_secs(), random_hex(8)),
+    env_override,
+    singbox_lock: Mutex::new(()),
+    login_attempts: Mutex::new(HashMap::new()),
+    tray_token_hash: Mutex::new(String::new()),
+    tray_child: Mutex::new(None),
+    speedtest: Mutex::new(SpeedtestStatus::from_meta()),
+    unlock_busy: std::sync::atomic::AtomicBool::new(false),
+    update_check: Mutex::new({
+        let meta = read_meta("update-check.json");
+        // 兼容旧 meta（只有 checkedAt）：成功时间回退到 checkedAt，尝试时间回退到成功时间
+        let last_success = meta.get("lastSuccess").and_then(|v| v.as_i64()).or_else(|| meta.get("checkedAt").and_then(|v| v.as_i64())).unwrap_or(0);
+        let last_attempt = meta.get("lastAttempt").and_then(|v| v.as_i64()).unwrap_or(last_success);
+        UpdateCheckState {
+            latest: meta.get("latest").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            checked_at: last_success,
+            checking: false,
+            last_error: String::new(),
+            last_attempt_at: last_attempt,
+            last_success_at: last_success,
+            asset: meta.get("asset").and_then(|a| {
+                Some(ReleaseAsset {
+                    name: a.get("name")?.as_str()?.to_string(),
+                    size: a.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                    url: a.get("url")?.as_str()?.to_string(),
+                    digest: a.get("digest").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                })
+            }),
+        }
+    }),
+    selfupdate: Mutex::new(SelfUpdateState::from_meta()),
+    geo_update: Mutex::new(GeoUpdateStatus::default()),
+    rescue_entry: Mutex::new(RescueEntryState::default()),
+    chain_providers: Mutex::new(Vec::new()),
+    rulesets_cache: Mutex::new((String::new(), std::sync::Arc::new(Vec::new()))),
+    route_probe: Mutex::new(RouteProbeCache::default()),
+    selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
 }
 
 async fn daemon_main() {
@@ -13919,7 +15269,10 @@ async fn daemon_main() {
     if std::env::args().nth(1).as_deref() == Some("tun-run") {
         #[cfg(target_os = "windows")]
         {
-            helper::run_tun_run().expect("tun-run failed");
+            if let Err(e) = helper::run_tun_run() {
+                eprintln!("tun-run failed: {e}");
+                std::process::exit(1);
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -13930,7 +15283,10 @@ async fn daemon_main() {
     if std::env::args().nth(1).as_deref() == Some("update-run") {
         #[cfg(target_os = "windows")]
         {
-            helper::run_update_run().expect("update-run failed");
+            if let Err(e) = helper::run_update_run() {
+                eprintln!("update-run failed: {e}");
+                std::process::exit(1);
+            }
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -13939,7 +15295,16 @@ async fn daemon_main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("tun-helper") {
-        helper::run_helper().expect("tun-helper failed");
+        if let Err(e) = helper::run_helper() {
+            eprintln!("tun-helper failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // 打印当前页面端口（3.0.5 M4）：安装脚本/托盘等外部探活方
+    // 凭它拿设置口，不再各读各的文件猜
+    if std::env::args().nth(1).as_deref() == Some("ui-port") {
+        println!("{}", hapfq_core::state::read_ui_port());
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("tun-watchdog") {
@@ -13950,16 +15315,61 @@ async fn daemon_main() {
         return;
     }
     let mut initial_state = load_state();
-    let (addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui, initial_state.ports.ui_port);
+    let (mut addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui, initial_state.ports.ui_port);
     // 先 bind 成功再做任何有副作用的事（启动对账会停残留 TUN/杀孤儿核心/关系统代理）：
     // bind 失败（端口被占等）直接退出，不误伤正在运行的另一守护实例与其核心
+    let mut port_fallback_note: Option<String> = None;
     let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(l) => l,
+        Ok(l) => {
+            // 新页面口 bind 成功：迁移完成，清标记（3.0.5 M6）
+            if !env_override {
+                if let Some((_, to)) = read_port_migrate_marker() {
+                    if addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(0) == to {
+                        clear_port_migrate_marker();
+                    }
+                }
+            }
+            l
+        }
         Err(e) => {
-            eprintln!("hapfq 守护监听 {addr} 失败: {e}。请先停掉占用该端口的程序后重试（守护未做任何改动，已退出）");
-            // bind 失败证据同步落盘：只进 /tmp 的话重启即失，装包失败无据可查
-            append_daemon_log(&format!("[{}] hapfq 守护监听 {addr} 失败: {e}（未做任何改动，已退出）", chrono_like()));
-            std::process::exit(1);
+            // 3.0.5 M6：改页面口迁移的新口被占（预检后被抢）→ 回退旧口
+            // 并回滚存储口，守护照常起来，页面明说，不再起不来只能手改 DB
+            let bind_port = addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(0);
+            let fallback = if env_override { None } else { port_bind_fallback(read_port_migrate_marker(), bind_port) };
+            let mut recovered: Option<tokio::net::TcpListener> = None;
+            if let Some(from) = fallback {
+                let fb_addr = addr.parse::<SocketAddr>().map(|mut sa| {
+                    sa.set_port(from);
+                    sa.to_string()
+                }).unwrap_or_else(|_| format!("127.0.0.1:{from}"));
+                if let Ok(l) = tokio::net::TcpListener::bind(&fb_addr).await {
+                    initial_state.ports.ui_port = from;
+                    let _ = save_state(&initial_state);
+                    clear_port_migrate_marker();
+                    port_fallback_note = Some(format!("新页面端口 {bind_port} 被其他程序占用，已回退到原端口 {from} 并恢复原设置；请换一个空闲端口再改"));
+                    append_daemon_log(&format!("[{}] hapfq 守护监听 {addr} 失败: {e}；已回退原页面端口 {from} 继续运行", chrono_like()));
+                    addr = fb_addr;
+                    recovered = Some(l);
+                }
+            }
+            match recovered {
+                Some(l) => l,
+                None => {
+                    // 3.0.5：端口上已是 HapFQ 守护在应答（双守护/服务重拉）→
+                    // 睡 300 秒以成功码退出，防服务管理器秒级重拉风暴；
+                    // 别的程序占口仍立即失败退出明说
+                    if hapfq_present_on(&addr).await {
+                        eprintln!("hapfq 守护监听 {addr} 失败: {e}；该端口已有 HapFQ 守护在运行，本实例退出（未做任何改动）");
+                        append_daemon_log(&format!("[{}] hapfq 守护监听 {addr} 失败: {e}；已有守护在运行，本实例休眠后退出", chrono_like()));
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                        std::process::exit(0);
+                    }
+                    eprintln!("hapfq 守护监听 {addr} 失败: {e}。请先停掉占用该端口的程序后重试（守护未做任何改动，已退出）");
+                    // bind 失败证据同步落盘：只进 /tmp 的话重启即失，装包失败无据可查
+                    append_daemon_log(&format!("[{}] hapfq 守护监听 {addr} 失败: {e}（未做任何改动，已退出）", chrono_like()));
+                    std::process::exit(1);
+                }
+            }
         }
     };
     let local_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.clone());
@@ -14003,86 +15413,32 @@ async fn daemon_main() {
         let _ = save_state(&initial_state);
         println!("cleaned {cleaned} bogus node(s) left by the old import bug");
     }
-    let app = Arc::new(App {
-        state: Mutex::new(initial_state),
-        core: Mutex::new(None),
-        juicity: Mutex::new(Vec::new()),
-        logs: Mutex::new(VecDeque::new()),
-        tun_native: Mutex::new(false),
-        tun_retry: Mutex::new(TunRetryState::default()),
-        sysproxy_restore_mode: Mutex::new(None),
-        core_notice: Mutex::new(CoreNotice::default()),
-        install_step: Mutex::new(String::new()),
-        starting: Mutex::new(0),
-        restoring: Mutex::new(None),
-        tun_helper_cache: Mutex::new(None),
-        tray_sysproxy_cache: Mutex::new(None),
-        core_op_lock: Mutex::new(()),
-        sysproxy_op_lock: Mutex::new(()),
-        mode_op_lock: Mutex::new(()),
-        mode_switch_busy: std::sync::atomic::AtomicBool::new(false),
-        show_window_pending: std::sync::atomic::AtomicBool::new(false),
-        window_req_at: std::sync::atomic::AtomicU64::new(0),
-        window_ack_at: std::sync::atomic::AtomicU64::new(0),
-        window_ack_shown: std::sync::atomic::AtomicBool::new(false),
-        window_visible: std::sync::atomic::AtomicBool::new(false),
-        window_fallback: std::sync::atomic::AtomicBool::new(false),
-        restore_window_pending: std::sync::atomic::AtomicBool::new(false),
-        hide_window_pending: std::sync::atomic::AtomicBool::new(false),
-        open_browser_pending: std::sync::atomic::AtomicBool::new(false),
-        shutting_down: std::sync::atomic::AtomicBool::new(false),
-        core_update_busy: std::sync::atomic::AtomicBool::new(false),
-        sub_inflight: Mutex::new(std::collections::HashSet::new()),
-        tun_install_busy: std::sync::atomic::AtomicBool::new(false),
-        core_crash: Mutex::new(CoreCrashState::default()),
-        traffic: Mutex::new(TrafficState::load()),
-        hist: Mutex::new(HistState::default()),
-        gateway: Mutex::new(GatewayRuntimeState::default()),
-        conn_prev: Mutex::new(None),
-        tun_bytes_cache: Mutex::new(hapfq_core::traffic::TunBytesCache::default()),
-        tun_match_log_at: Mutex::new(0),
-        bind_addr: local_addr.clone(),
-        boot_id: format!("{}-{}", now_secs(), random_hex(8)),
-        env_override,
-        singbox_lock: Mutex::new(()),
-        login_attempts: Mutex::new(HashMap::new()),
-        tray_token_hash: Mutex::new(String::new()),
-        tray_child: Mutex::new(None),
-        speedtest: Mutex::new(SpeedtestStatus::from_meta()),
-        unlock_busy: std::sync::atomic::AtomicBool::new(false),
-        update_check: Mutex::new({
-            let meta = read_meta("update-check.json");
-            // 兼容旧 meta（只有 checkedAt）：成功时间回退到 checkedAt，尝试时间回退到成功时间
-            let last_success = meta.get("lastSuccess").and_then(|v| v.as_i64()).or_else(|| meta.get("checkedAt").and_then(|v| v.as_i64())).unwrap_or(0);
-            let last_attempt = meta.get("lastAttempt").and_then(|v| v.as_i64()).unwrap_or(last_success);
-            UpdateCheckState {
-                latest: meta.get("latest").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                checked_at: last_success,
-                checking: false,
-                last_error: String::new(),
-                last_attempt_at: last_attempt,
-                last_success_at: last_success,
-                asset: meta.get("asset").and_then(|a| {
-                    Some(ReleaseAsset {
-                        name: a.get("name")?.as_str()?.to_string(),
-                        size: a.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
-                        url: a.get("url")?.as_str()?.to_string(),
-                        digest: a.get("digest").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    })
-                }),
-            }
-        }),
-        selfupdate: Mutex::new(SelfUpdateState::from_meta()),
-        geo_update: Mutex::new(GeoUpdateStatus::default()),
-        rescue_entry: Mutex::new(RescueEntryState::default()),
-        chain_providers: Mutex::new(Vec::new()),
-        rulesets_cache: Mutex::new((String::new(), std::sync::Arc::new(Vec::new()))),
-        mirror_probe: Mutex::new(MirrorProbeCache::default()),
-        selfupdate_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    });
+    let app = build_app(initial_state, local_addr.clone(), env_override);
     if let Some(e) = bind_err {
         eprintln!("hapfq: {e}，已回退默认监听 {addr}");
         log(&app, format!("{e}，已回退默认监听 {addr}（HAPFQ_ADDR 未生效）")).await;
+    }
+    // 窗口回退状态恢复（3.0.5 M22）：回退期间守护重启不丢放行
+    if read_meta("window-fallback.json").get("fallback").and_then(|v| v.as_bool()).unwrap_or(false) {
+        app.window_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
+        log(&app, "应用窗口回退状态已恢复（浏览器页面放行中，托盘重新拉起窗口后自动解除）".into()).await;
+    }
+    // 页面口迁移回退明示（3.0.5 M6）：日志 + 页面通知双通道
+    if let Some(note) = port_fallback_note {
+        log(&app, note.clone()).await;
+        set_core_notice(&app, &note, "error").await;
+    }
+    // 安装目录 VERSION 自检（3.0.5）：混装（旧守护配新包文件）时
+    // VERSION 文件与守护版本对不上，日志明说，不静默混跑
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(v) = std::fs::read_to_string(dir.join("VERSION")) {
+                let v = v.trim();
+                if !v.is_empty() && v != VERSION {
+                    log(&app, format!("warning: 安装目录 VERSION 文件为 {v}，守护版本为 {VERSION}，可能混装了两个版本；请重新安装当前版本安装包")).await;
+                }
+            }
+        }
     }
     log(&app, format!("hapfq {VERSION} listening on {local_addr}, data {}", data_dir().display())).await;
     println!("hapfq {VERSION} listening on http://{local_addr}  data={}", data_dir().display());
@@ -14117,37 +15473,46 @@ async fn daemon_main() {
     });
     tokio::select! {
         r = axum::serve(listener, router(app.clone()).into_make_service_with_connect_info::<SocketAddr>()) => {
-            r.expect("serve failed");
+            // 3.0.5 M10：serve 失败不再 expect 崩溃留孤儿——走同一套
+            // 优雅清理（写意图、停核心/TUN、关系统代理、杀托盘）再退出
+            match r {
+                Ok(()) => graceful_cleanup(&app, "HTTP 服务结束").await,
+                Err(e) => graceful_cleanup(&app, &format!("HTTP 服务失败（{e}）")).await,
+            }
         }
         _ = shutdown_signal() => {
-            // 先立停机标志让看门狗退出：停机窗口内看门狗复活核心/TUN 会留孤儿黑洞
-            app.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-            // 优雅停机：停核心/TUN/系统代理后再退出，升级 bootout 不再留孤儿。
-            // 必须保留 TUN/网关偏好（stop_core(false)）：在线更新时 postinstall bootout 本守护，
-            // SIGTERM 走到这里若清偏好，新守护的恢复意图再全也起不了 TUN（start_core 读偏好、
-            // 看门狗看偏好），TUN 更新后永远不自恢复——2026-12-17 真机根因。偏好只由用户
-            // 手动关 TUN/停核心清除；守护下次启动无恢复意图时不会擅自起核心，保留偏好无害。
-            log(&app, "收到停机信号，优雅停机：停核心、停 TUN、关系统代理（保留 TUN 偏好）".into()).await;
-            // 停机前写恢复意图：手动 .pkg 安装时 postinstall bootout 本守护走 SIGTERM，
-            // 不写意图的话新守护无从恢复、核心永不自启（2026-12-17 23:09 真机事故）。
-            // 核心没在跑时意图里 coreRunning=false，新守护读到直接丢弃，无副作用。
-            let (was_running, was_tun, was_sys, was_mode) = write_restart_intent(&app).await;
-            if was_running {
-                log(&app, format!("停机：已写入恢复意图（核心运行中 TUN={was_tun} 系统代理={was_sys} {was_mode}），新守护将自动恢复")).await;
-            }
-            stop_core(&app, false).await;
-            turn_off_sysproxy_now(&app).await;
-            // 托盘随守护停机终止（看护循环见停机标志也会退，这里显式杀兜底）
-            kill_tray(&app).await;
-            log(&app, "hapfq 已停机".into()).await;
+            graceful_cleanup(&app, "收到停机信号").await;
         }
     }
+}
+
+/// 优雅停机清理（停机信号与 serve 失败共用，3.0.5 M10）：写恢复
+/// 意图、停核心/TUN、关系统代理、杀托盘。必须保留 TUN/网关偏好
+/// （stop_core(false)）：在线更新时 postinstall bootout 本守护，
+/// 清偏好会让新守护起不了 TUN（2026-12-17 真机根因）。偏好只由
+/// 用户手动关 TUN/停核心清除。
+async fn graceful_cleanup(app: &Shared, reason: &str) {
+    // 先立停机标志让看门狗退出：停机窗口内看门狗复活核心/TUN 会留孤儿黑洞
+    app.shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    log(app, format!("{reason}，优雅停机：停核心、停 TUN、关系统代理（保留 TUN 偏好）")).await;
+    // 停机前写恢复意图：手动 .pkg 安装时 postinstall bootout 本守护走 SIGTERM，
+    // 不写意图的话新守护无从恢复、核心永不自启（2026-12-17 23:09 真机事故）。
+    // 核心没在跑时意图里 coreRunning=false，新守护读到直接丢弃，无副作用。
+    let (was_running, was_tun, was_sys, was_mode) = write_restart_intent(app).await;
+    if was_running {
+        log(app, format!("停机：已写入恢复意图（核心运行中 TUN={was_tun} 系统代理={was_sys} {was_mode}），新守护将自动恢复")).await;
+    }
+    stop_core(app, false).await;
+    turn_off_sysproxy_now(app).await;
+    // 托盘随守护停机终止（看护循环见停机标志也会退，这里显式杀兜底）
+    kill_tray(app).await;
+    log(app, "hapfq 已停机".into()).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_subscription_url;
-    use super::{balancer_has_live_exit, helper_running_effective, intent_expired, restoring_display_within_cap, rotate_daemon_log, should_cleanup_dead_core, sysproxy_needs_rollback, sysproxy_restore_decision, tun_display_running, tun_display_state, tun_recovering_display, tun_retry_due, tun_retry_escalate, tun_retry_interval, tun_suppressed_display, tun_watchdog_should_retry, SysproxyRestore, TunDisplayState};
+    use super::{balancer_has_live_exit, curl_proxy_args, helper_running_effective, intent_expired, restoring_display_within_cap, rotate_daemon_log, routes_for_url, should_cleanup_dead_core, sysproxy_needs_rollback, sysproxy_restore_decision, tun_display_running, tun_display_state, tun_recovering_display, tun_retry_due, tun_retry_escalate, tun_retry_interval, tun_suppressed_display, tun_watchdog_should_retry, StallWatch, SysproxyRestore, TunDisplayState, ROUTE_DIRECT_ID, ROUTE_PROXY_ID};
 
     /// 2.6.6 favicon：源图圆角外全透明（深色标签栏不露白角），
     /// ICO 含 16/32/48 多尺寸且每尺寸四角 alpha=0；apple-touch 按苹果规范
@@ -14282,12 +15647,26 @@ mod tests {
         assert_eq!(super::rescue_entry_classify(true, true, false), "outdated");
         assert_eq!(super::rescue_entry_classify(true, true, true), "ok");
         assert!(super::rescue_entry_content_ok(super::RESCUE_ENTRY_CONTENT));
-        assert!(super::rescue_entry_content_ok("#!/bin/zsh\r\n/usr/local/hapfq/hapfq rescue\r\n"));
-        assert!(super::rescue_entry_content_ok("#!/bin/zsh\n/usr/local/hapfq/hapfq rescue"));
-        assert!(!super::rescue_entry_content_ok("#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\nrm -rf /\n"));
+        // CRLF 换行与缺末尾换行视为同内容（postinstall heredoc 与守护写入同文案）
+        assert!(super::rescue_entry_content_ok(&super::RESCUE_ENTRY_CONTENT.replace('\n', "\r\n")));
+        assert!(super::rescue_entry_content_ok(super::RESCUE_ENTRY_CONTENT.trim_end()));
+        // 3.0.5 前的旧两行内容判过期（自愈换新内容）
+        assert!(!super::rescue_entry_content_ok("#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n"));
+        assert!(!super::rescue_entry_content_ok(&format!("{}rm -rf /\n", super::RESCUE_ENTRY_CONTENT)));
         assert!(!super::rescue_entry_content_ok(""));
         let p = super::rescue_entry_desktop_path("/Users/x");
         assert!(p.ends_with("Desktop/HapFQ紧急恢复.command"), "{p:?}");
+    }
+
+    #[test]
+    fn rescue_entry_matches_postinstall_heredoc() {
+        // postinstall 写保底入口、守护自检按 RESCUE_ENTRY_CONTENT 判定：
+        // 两边文案必须逐字节一致，否则守护会把 postinstall 写的入口判过期反复重写
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/macos/scripts/postinstall");
+        let script = std::fs::read_to_string(&path).expect("须能读 postinstall");
+        let start = script.find("<<'RESCUE'\n").expect("postinstall 须有 RESCUE heredoc") + "<<'RESCUE'\n".len();
+        let end = script[start..].find("\nRESCUE\n").expect("heredoc 须有结束标记") + start + 1;
+        assert_eq!(&script[start..end], super::RESCUE_ENTRY_CONTENT, "postinstall heredoc 与守护常量须逐字节一致");
     }
 
     #[test]
@@ -14625,6 +16004,81 @@ mod tests {
         assert!(!intent_expired(1000, 1000 + 600));
         assert!(!intent_expired(1000, 1000 + 1800));
         assert!(intent_expired(1000, 1000 + 1801));
+    }
+
+    /// 3.0.5 M6：页面口迁移 bind 回退判定——只有「有标记且要 bind
+    /// 的正是新口」才回退旧口，其余一律不回退（不擅自换口）
+    #[test]
+    fn port_bind_fallback_only_on_migrate_target() {
+        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 1949), Some(2017));
+        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 2017), None);
+        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 8080), None);
+        assert_eq!(super::port_bind_fallback(None, 1949), None);
+        assert_eq!(super::port_bind_fallback(Some((1949, 1949)), 1949), None);
+    }
+
+    /// 3.0.5：常量时间比较与订阅重定向私网判定
+    #[test]
+    fn stall_watch_switches_route_only_after_grace_and_stall() {
+        // 停滞换路判定：启动 15 秒宽限内不判死；宽限后 10 秒无新增判死；
+        // 有新增字节刷新计时（3.0.5 M15/下载路线共用）
+        let mut w = StallWatch::new(0, 0);
+        assert!(!w.observe(5_000, 0), "宽限内无数据不判死");
+        assert!(!w.observe(14_000, 0), "宽限内不判死");
+        assert!(w.observe(16_000, 0), "过宽限且自启动起停滞超 10 秒判死");
+        let mut w = StallWatch::new(0, 100);
+        assert!(!w.observe(20_000, 500), "有新增字节刷新停滞计时");
+        assert!(!w.observe(29_000, 500), "停滞 9 秒未判死");
+        assert!(w.observe(31_000, 500), "停滞超 10 秒判死换路线");
+        assert!(!w.observe(32_000, 900), "恢复增长后不再判死");
+    }
+
+    #[test]
+    fn routes_for_url_maps_ids_to_executable_routes() {
+        let url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box.tar.gz";
+        let ranked = vec![ROUTE_PROXY_ID.to_string(), "https://m1.com/".to_string(), ROUTE_DIRECT_ID.to_string()];
+        let proxy_args = curl_proxy_args(Some("socks5h://127.0.0.1:20170"));
+        let routes = routes_for_url(url, &ranked, Some(&proxy_args), true);
+        assert_eq!(routes.len(), 3);
+        // 代理路线：官方 URL + 代理参数，展示名固定
+        assert_eq!(routes[0].label, "代理 → GitHub 官方");
+        assert_eq!(routes[0].url, url);
+        assert_eq!(routes[0].extra, proxy_args);
+        // 镜像路线：改写 URL + 直连参数
+        assert_eq!(routes[1].url, format!("https://m1.com/{url}"));
+        assert_eq!(routes[1].extra, curl_proxy_args(None));
+        // 直连路线：官方 URL + 直连参数
+        assert_eq!(routes[2].label, "官方直连");
+        assert_eq!(routes[2].url, url);
+        // 核心未运行（proxy_args=None）：代理路线剔除
+        let routes = routes_for_url(url, &ranked, None, true);
+        assert_eq!(routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["https://m1.com/", ROUTE_DIRECT_ID]);
+        // use_mirror=false（无 digest/内容校验回退）：镜像路线剔除，只剩官方路线
+        let routes = routes_for_url(url, &ranked, Some(&proxy_args), false);
+        assert_eq!(routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec![ROUTE_PROXY_ID, ROUTE_DIRECT_ID]);
+        // 不可镜像 URL：镜像路线自动跳过
+        let routes = routes_for_url("https://example.com/rules.txt", &ranked, Some(&proxy_args), true);
+        assert_eq!(routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec![ROUTE_PROXY_ID, ROUTE_DIRECT_ID]);
+        // 空排序兜底一条官方直连
+        let routes = routes_for_url(url, &[], None, true);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].id, ROUTE_DIRECT_ID);
+    }
+
+    #[test]
+    fn ct_eq_and_private_host() {
+        assert!(super::ct_eq_bytes(b"abc", b"abc"));
+        assert!(!super::ct_eq_bytes(b"abc", b"abd"));
+        assert!(!super::ct_eq_bytes(b"abc", b"ab"));
+        assert!(super::ct_eq_bytes(b"", b""));
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(super::url_host_is_private(&u("http://127.0.0.1:8080/x")));
+        assert!(super::url_host_is_private(&u("http://192.168.1.1/x")));
+        assert!(super::url_host_is_private(&u("http://10.0.0.5/x")));
+        assert!(super::url_host_is_private(&u("http://[::1]/x")));
+        assert!(super::url_host_is_private(&u("http://localhost/x")));
+        assert!(!super::url_host_is_private(&u("https://example.com/x")));
+        assert!(!super::url_host_is_private(&u("https://8.8.8.8/x")));
     }
 
     #[test]
@@ -15035,10 +16489,13 @@ mod tests {
         // Start-Process -ArgumentList 不给带空格参数加引号：run-hidden.vbs 路径
         // 必须显式加引号，否则 wscript 只收到 C:\Program 并弹「没有文件扩展名」
         // （2026-12-20 真机：托盘守护重启后守护回不来）。
-        let s = crate::win_restarter_script(2017, "C:\\Program Files\\HapFQ", "C:\\Program Files\\HapFQ\\hapfq.exe");
+        let s = crate::win_restarter_script(2017, None, "C:\\Program Files\\HapFQ", "C:\\Program Files\\HapFQ\\hapfq.exe");
         assert!(s.contains("-ArgumentList ('\"' + $vbs + '\"')"), "vbs 路径须加引号: {s}");
         assert!(!s.contains("-ArgumentList $vbs"), "不许未加引号的 -ArgumentList $vbs: {s}");
-        assert!(s.contains("$port=2017") && s.contains("127.0.0.1:$port/api/version"), "探活须按实际端口");
+        assert!(s.contains("$ports=@(2017)") && s.contains("127.0.0.1:$p/api/version"), "探活须按实际端口");
+        // 双口探活（M6 回退口）：两口都在探活列表
+        let s2 = crate::win_restarter_script(1950, Some(1949), "C:\\HapFQ", "C:\\HapFQ\\hapfq.exe");
+        assert!(s2.contains("$ports=@(1950,1949)"), "回退口须进探活列表: {s2}");
         assert!(!s.contains("{{") && !s.contains("}}"), "不允许 format 花括号残留");
     }
 
@@ -15924,5 +17381,43 @@ mod tests {
         assert!(!super::origin_host_ok(&h));
         h.insert(axum::http::header::ORIGIN, "null".parse().unwrap());
         assert!(!super::origin_host_ok(&h));
+    }
+
+    /// 3.0.5 真机死锁回归：routes_value 曾持 state 锁跨 await 调
+    /// proxy_route_args（内部再锁 state）自死锁，页面一打开更新页
+    /// /api/net 就把 state 锁死、全站接口挂起、安装健康检查误报失败。
+    /// 本测试要求 routes_value 在时限内返回，且其后 state 锁仍可用。
+    #[tokio::test]
+    async fn routes_value_no_state_deadlock() {
+        let app = super::build_app(hapfq_core::state::State::new(), "127.0.0.1:0".to_string(), false);
+        let v = tokio::time::timeout(std::time::Duration::from_secs(5), super::routes_value(&app))
+            .await
+            .expect("routes_value 应在 5 秒内返回（state 自死锁回归）");
+        assert!(v.get("routes").is_some(), "routes_value 应返回 routes");
+        let mode = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            app.state.lock().await.setting.normalized_download_route_mode()
+        })
+        .await
+        .expect("routes_value 返回后 state 锁应可用");
+        assert_eq!(mode, "auto");
+    }
+
+    #[tokio::test]
+    async fn wait_restart_ready_waits_for_starting_to_settle() {
+        let app = super::build_app(hapfq_core::state::State::new(), "127.0.0.1:0".to_string(), false);
+        *app.starting.lock().await = 1;
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            *app2.starting.lock().await = 0;
+        });
+        super::wait_restart_ready(&app, std::time::Duration::from_secs(5))
+            .await
+            .expect("starting 收尾后应放行重启");
+        *app.starting.lock().await = 1;
+        let err = super::wait_restart_ready(&app, std::time::Duration::from_millis(300))
+            .await
+            .expect_err("starting 不收尾应超时报错");
+        assert!(err.contains("核心正在启动中"), "超时文案应指明核心启动中: {err}");
     }
 }

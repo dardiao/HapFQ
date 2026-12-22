@@ -3,6 +3,7 @@
 //! 请求 generate_204，测完整链路（拨号+握手+转发）延迟，而不是只测 TCP 连通。
 
 use crate::node::Node;
+use crate::setting::Setting;
 use crate::xray_gen::outbound_json;
 use anyhow::{anyhow, Result};
 use std::path::Path;
@@ -219,14 +220,47 @@ pub fn free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
+/// 临时目录守卫（3.0.5）：drop 时整目录删除。Juicity 临时配置含密码，
+/// 落在数据目录的 0700 子目录里，守卫保证函数结束/句柄 drop 时清理干净。
+pub struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 在 base 下建 Juicity 测速临时目录 `.juicity-ping-<pid>-<随机>`（unix 0700）。
+fn make_juicity_temp_dir(base: &Path) -> Result<(std::path::PathBuf, TempDirGuard)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let dir = base.join(format!(".juicity-ping-{}-{nanos}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok((dir.clone(), TempDirGuard(dir)))
+}
+
+/// Juicity 临时目录（数据目录下，3.0.5）：含密码的配置不再落系统临时目录。
+fn juicity_temp_dir() -> Result<(std::path::PathBuf, TempDirGuard)> {
+    make_juicity_temp_dir(&crate::state::data_dir())
+}
+
 /// 临时核心守卫：拉起单节点出口的临时 SOCKS（真测速与解锁检测共用）。
-/// stop() 杀进程并清临时文件；句柄被 drop 时子进程 kill_on_drop 兜底。
+/// stop() 杀进程并清临时文件；句柄被 drop 时子进程 kill_on_drop 兜底，
+/// dirs 中的目录守卫随句柄 drop 一并删除（含密码的 Juicity 配置目录）。
 pub struct TempSocks {
     pub port: u16,
     child: tokio::process::Child,
     /// 附加子进程（juicity-client / 跨家族 provider 核心），stop 时一并杀
     extra: Vec<tokio::process::Child>,
     files: Vec<std::path::PathBuf>,
+    /// 临时目录守卫（Juicity 配置目录）：stop/drop 时整目录删除
+    dirs: Vec<TempDirGuard>,
     log_path: std::path::PathBuf,
 }
 
@@ -245,6 +279,7 @@ impl TempSocks {
         for f in &self.files {
             let _ = std::fs::remove_file(f);
         }
+        // dirs 守卫随 self 在函数末尾 drop 时删目录（进程已杀，顺序安全）
     }
 }
 
@@ -286,7 +321,7 @@ async fn spawn_temp_core(cfg: serde_json::Value, core_path: &Path, port: u16) ->
         .kill_on_drop(true);
     crate::no_window_tokio(&mut cmd);
     let child = cmd.spawn()?;
-    let mut ts = TempSocks { port, child, extra: Vec::new(), files: vec![cfg_path, log_path.clone()], log_path };
+    let mut ts = TempSocks { port, child, extra: Vec::new(), files: vec![cfg_path, log_path.clone()], dirs: Vec::new(), log_path };
     if let Err(e) = wait_listen(&mut ts.child, port, "临时核心").await {
         let tail = ts.log_tail();
         ts.stop().await;
@@ -307,20 +342,26 @@ pub async fn start_temp_socks_xray(node: &Node, core_path: &Path) -> Result<Temp
     spawn_temp_core(cfg, core_path, port).await
 }
 
-/// sing-box 临时出口（anytls/hysteria2/tuic 节点走这条；skip-cert-verify 由
-/// sing-box 的 tls.insecure 原生处理，不需要 cert_pin）。
-pub async fn start_temp_socks_singbox(node: &Node, core_path: &Path) -> Result<TempSocks> {
-    let port = free_port()?;
-    let cfg = serde_json::json!({
+/// sing-box 临时测速配置（3.0.5 纯函数）：DNS 与主配置同源
+/// （sb_dns_servers(setting, false)），route final 仍 proxy、
+/// default_domain_resolver 用其 final tag。
+fn singbox_temp_config(node: &Node, port: u16, setting: &Setting) -> Result<serde_json::Value> {
+    let (dns_servers, dns_final) = crate::singbox_gen::sb_dns_servers(setting, false);
+    Ok(serde_json::json!({
         "log": {"level": "warning"},
-        "dns": {"servers": [
-            {"type": "udp", "tag": "dns-local", "server": "223.5.5.5"},
-            {"type": "tcp", "tag": "dns-remote", "server": "8.8.8.8", "detour": "proxy"}
-        ], "final": "dns-remote"},
+        "dns": {"servers": dns_servers, "final": dns_final},
         "inbounds": [{"type": "socks", "tag": "socks", "listen": "127.0.0.1", "listen_port": port}],
         "outbounds": [crate::singbox_gen::outbound_json(node, "proxy")?, {"type": "direct", "tag": "direct"}, {"type": "block", "tag": "block"}],
-        "route": {"final": "proxy", "default_domain_resolver": "dns-local"}
-    });
+        "route": {"final": "proxy", "default_domain_resolver": dns_final}
+    }))
+}
+
+/// sing-box 临时出口（anytls/hysteria2/tuic 节点走这条；skip-cert-verify 由
+/// sing-box 的 tls.insecure 原生处理，不需要 cert_pin）。
+/// setting 供临时配置 DNS 与主配置同源（3.0.5 新签名）。
+pub async fn start_temp_socks_singbox(node: &Node, core_path: &Path, setting: &Setting) -> Result<TempSocks> {
+    let port = free_port()?;
+    let cfg = singbox_temp_config(node, port, setting)?;
     spawn_temp_core(cfg, core_path, port).await
 }
 
@@ -329,8 +370,10 @@ pub async fn start_temp_socks_singbox(node: &Node, core_path: &Path) -> Result<T
 pub async fn start_temp_socks_juicity(node: &Node, juicity_path: &Path, xray_path: &Path, server_addr: &str) -> Result<TempSocks> {
     let chain_port = free_port()?;
     let cfg = crate::juicity::juicity_client_config(node, chain_port, server_addr);
-    let cfg_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.json"));
-    let log_path = std::env::temp_dir().join(format!("hapfq-juicity-ping-{chain_port}.log"));
+    // 含密码的配置落数据目录 0700 子目录（3.0.5），守卫负责清理
+    let (dir, guard) = juicity_temp_dir()?;
+    let cfg_path = dir.join("juicity.json");
+    let log_path = dir.join("juicity.log");
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
     let mut cmd = tokio::process::Command::new(juicity_path);
@@ -345,9 +388,7 @@ pub async fn start_temp_socks_juicity(node: &Node, juicity_path: &Path, xray_pat
     if let Err(e) = wait_listen(&mut client, chain_port, "juicity-client").await {
         let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
         let _ = client.kill().await;
-        let _ = std::fs::remove_file(&cfg_path);
-        let _ = std::fs::remove_file(&log_path);
-        return Err(anyhow!("{e} | {tail}"));
+        return Err(anyhow!("{e} | {tail}")); // guard 随返回 drop，目录被删
     }
     let chained = Node {
         name: node.name.clone(),
@@ -359,15 +400,12 @@ pub async fn start_temp_socks_juicity(node: &Node, juicity_path: &Path, xray_pat
     match start_temp_socks_xray(&chained, xray_path).await {
         Ok(mut ts) => {
             ts.extra.push(client);
-            ts.files.push(cfg_path);
-            ts.files.push(log_path);
+            ts.dirs.push(guard);
             Ok(ts)
         }
         Err(e) => {
             let _ = client.kill().await;
-            let _ = std::fs::remove_file(&cfg_path);
-            let _ = std::fs::remove_file(&log_path);
-            Err(e)
+            Err(e) // guard 随返回 drop，目录被删
         }
     }
 }
@@ -380,10 +418,12 @@ pub struct ChainTempCores<'a> {
 }
 
 /// 拉起一个 juicity-client 临时进程并等其本地 SOCKS 就绪（链式测速共用）。
-async fn spawn_juicity_client(node: &Node, juicity_path: &Path, port: u16, server_addr: &str) -> Result<(tokio::process::Child, Vec<std::path::PathBuf>)> {
+/// 返回进程与配置目录守卫（3.0.5：含密码配置落数据目录，守卫 drop 时删目录）。
+async fn spawn_juicity_client(node: &Node, juicity_path: &Path, port: u16, server_addr: &str) -> Result<(tokio::process::Child, TempDirGuard)> {
     let cfg = crate::juicity::juicity_client_config(node, port, server_addr);
-    let cfg_path = std::env::temp_dir().join(format!("hapfq-juicity-chain-{port}.json"));
-    let log_path = std::env::temp_dir().join(format!("hapfq-juicity-chain-{port}.log"));
+    let (dir, guard) = juicity_temp_dir()?;
+    let cfg_path = dir.join("juicity.json");
+    let log_path = dir.join("juicity.log");
     std::fs::write(&cfg_path, cfg.to_string())?;
     let log_file = std::fs::File::create(&log_path)?;
     let mut cmd = tokio::process::Command::new(juicity_path);
@@ -397,11 +437,9 @@ async fn spawn_juicity_client(node: &Node, juicity_path: &Path, port: u16, serve
     if let Err(e) = wait_listen(&mut client, port, "juicity-client").await {
         let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
         let _ = client.kill().await;
-        let _ = std::fs::remove_file(&cfg_path);
-        let _ = std::fs::remove_file(&log_path);
-        return Err(anyhow!("{e} | {tail}"));
+        return Err(anyhow!("{e} | {tail}")); // guard 随返回 drop，目录被删
     }
-    Ok((client, vec![cfg_path, log_path]))
+    Ok((client, guard))
 }
 
 /// 链式临时出口（2.5.0）：按实体图拉起 juicity-client（juicity_pairs:
@@ -417,13 +455,15 @@ pub async fn start_temp_socks_chain(
     use crate::chain::Family;
     let mut extras: Vec<tokio::process::Child> = Vec::new();
     let mut files: Vec<std::path::PathBuf> = Vec::new();
-    let cleanup = |extras: &mut Vec<tokio::process::Child>, files: &Vec<std::path::PathBuf>| {
+    let mut dirs: Vec<TempDirGuard> = Vec::new();
+    let cleanup = |extras: &mut Vec<tokio::process::Child>, files: &Vec<std::path::PathBuf>, dirs: &mut Vec<TempDirGuard>| {
         for c in extras.iter_mut() {
             let _ = c.start_kill();
         }
         for f in files {
             let _ = std::fs::remove_file(f);
         }
+        dirs.clear(); // 守卫 drop 即删目录
     };
     // 1) juicity-client（链路含 juicity 节点时）
     if !juicity_pairs.is_empty() {
@@ -432,12 +472,12 @@ pub async fn start_temp_socks_chain(
         };
         for (node, port, addr) in juicity_pairs {
             match spawn_juicity_client(node, jpath, *port, addr).await {
-                Ok((child, fs)) => {
+                Ok((child, guard)) => {
                     extras.push(child);
-                    files.extend(fs);
+                    dirs.push(guard);
                 }
                 Err(e) => {
-                    cleanup(&mut extras, &files);
+                    cleanup(&mut extras, &files, &mut dirs);
                     return Err(e);
                 }
             }
@@ -460,7 +500,7 @@ pub async fn start_temp_socks_chain(
         let (cfg, path, port) = match spawned {
             Ok(v) => v,
             Err(e) => {
-                cleanup(&mut extras, &files);
+                cleanup(&mut extras, &files, &mut dirs);
                 return Err(e);
             }
         };
@@ -469,9 +509,10 @@ pub async fn start_temp_socks_chain(
                 extras.push(ts.child);
                 extras.extend(ts.extra.drain(..));
                 files.extend(ts.files.drain(..));
+                dirs.extend(ts.dirs.drain(..));
             }
             Err(e) => {
-                cleanup(&mut extras, &files);
+                cleanup(&mut extras, &files, &mut dirs);
                 return Err(e);
             }
         }
@@ -491,7 +532,7 @@ pub async fn start_temp_socks_chain(
     let (cfg, path) = match main {
         Ok(v) => v,
         Err(e) => {
-            cleanup(&mut extras, &files);
+            cleanup(&mut extras, &files, &mut dirs);
             return Err(e);
         }
     };
@@ -499,10 +540,11 @@ pub async fn start_temp_socks_chain(
         Ok(mut ts) => {
             ts.extra.extend(extras);
             ts.files.extend(files);
+            ts.dirs.extend(dirs);
             Ok(ts)
         }
         Err(e) => {
-            cleanup(&mut extras, &files);
+            cleanup(&mut extras, &files, &mut dirs);
             Err(e)
         }
     }
@@ -586,9 +628,9 @@ pub async fn tcping_via_socks(socks_port: u16, host: &str, port: u16, timeout: D
     Ok(start.elapsed())
 }
 
-/// sing-box 版真测速。
-pub async fn http_ping_singbox(node: &Node, core_path: &Path, test_url: &str, timeout: Duration) -> Result<Duration> {
-    let ts = start_temp_socks_singbox(node, core_path).await?;
+/// sing-box 版真测速。setting 供临时配置 DNS 与主配置同源（3.0.5 新签名）。
+pub async fn http_ping_singbox(node: &Node, core_path: &Path, setting: &Setting, test_url: &str, timeout: Duration) -> Result<Duration> {
+    let ts = start_temp_socks_singbox(node, core_path, setting).await?;
     let result = http_ping_via(ts.port, test_url, timeout).await;
     finish_temp(ts, result).await
 }
@@ -671,6 +713,45 @@ mod tests {
         assert!(out[1].1.is_some(), "活节点应有延迟: {:?}", out[1]);
         assert_eq!(out[2].0, "dead2");
         assert!(out[2].1.is_none());
+    }
+
+    #[test]
+    fn singbox_temp_config_dns_follows_setting() {
+        let node = Node { name: "n".into(), protocol: Protocol::Anytls, address: "1.2.3.4".into(), port: 443, credential: "pw".into(), sni: "example.com".into(), ..Default::default() };
+        // custom DNS：临时配置用自定义服务器，final/default_domain_resolver 同指其 tag
+        let s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29".into(), ..Default::default() };
+        let cfg = singbox_temp_config(&node, 21080, &s).unwrap();
+        assert_eq!(cfg["dns"]["servers"][0]["server"], "119.29.29.29");
+        assert_eq!(cfg["dns"]["final"], "dns-local");
+        assert_eq!(cfg["route"]["final"], "proxy");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "dns-local");
+        assert_eq!(cfg["inbounds"][0]["listen_port"], 21080);
+        // remote：final 为 dns-remote，default_domain_resolver 同步
+        let s2 = Setting { dns_mode: "remote".into(), ..Default::default() };
+        let cfg2 = singbox_temp_config(&node, 21080, &s2).unwrap();
+        assert_eq!(cfg2["dns"]["final"], "dns-remote");
+        assert_eq!(cfg2["route"]["default_domain_resolver"], "dns-remote");
+    }
+
+    #[test]
+    fn juicity_temp_dir_guard_cleans_up() {
+        let base = std::env::temp_dir().join(format!("hapfq-juicity-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (dir, guard) = make_juicity_temp_dir(&base).unwrap();
+        assert!(dir.is_dir());
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with(".juicity-ping-"));
+        assert!(dir.starts_with(&base));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "含密码配置目录须 0700");
+        }
+        std::fs::write(dir.join("juicity.json"), "{}").unwrap();
+        drop(guard);
+        assert!(!dir.exists(), "守卫 drop 后目录须被删");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

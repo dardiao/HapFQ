@@ -20,13 +20,80 @@ pub fn run() {
 }
 
 /// 守护地址：守护 spawn 时经 HAPFQ_TRAY_ADDR 传入（回环 + 实际端口）；
-/// 手动运行 `hapfq tray` 时读存档页面口（3.0.3：用户改过页面口也
-/// 连得上；旧存档回退 2017、无存档 1949）。
+/// 手动运行 `hapfq tray` 时 host 取 HAPFQ_ADDR 的 host 部分
+/// （3.0.5：守护以非回环地址监听时托盘连得上；通配地址
+/// 0.0.0.0/:: 不是可连接目标，回退 127.0.0.1），端口读存档
+/// 页面口（3.0.3：用户改过页面口也连得上；旧存档回退
+/// 2017、无存档 1949）。
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn daemon_base() -> String {
     match std::env::var("HAPFQ_TRAY_ADDR") {
         Ok(a) if !a.trim().is_empty() => format!("http://{}", a.trim()),
-        _ => format!("http://127.0.0.1:{}", hapfq_core::state::read_ui_port()),
+        _ => format!("http://{}:{}", daemon_host(), hapfq_core::state::read_ui_port()),
+    }
+}
+
+/// 守护连接 host（3.0.5）：HAPFQ_ADDR 的 host 部分；未设置/
+/// 通配地址（0.0.0.0、::）时回退 127.0.0.1。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn daemon_host() -> String {
+    std::env::var("HAPFQ_ADDR")
+        .ok()
+        .and_then(|a| host_from_bind_addr(&a))
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// 从监听地址（host:port / [v6]:port / 纯 host）取可连接
+/// host（纯函数）：通配地址不是可连接目标返回 None；
+/// IPv6 字面量保留方括号（拼 URL/连接地址用）。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn host_from_bind_addr(addr: &str) -> Option<String> {
+    let a = addr.trim();
+    let a = a.strip_prefix("http://").or_else(|| a.strip_prefix("https://")).unwrap_or(a);
+    let a = a.split('/').next().unwrap_or(a);
+    if a.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        let (h, _) = rest.split_once(']')?;
+        format!("[{h}]")
+    } else {
+        match a.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
+            _ => a.to_string(),
+        }
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || bare == "0.0.0.0" || bare == "::" {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+/// chunked 传输编码字节级解码（纯函数，3.0.5）：按字节切
+/// chunk，大小行容忍 `;ext` 扩展；UTF-8 多字节字符跨
+/// chunk 边界时先拼字节再解码，不再整包失败（旧实现按
+/// &str 切片，跨块中文直接让整个响应作废）。尾部 trailer
+/// 头忽略；格式损坏返回 None。
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn decode_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).ok()?;
+        let size_str = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            return Some(out);
+        }
+        if rest.len() < size + 2 {
+            return None;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
     }
 }
 
@@ -69,7 +136,9 @@ mod imp {
     /// 主线程 → worker 的命令
     enum Cmd {
         Refresh,
-        Core(bool),
+        /// 核心开关切换（3.0.5）：方向由 worker 派发前拉新
+        /// 快照计算，主线程不再按菜单打开时的旧快照取反
+        CoreToggle,
         /// 模式单选切换（2.6.5）：守护一键停旧模式、启新模式，失败回滚
         Mode(TrayMode),
         Connect(String),
@@ -198,11 +267,15 @@ mod imp {
             Self { addr, token: read_token() }
         }
 
-        fn request(&self, method: &str, path: &str, body: Option<&str>, timeout_secs: u64) -> Option<(u16, String)> {
+        fn request(&self, method: &str, path: &str, body: Option<&str>, timeout: Duration) -> Option<(u16, String)> {
             use std::io::{Read, Write};
-            let mut stream = std::net::TcpStream::connect(&self.addr).ok()?;
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)));
+            use std::net::ToSocketAddrs;
+            // 连接也受超时约束（3.0.5）：动作新鲜度拉取的
+            // 1.5 秒预算包含建连，守护不在时不挂满系统超时
+            let sock = self.addr.to_socket_addrs().ok()?.next()?;
+            let mut stream = std::net::TcpStream::connect_timeout(&sock, timeout).ok()?;
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
             let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nX-HapFQ-Tray-Token: {}\r\nConnection: close\r\n", self.addr, self.token);
             if let Some(b) = body {
                 req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
@@ -212,33 +285,30 @@ mod imp {
                 req.push_str(b);
             }
             stream.write_all(req.as_bytes()).ok()?;
-            let mut raw = String::new();
-            stream.read_to_string(&mut raw).ok()?;
-            let (head, text) = raw.split_once("\r\n\r\n")?;
+            // 字节级读响应（3.0.5）：chunked 按字节解码后
+            // 再做 UTF-8 解码，中文跨 chunk 边界不再整包失败
+            let mut raw: Vec<u8> = Vec::new();
+            stream.read_to_end(&mut raw).ok()?;
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let body_bytes = &raw[split + 4..];
             let code: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
             // axum Json 响应带 Content-Length；若为 chunked 则逐块拼回
             let text = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-                let mut out = String::new();
-                let mut rest = text;
-                loop {
-                    let (size_line, after) = rest.split_once("\r\n")?;
-                    let size = usize::from_str_radix(size_line.trim(), 16).ok()?;
-                    if size == 0 {
-                        break;
-                    }
-                    out.push_str(after.get(..size)?);
-                    rest = after.get(size + 2..)?;
-                }
-                out
+                String::from_utf8(decode_chunked_body(body_bytes)?).ok()?
             } else {
-                text.to_string()
+                String::from_utf8(body_bytes.to_vec()).ok()?
             };
             Some((code, text))
         }
 
         fn get<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Option<T> {
+            self.get_timeout(path, Duration::from_secs(5))
+        }
+
+        fn get_timeout<T: serde::de::DeserializeOwned>(&mut self, path: &str, timeout: Duration) -> Option<T> {
             for attempt in 0..2 {
-                let (code, text) = self.request("GET", path, None, 5)?;
+                let (code, text) = self.request("GET", path, None, timeout)?;
                 if code == 401 && attempt == 0 {
                     // 守护重启轮换了 token：重读文件再试一次
                     self.token = read_token();
@@ -256,26 +326,44 @@ mod imp {
             None
         }
 
-        fn post(&mut self, path: &str, body: serde_json::Value) -> bool {
+        /// 动作接口调用（3.0.5 改 Result）：失败带回错误文本
+        /// 供托盘日志留痕，不再静默丢弃（此前点了没反应无从取证）。
+        fn post(&mut self, path: &str, body: serde_json::Value) -> Result<(), String> {
             let payload = body.to_string();
             for attempt in 0..2 {
                 // 动作接口等核心启停/TUN 落定才返回，读超时放宽到 20 秒；
                 // 超时不等于动作失败（守护侧继续执行），快轮询会跟上真实状态
-                let Some((code, text)) = self.request("POST", path, Some(&payload), 20) else { return false };
+                let Some((code, text)) = self.request("POST", path, Some(&payload), Duration::from_secs(20)) else {
+                    return Err("连接守护失败（守护未运行或响应超时）".to_string());
+                };
                 if code == 401 && attempt == 0 {
                     self.token = read_token();
                     continue;
                 }
-                if code != 200 {
-                    return false;
+                let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+                let ok = parsed.as_ref().and_then(|v| v.get("ok")).and_then(|o| o.as_bool()) == Some(true);
+                if code == 200 && ok {
+                    return Ok(());
                 }
-                return serde_json::from_str::<serde_json::Value>(&text).map(|v| v.get("ok").and_then(|o| o.as_bool()) == Some(true)).unwrap_or(false);
+                let detail = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| text.chars().take(200).collect());
+                return Err(format!("HTTP {code}: {detail}"));
             }
-            false
+            Err("守护鉴权失败（token 已轮换且重试未通过）".to_string())
         }
 
         fn status(&mut self) -> Option<TrayStatus> {
             self.get("/api/tray/status")
+        }
+
+        /// 动作派发前同步拉最新状态（3.0.5）：1.5 秒超时
+        /// （含建连），拉不到返回 None 由调用方回退 last_status。
+        fn refresh_status_blocking(&mut self) -> Option<TrayStatus> {
+            self.get_timeout("/api/tray/status", Duration::from_millis(1500))
         }
 
         fn nodes(&mut self) -> Option<TrayNodeList> {
@@ -285,77 +373,147 @@ mod imp {
 
     fn worker(cmd_rx: Receiver<Cmd>, snap_tx: Sender<Snapshot>, quit_tx: Sender<()>) {
         let mut client = Client::new();
-        let send = |client: &mut Client, acting: bool, snap_tx: &Sender<Snapshot>| {
+        // worker 侧上一份好状态：动作新鲜度拉取失败时回退用
+        let mut last_status: Option<TrayStatus> = None;
+        fn push_snapshot(client: &mut Client, snap_tx: &Sender<Snapshot>, acting: bool, last_status: &mut Option<TrayStatus>) {
             let status = client.status();
+            if status.is_some() {
+                *last_status = status.clone();
+            }
             let nodes = if status.is_some() { client.nodes() } else { None };
             let _ = snap_tx.send(Snapshot { status, nodes, acting });
-        };
+        }
         // 动作后快轮询：立即拉快照不等 2 秒轮询，守护 busy 未清时
         // 每 500ms 跟进一轮（上限约 30 秒），菜单项在状态落定后
         // 1 轮内由灰变白；acting 随守护 busy 走，不靠本地猜测。
-        let settle = |client: &mut Client, snap_tx: &Sender<Snapshot>| {
+        // 3.0.5：连续 3 轮拉不到状态（守护不在≠busy）即退出
+        // settle 并发 acting=false 快照，不再等满 60×500ms
+        // 把菜单冻在 acting 态。
+        fn settle(client: &mut Client, snap_tx: &Sender<Snapshot>, last_status: &mut Option<TrayStatus>) {
+            let mut none_streak: u32 = 0;
             for _ in 0..60 {
                 let status = client.status();
+                if status.is_some() {
+                    *last_status = status.clone();
+                    none_streak = 0;
+                } else {
+                    none_streak = none_streak.saturating_add(1);
+                }
                 let busy = status.as_ref().map(|s| s.busy).unwrap_or(true);
                 let nodes = if status.is_some() { client.nodes() } else { None };
                 let _ = snap_tx.send(Snapshot { status, nodes, acting: busy });
                 if !busy {
                     return;
                 }
+                if none_streak >= 3 {
+                    let _ = snap_tx.send(Snapshot { status: None, nodes: None, acting: false });
+                    return;
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            send(client, false, snap_tx);
-        };
-        send(&mut client, false, &snap_tx);
+            push_snapshot(client, snap_tx, false, last_status);
+        }
+        // 动作新鲜度（3.0.5）：Core/Mode/Connect 派发前同步
+        // 拉最新状态（1.5 秒），用新快照算方向/守卫；拉取
+        // 失败回退 last_status。菜单打开期间状态可能已变
+        // （页面操作/恢复完成），按旧快照取反会把核心关反。
+        fn fresh_effective(client: &mut Client, snap_tx: &Sender<Snapshot>, last_status: &mut Option<TrayStatus>) -> Option<TrayStatus> {
+            let fresh = client.refresh_status_blocking();
+            if fresh.is_some() {
+                *last_status = fresh.clone();
+            }
+            let effective = fresh.clone().or_else(|| last_status.clone());
+            let nodes = if fresh.is_some() { client.nodes() } else { None };
+            let _ = snap_tx.send(Snapshot { status: fresh, nodes, acting: true });
+            effective
+        }
+        push_snapshot(&mut client, &snap_tx, false, &mut last_status);
         loop {
             match cmd_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(Cmd::Refresh) => send(&mut client, false, &snap_tx),
-                Ok(Cmd::Core(on)) => {
-                    send(&mut client, true, &snap_tx);
-                    client.post("/api/tray/core", serde_json::json!({"on": on}));
-                    settle(&mut client, &snap_tx);
+                Ok(Cmd::Refresh) => push_snapshot(&mut client, &snap_tx, false, &mut last_status),
+                Ok(Cmd::CoreToggle) => {
+                    match fresh_effective(&mut client, &snap_tx, &mut last_status) {
+                        Some(st) => {
+                            if let Err(e) = client.post("/api/tray/core", serde_json::json!({"on": !st.core_running})) {
+                                log_action_error("core", &e);
+                            }
+                        }
+                        None => log_action_error("core", "守护状态拉取失败且无上一份状态，跳过核心开关"),
+                    }
+                    settle(&mut client, &snap_tx, &mut last_status);
                 }
                 Ok(Cmd::Mode(mode)) => {
-                    send(&mut client, true, &snap_tx);
-                    client.post("/api/tray/mode", serde_json::json!({"mode": mode}));
-                    settle(&mut client, &snap_tx);
+                    let effective = fresh_effective(&mut client, &snap_tx, &mut last_status);
+                    if effective.as_ref().map(|st| current_mode(st)) == Some(Some(mode)) {
+                        // 新快照显示已是目标模式：跳过派发，直接对齐菜单
+                        push_snapshot(&mut client, &snap_tx, false, &mut last_status);
+                    } else {
+                        if let Err(e) = client.post("/api/tray/mode", serde_json::json!({"mode": mode})) {
+                            log_action_error("mode", &e);
+                        }
+                        settle(&mut client, &snap_tx, &mut last_status);
+                    }
                 }
                 Ok(Cmd::Connect(loc)) => {
-                    send(&mut client, true, &snap_tx);
-                    client.post("/api/tray/connect", serde_json::json!({"locator": loc}));
-                    settle(&mut client, &snap_tx);
+                    let effective = fresh_effective(&mut client, &snap_tx, &mut last_status);
+                    let already = effective
+                        .as_ref()
+                        .and_then(|st| st.connected.as_ref())
+                        .map(|c| c.locator == loc)
+                        .unwrap_or(false);
+                    if already {
+                        push_snapshot(&mut client, &snap_tx, false, &mut last_status);
+                    } else {
+                        if let Err(e) = client.post("/api/tray/connect", serde_json::json!({"locator": loc})) {
+                            log_action_error("connect", &e);
+                        }
+                        settle(&mut client, &snap_tx, &mut last_status);
+                    }
                 }
                 Ok(Cmd::RestartDaemon) => {
-                    if client.status().is_some() {
-                        client.post("/api/tray/daemon/restart", serde_json::json!({}));
-                    } else {
-                        start_daemon_local();
+                    match client.status() {
+                        Some(st) => {
+                            last_status = Some(st);
+                            if let Err(e) = client.post("/api/tray/daemon/restart", serde_json::json!({})) {
+                                log_action_error("daemon-restart", &e);
+                            }
+                        }
+                        None => start_daemon_local(),
                     }
                     std::thread::sleep(Duration::from_millis(800));
-                    send(&mut client, false, &snap_tx);
+                    push_snapshot(&mut client, &snap_tx, false, &mut last_status);
                 }
                 Ok(Cmd::Quit) => {
                     // 退出托盘 = 关设置开关（守护看护循环也会终止本进程）
-                    client.post("/api/tray/quit", serde_json::json!({}));
+                    if let Err(e) = client.post("/api/tray/quit", serde_json::json!({})) {
+                        log_action_error("quit", &e);
+                    }
                     let _ = quit_tx.send(());
                     return;
                 }
                 Ok(Cmd::ShowWindow) => {
-                    if !client.post("/api/tray/show-window", serde_json::json!({})) {
+                    if let Err(e) = client.post("/api/tray/show-window", serde_json::json!({})) {
+                        log_action_error("show-window", &e);
                         // 守护停着：本地拉起后重试置待办（窗口已在本地显示加载页）
                         start_daemon_local();
                         std::thread::sleep(Duration::from_millis(800));
-                        client.post("/api/tray/show-window", serde_json::json!({}));
+                        if let Err(e2) = client.post("/api/tray/show-window", serde_json::json!({})) {
+                            log_action_error("show-window-retry", &e2);
+                        }
                     }
-                    send(&mut client, false, &snap_tx);
+                    push_snapshot(&mut client, &snap_tx, false, &mut last_status);
                 }
                 Ok(Cmd::WindowAck(shown, reason)) => {
-                    client.post("/api/tray/window-ack", serde_json::json!({"shown": shown, "reason": reason}));
+                    if let Err(e) = client.post("/api/tray/window-ack", serde_json::json!({"shown": shown, "reason": reason})) {
+                        log_action_error("window-ack", &e);
+                    }
                 }
                 Ok(Cmd::WindowVisibility(visible)) => {
-                    client.post("/api/tray/window-visibility", serde_json::json!({"visible": visible}));
+                    if let Err(e) = client.post("/api/tray/window-visibility", serde_json::json!({"visible": visible})) {
+                        log_action_error("window-visibility", &e);
+                    }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => send(&mut client, false, &snap_tx),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => push_snapshot(&mut client, &snap_tx, false, &mut last_status),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -647,6 +805,32 @@ mod imp {
         }
     }
 
+    /// 托盘动作错误留痕（3.0.5）：动作接口返回 Err/非 ok
+    /// 时把错误文本带时间戳写 tray-menu.log，不再静默丢弃
+    /// （此前托盘点了没反应无从取证，只能靠猜）。
+    fn log_action_error(action: &str, error: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("tray-menu.log")) {
+            let _ = writeln!(f, "action-error ts={} action={} error={}", epoch_ms_now(), action, error);
+        }
+    }
+
+    /// 菜单重建用的有效快照（3.0.5）：与结构签名同一口径
+    /// ——Down 按守护断开形态（status=None）；其余喂
+    /// status.or(last_good_status)，Stale 期重建不再把菜单
+    /// 打回「守护连接中断」形态与签名打架；Stale 期动作项
+    /// 禁用（acting=true，与原地更新口径一致）。
+    fn effective_snapshot(snap: &Snapshot, last_good: Option<&TrayStatus>, view: hapfq_core::tray::SyncView) -> Snapshot {
+        match view {
+            hapfq_core::tray::SyncView::Down => Snapshot { status: None, nodes: None, acting: false },
+            _ => Snapshot {
+                status: snap.status.clone().or_else(|| last_good.cloned()),
+                nodes: snap.nodes.clone(),
+                acting: snap.acting || view == hapfq_core::tray::SyncView::Stale,
+            },
+        }
+    }
+
     fn rebuild_menu(tray: &tray_icon::TrayIcon, snap: &Snapshot, ids: &mut Option<MenuIds>, handles: &mut Option<MenuHandles>) {
         let (menu, new_ids, new_handles) = build_menu(snap);
         tray.set_menu(Some(Box::new(menu)));
@@ -712,14 +896,20 @@ mod imp {
         // 进程在 Dock 出通用 exec 图标；强带前由 show()/raise()
         // 内 activateIgnoringOtherApps + NSWindow 置前完成
         set_activation(target, false);
-        if let Some(w) = win {
-            match action {
+        let ok = match win {
+            Some(w) => match action {
                 WindowOpenAction::Raise => w.raise(),
                 _ => w.show(),
-            }
-        }
-        log_window(&format!("raised src={} action={action:?}", source.as_str()));
-        let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
+            },
+            None => false,
+        };
+        // 带前日志带 ok=（3.0.5）：Windows 前台锁定抢不过时
+        // ok=false（已闪任务栏），真机核对不再靠猜；保留
+        // "window raised" 前缀（B 段脚本 grep 它）
+        log_window(&format!("raised src={} action={action:?} ok={ok}", source.as_str()));
+        // ack(true) 不再显示当刻发（3.0.5 M22④）：窗口 tick
+        // 在守护页加载完成/可见满 8 秒时交付 AckShown，托盘
+        // 侧据此回确认；显隐证据仍当刻上报（接管恢复用）
         let _ = cmd_tx.send(Cmd::WindowVisibility(true));
     }
 
@@ -877,8 +1067,17 @@ mod imp {
             let tick_action = match &mut app_win {
                 Some(w) => match w.tick() {
                     crate::app_window::WindowTick::OpenBrowser => Some(hapfq_core::tray::window_visibility_action("browser", tick_presence, hapfq_core::tray::WindowTrigger::BrowserButton)),
-                    crate::app_window::WindowTick::OpenExternal(url) => {
-                        open_url(&url);
+                    crate::app_window::WindowTick::OpenExternal(urls) => {
+                        // 外链逐个全部打开（3.0.5），不再只开最后一个
+                        for url in &urls {
+                            open_url(url);
+                        }
+                        None
+                    }
+                    crate::app_window::WindowTick::AckShown => {
+                        // 显示确认到期（3.0.5 M22④）：守护页已加载
+                        // 完成或可见满 8 秒兜底，回 ack(true)
+                        let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
                         None
                     }
                     crate::app_window::WindowTick::None => None,
@@ -887,6 +1086,11 @@ mod imp {
             };
             if let Some(action) = tick_action {
                 execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::App);
+                // 加载页「用浏览器打开」（3.0.5 M22④）：回
+                // ack(false, "loading-page-browser") 让桌面入口
+                // 立即收尾，不等 8 秒超时；reason 与创建失败
+                // 区分，守护不报创建失败通知
+                let _ = cmd_tx.send(Cmd::WindowAck(false, "loading-page-browser".into()));
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -910,7 +1114,9 @@ mod imp {
             while let Ok(ev) = menu_rx.try_recv() {
                 if gate.on_menu_closed() {
                     if let Some(snap) = &last_snap {
-                        rebuild_menu(&tray, snap, &mut ids, &mut handles);
+                        // 重建喂有效快照（3.0.5），与结构签名同口径
+                        let eff = effective_snapshot(snap, last_good_status.as_ref(), last_view.unwrap_or(hapfq_core::tray::SyncView::Live));
+                        rebuild_menu(&tray, &eff, &mut ids, &mut handles);
                     }
                 }
                 let id = ev.id.as_ref();
@@ -921,7 +1127,6 @@ mod imp {
                     continue;
                 }
                 let Some(ids) = &ids else { continue };
-                let last_status = last_snap.as_ref().and_then(|s| s.status.as_ref());
                 if id == ids.open {
                     // 打开方式（3.0.0-rc.1）：窗口模式本地立即显示
                     // （守护未起先出加载页），同时置守护待办统一
@@ -940,24 +1145,18 @@ mod imp {
                         let _ = cmd_tx.send(Cmd::ShowWindow);
                     }
                 } else if id == ids.core {
-                    if let Some(s) = last_status {
-                        let _ = cmd_tx.send(Cmd::Core(!s.core_running));
-                    }
+                    // 方向由 worker 派发前拉新快照计算（3.0.5
+                    // 动作新鲜度），主线程不再按菜单打开时的
+                    // 旧快照取反（打开期间状态已变会关反）
+                    let _ = cmd_tx.send(Cmd::CoreToggle);
                 } else if id == ids.tun {
-                    if let Some(s) = last_status {
-                        // 模式单选（2.6.5）：点 TUN 切到 TUN（含抑制态开启、清抑制标记）；
-                        // 已是 TUN 模式则无动作（守护侧同样按步序空转兜底）
-                        if current_mode(s) != Some(TrayMode::Tun) {
-                            let _ = cmd_tx.send(Cmd::Mode(TrayMode::Tun));
-                        }
-                    }
+                    // 模式单选（2.6.5）：点 TUN 切到 TUN（含抑制态开启、清抑制标记）；
+                    // 已是 TUN 模式由 worker 按新快照守卫跳过
+                    // （守护侧同样按步序空转兜底）
+                    let _ = cmd_tx.send(Cmd::Mode(TrayMode::Tun));
                 } else if id == ids.sysproxy {
-                    if let Some(s) = last_status {
-                        // 点系统代理一键切过去（TUN 开着时守护先停 TUN 再开系统代理）
-                        if current_mode(s) != Some(TrayMode::SysProxy) {
-                            let _ = cmd_tx.send(Cmd::Mode(TrayMode::SysProxy));
-                        }
-                    }
+                    // 点系统代理一键切过去（TUN 开着时守护先停 TUN 再开系统代理）
+                    let _ = cmd_tx.send(Cmd::Mode(TrayMode::SysProxy));
                 } else if id == ids.restart {
                     // 重启守护前同步落盘窗口几何（rc.3）：守护重启
                     // 会杀旧托盘进程，节流 trailing 未写完的拖动
@@ -994,7 +1193,19 @@ mod imp {
                     log_sync(view, sync_failures);
                     last_view = Some(view);
                 }
-                let icon_state = snap.status.as_ref().map(|s| tray_icon_state(s.core_running, s.tun_state)).unwrap_or(TrayIconState::Gray);
+                // 图标跟随有效状态（3.0.5）：Stale 期保持上一份
+                // 好状态的图标（与菜单圆点同口径），Down 才灰；
+                // 旧实现取原始 snap.status，拉取失败一轮图标
+                // 立即变灰、与圆点不一致闪烁
+                let icon_state = match view {
+                    hapfq_core::tray::SyncView::Down => TrayIconState::Gray,
+                    _ => snap
+                        .status
+                        .as_ref()
+                        .or(last_good_status.as_ref())
+                        .map(|s| tray_icon_state(s.core_running, s.tun_state))
+                        .unwrap_or(TrayIconState::Gray),
+                };
                 if last_icon != Some(icon_state) {
                     let png = match icon_state {
                         TrayIconState::Gray => ICON_GRAY,
@@ -1022,7 +1233,9 @@ mod imp {
                 last_snap = Some(snap);
                 if rebuild {
                     if let Some(snap) = &last_snap {
-                        rebuild_menu(&tray, snap, &mut ids, &mut handles);
+                        // 重建喂有效快照（3.0.5），与结构签名同口径
+                        let eff = effective_snapshot(snap, last_good_status.as_ref(), view);
+                        rebuild_menu(&tray, &eff, &mut ids, &mut handles);
                     }
                 }
                 // 窗口待办（3.0.0-alpha/rc.4）：守护状态接口取走的
@@ -1081,7 +1294,9 @@ mod imp {
             // 4) 打开期兜底：Esc/点外部关闭无事件，超时后放行积压的结构重建
             if gate.poll(now) {
                 if let Some(snap) = &last_snap {
-                    rebuild_menu(&tray, snap, &mut ids, &mut handles);
+                    // 重建喂有效快照（3.0.5），与结构签名同口径
+                    let eff = effective_snapshot(snap, last_good_status.as_ref(), last_view.unwrap_or(hapfq_core::tray::SyncView::Live));
+                    rebuild_menu(&tray, &eff, &mut ids, &mut handles);
                 }
             }
         });
@@ -1091,4 +1306,43 @@ mod imp {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn run() {
     imp::run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_decode_handles_utf8_split_and_extensions() {
+        // 「你好」= E4 BD A0 E5 A5 BD：第一块只切 2 字节，
+        // 多字节字符跨 chunk 边界，字节级解码后完整还原
+        let body: &[u8] = b"2\r\n\xe4\xbd\r\n4\r\n\xa0\xe5\xa5\xbd\r\n0\r\n\r\n";
+        let out = decode_chunked_body(body).expect("跨块中文应解码成功");
+        assert_eq!(String::from_utf8(out).unwrap(), "你好");
+        // 大小行带 ;ext 扩展、大写十六进制
+        let body: &[u8] = b"A;foo=bar\r\n0123456789\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), b"0123456789".to_vec());
+        // 尾部 trailer 头忽略
+        let body: &[u8] = b"3\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), b"abc".to_vec());
+        // 截断/坏大小行返回 None，不 panic
+        assert!(decode_chunked_body(b"5\r\nab").is_none());
+        assert!(decode_chunked_body(b"zz\r\nabc\r\n0\r\n\r\n").is_none());
+        assert!(decode_chunked_body(b"").is_none());
+    }
+
+    #[test]
+    fn host_from_bind_addr_picks_connectable_host() {
+        assert_eq!(host_from_bind_addr("127.0.0.1:1949").as_deref(), Some("127.0.0.1"));
+        assert_eq!(host_from_bind_addr("192.168.1.5:1949").as_deref(), Some("192.168.1.5"));
+        assert_eq!(host_from_bind_addr("[::1]:1949").as_deref(), Some("[::1]"));
+        assert_eq!(host_from_bind_addr("localhost:1949").as_deref(), Some("localhost"));
+        assert_eq!(host_from_bind_addr("192.168.1.5").as_deref(), Some("192.168.1.5"));
+        // 通配地址不是可连接目标
+        assert_eq!(host_from_bind_addr("0.0.0.0:1949"), None);
+        assert_eq!(host_from_bind_addr("[::]:1949"), None);
+        assert_eq!(host_from_bind_addr("::"), None);
+        assert_eq!(host_from_bind_addr(""), None);
+        assert_eq!(host_from_bind_addr("  "), None);
+    }
 }

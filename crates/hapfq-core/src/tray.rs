@@ -260,6 +260,103 @@ pub fn show_window_fresh(requested_at_ms: u64, now_ms: u64) -> bool {
     requested_at_ms > 0 && now_ms.saturating_sub(requested_at_ms) <= SHOW_WINDOW_TTL_MS
 }
 
+/// 探活去抖（3.0.5）：守护探活单次失败（瞬时连接抖动/守护忙）
+/// 不再立即落 ready=false 触发页面重载风暴；连续 3 次失败才
+/// 判定守护不可达，一次成功立即恢复就绪。初始未就绪：首次
+/// 成功前恒 false，不误报就绪。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeDebounce {
+    ready: bool,
+    consecutive_failures: u32,
+}
+
+/// 连续失败判定不可达的阈值（探活 500ms 一轮，3 次约 1.5 秒）。
+pub const PROBE_DEBOUNCE_FAILURES: u32 = 3;
+
+impl ProbeDebounce {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 喂一轮探活结果，返回去抖后的就绪状态。
+    pub fn observe(&mut self, ok: bool) -> bool {
+        if ok {
+            self.consecutive_failures = 0;
+            self.ready = true;
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures >= PROBE_DEBOUNCE_FAILURES {
+                self.ready = false;
+            }
+        }
+        self.ready
+    }
+}
+
+/// 接管恢复待办重投判定（纯函数，3.0.5）：守护置恢复显示待办
+/// 后托盘未在 10 秒内回窗口确认（ack），判定应重投一次；最多
+/// 重投 2 次防无限循环。sent_at_ms=0（未投递）/已确认/重投
+/// 耗尽均不重投。时钟回拨按 0 间隔处理，不误重投。
+pub fn restore_redelivery_due(sent_at_ms: u64, now_ms: u64, acked: bool, redeliveries: u32) -> bool {
+    sent_at_ms > 0 && !acked && redeliveries < 2 && now_ms.saturating_sub(sent_at_ms) >= 10_000
+}
+
+/// 窗口显示确认（ack(true)）兜底时限（3.0.5 M22④）：窗口
+/// 可见满 8 秒仍无守护页加载完成事件，也发 ack(true) 兜底，
+/// 防守护页加载事件丢失时桌面入口永远等不到确认。
+pub const ACK_VISIBLE_FALLBACK_MS: u64 = 8_000;
+
+/// 窗口显示确认时机判定（纯函数，3.0.5 M22④）：窗口显示后
+/// 不立即 ack(true)——守护页（守护源 URL）首次加载完成才
+/// 确认，确认的语义是「守护页面已真正显示」而非「窗口框已
+/// 弹出」；窗口可见满兜底时限仍无加载完成事件也确认。
+pub fn ack_decision(page_loaded: bool, visible_ms: u64) -> bool {
+    page_loaded || visible_ms >= ACK_VISIBLE_FALLBACK_MS
+}
+
+/// URL 的 host:port 拆分（纯函数）：http/https 才返回，
+/// host 小写化、port 为字符串（无端口为空串）；IPv6 字面量
+/// 保留方括号形态。解析失败返回 None。
+fn url_host_port(url: &str) -> Option<(String, String)> {
+    let rest = url.trim().strip_prefix("http://").or_else(|| url.trim().strip_prefix("https://"))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    // 去掉可能的 userinfo（守护地址不会带，防御性处理）
+    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
+    if let Some(stripped) = host_port.strip_prefix('[') {
+        let (host, after) = stripped.split_once(']')?;
+        let port = after.strip_prefix(':').unwrap_or("");
+        return Some((format!("[{}]", host.to_ascii_lowercase()), port.to_string()));
+    }
+    match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => Some((h.to_ascii_lowercase(), p.to_string())),
+        _ => Some((host_port.to_ascii_lowercase(), String::new())),
+    }
+}
+
+/// URL 是否守护源（纯函数，3.0.5）：host:port 与守护地址
+/// 完全一致才算守护页加载完成（ack 时机判定用）。守护地址
+/// 恒带端口；URL 无端口不算同源。
+pub fn daemon_origin_matches(url: &str, base_url: &str) -> bool {
+    match (url_host_port(url), url_host_port(base_url)) {
+        (Some((uh, up)), Some((bh, bp))) => !bp.is_empty() && up == bp && uh == bh,
+        _ => false,
+    }
+}
+
+/// 回环异端口导航是否守护改口候选（纯函数，3.0.5）：页面
+/// 改页面口后在应用窗口内跳新口，导航拦截看到回环地址但
+/// 端口与守护现地址不同——可能是守护已迁到新口（应采纳
+/// 新口并在窗口内加载），也可能是本机其他服务（应交系统
+/// 浏览器）。本判定只圈候选，是否真是守护由探活 /api/version
+/// 确认后采纳。非回环/同端口/无端口均不是候选。
+pub fn loopback_daemon_move_candidate(url: &str, base_url: &str) -> bool {
+    let (Some((uh, up)), Some((_, bp))) = (url_host_port(url), url_host_port(base_url)) else {
+        return false;
+    };
+    let loopback = matches!(uh.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    loopback && !up.is_empty() && up != bp
+}
+
 /// webview 导航恢复判定（纯函数，3.0.0-alpha.3）：探活持续上报守护
 /// 就绪状态；真实页面已请求加载后守护由不可达恢复可达时重载，修
 /// 导航途中守护死掉留下的 WebKit 错误页。内容进程被回收时，守护
@@ -297,11 +394,32 @@ pub fn external_url_allowed(url: &str) -> bool {
     matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "mailto")
 }
 
-/// 下载完成路径归并（纯函数，3.0.0-alpha.3）：macOS 完成回调不带
-/// 路径，用 started 阶段按 URL 捕获的目标路径补齐；Windows 完成
-/// 回调自带路径时优先用它。同 URL 多次下载按 FIFO 取最早一条。
-pub fn resolve_download_path(started: &mut Vec<(String, std::path::PathBuf)>, url: &str, completed_path: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    let captured = started.iter().position(|(u, _)| u == url).map(|i| started.remove(i).1);
+/// 下载 started 条目保留时限（3.0.5）：开始后 10 分钟仍无
+/// 完成回调的条目视为已死（下载被取消/回调丢失），归并前
+/// 先清掉，防陈旧条目把新下载的完成路径错配到旧路径。
+pub const DOWNLOAD_STARTED_TTL_MS: u64 = 600_000;
+/// 下载 started 条目总量封顶（3.0.5）：超限丢最旧，
+/// 防回调丢失时队列无界增长。
+pub const DOWNLOAD_STARTED_MAX: usize = 16;
+
+/// 下载 started 队列清理（纯函数，3.0.5）：条目带开始时刻
+/// （epoch 毫秒）；先丢超过保留时限的条目，再按总量封顶
+/// 从最旧开始丢。时钟回拨的条目（时刻在未来）保留。
+pub fn prune_download_started(started: &mut Vec<(String, std::path::PathBuf, u64)>, now_ms: u64) {
+    started.retain(|(_, _, at)| now_ms.saturating_sub(*at) <= DOWNLOAD_STARTED_TTL_MS);
+    while started.len() > DOWNLOAD_STARTED_MAX {
+        started.remove(0);
+    }
+}
+
+/// 下载完成路径归并（纯函数，3.0.0-alpha.3；3.0.5 条目带
+/// 时刻）：macOS 完成回调不带路径，用 started 阶段按 URL
+/// 捕获的目标路径补齐；Windows 完成回调自带路径时优先用
+/// 它。同 URL 多次下载按 FIFO 取最早一条。归并前先清理
+/// 过期/超限条目（见 prune_download_started）。
+pub fn resolve_download_path(started: &mut Vec<(String, std::path::PathBuf, u64)>, url: &str, completed_path: Option<std::path::PathBuf>, now_ms: u64) -> Option<std::path::PathBuf> {
+    prune_download_started(started, now_ms);
+    let captured = started.iter().position(|(u, _, _)| u == url).map(|i| started.remove(i).1);
     completed_path.or(captured)
 }
 
@@ -324,13 +442,19 @@ pub const DOWNLOAD_TOAST_FAIL_MS: u64 = 5_000;
 /// 下载提示状态机（纯函数，3.0.0-rc.5）：单一提示元素全生命周期
 /// ——开始建提示、进度更新同一元素、完成/失败/超时在同一元素上
 /// 收尾自动消失；× 关闭后本轮后续回调一律忽略（防复活），新一轮
-/// 用户触发的 Started 才重新建提示。页面 JS 同构实现
-/// （ui.html __hapfqDownloadEvent），改判定两边一起改。
+/// 用户触发的 Started 才重新建提示。3.0.5：60 秒 stale 兜底进入
+/// FinishedStale（提示转「下载状态未知」）而非终态 Finished——
+/// stale 后迟到的 Done/Failed 仍要报真实结果（迟到完成显示
+/// 已下载路径），只有正常 Finished 后的迟到事件才忽略。
+/// 页面 JS 同构实现（ui.html __hapfqDownloadEvent），改判定两边一起改。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadToastState {
     Idle,
     Active,
     Finished,
+    /// stale 兜底已触发（「下载状态未知」）：非终态，迟到
+    /// Done/Failed 仍收尾报真实结果
+    FinishedStale,
     Dismissed,
 }
 
@@ -373,7 +497,14 @@ pub fn download_toast_transition(state: DownloadToastState, event: DownloadToast
         (Active, Started) | (Active, Progress) => (Active, Update),
         (Active, Done) => (Finished, FinishOk),
         (Active, Failed) => (Finished, FinishErr),
-        (Active, Stale) => (Finished, FinishStale),
+        (Active, Stale) => (FinishedStale, FinishStale),
+        // stale 后迟到完成/失败：报真实结果（已下载路径/失败），
+        // 不被「下载状态未知」吞掉；再次 Stale 无动作；新一轮
+        // Started/原生 Progress 重新建提示
+        (FinishedStale, Done) => (Finished, FinishOk),
+        (FinishedStale, Failed) => (Finished, FinishErr),
+        (FinishedStale, Started) | (FinishedStale, Progress) => (Active, Show),
+        (FinishedStale, Stale) => (FinishedStale, Ignore),
         (Finished, Started) | (Finished, Progress) => (Active, Show),
         (Finished, _) => (Finished, Ignore),
     }
@@ -406,11 +537,14 @@ pub fn open_page_debounced(last_open_ms: u64, now_ms: u64) -> bool {
 
 /// 重复标签心跳（3.0.0-rc.6，仅浏览器模式）：页面 localStorage
 /// 单键心跳 {tabId, bootId, at}，持有标签每 1.5 秒续约，
-/// 5 秒未续约视为过期可接管。页面 JS 与本组纯函数同构
+/// 15 秒未续约视为过期可接管（3.0.5 由 5 秒放宽：后台标签
+/// 定时器被浏览器节流时 5 秒太紧、易误接管）。持有者 bootId
+/// 与本标签不同（守护重启过、心跳是旧守护时代的残留）直接
+/// 接管，不等过期。页面 JS 与本组纯函数同构
 /// （tab_guard_action 镜像 __hapfqTabGuardTick），改判定两边
 /// 同改。应用窗口（window.ipc 存在）不写心跳、不受守护。
 pub const TAB_HEARTBEAT_RENEW_MS: u64 = 1_500;
-pub const TAB_HEARTBEAT_STALE_MS: u64 = 5_000;
+pub const TAB_HEARTBEAT_STALE_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabGuardAction {
@@ -428,15 +562,20 @@ pub fn tab_heartbeat_fresh(at_ms: u64, now_ms: u64) -> bool {
 }
 
 /// 标签守护判定（纯函数）：holder 为心跳现持有者
-/// (tabId, 续约时刻)，None=无心跳。本标签持有→续约；
+/// (tabId, bootId, 续约时刻)，None=无心跳。本标签持有→续约；
 /// 无心跳/心跳过期→接管持有；他人新鲜持有→重复提示。
+/// 持有者 bootId 与本标签 bootId 不同（守护重启过、心跳是
+/// 旧守护时代残留）→ 视为陈旧持有者直接接管，不等 15 秒
+/// 过期；任一侧 bootId 为空（版本尚未拉到）时不比对、回退
+/// 新鲜度判定，防持有者首轮心跳 bootId 未就绪被误接管。
 /// 「继续在此标签使用」按钮走强制接管（JS 直接写本标签
 /// 心跳），旧标签下次续约判定落到 ShowDuplicate 反显提示。
-pub fn tab_guard_action(own_tab_id: &str, holder: Option<(&str, u64)>, now_ms: u64) -> TabGuardAction {
+pub fn tab_guard_action(own_tab_id: &str, own_boot_id: &str, holder: Option<(&str, &str, u64)>, now_ms: u64) -> TabGuardAction {
     match holder {
         None => TabGuardAction::Claim,
-        Some((id, _)) if id == own_tab_id => TabGuardAction::Claim,
-        Some((_, at)) if tab_heartbeat_fresh(at, now_ms) => TabGuardAction::ShowDuplicate,
+        Some((id, _, _)) if id == own_tab_id => TabGuardAction::Claim,
+        Some((_, boot, _)) if !boot.is_empty() && !own_boot_id.is_empty() && boot != own_boot_id => TabGuardAction::Claim,
+        Some((_, _, at)) if tab_heartbeat_fresh(at, now_ms) => TabGuardAction::ShowDuplicate,
         Some(_) => TabGuardAction::Claim,
     }
 }
@@ -1019,6 +1158,14 @@ impl GeometrySaveThrottle {
         self.pending = false;
     }
 
+    /// 写盘失败后登记（3.0.5）：置 pending 使 on_tick 在静默
+    /// 满窗后重试写盘。leading 写失败时 pending 原本为
+    /// false，不置位则失败的几何永远等不到 trailing 重试、
+    /// 只能靠下一次几何事件或强制保存兜底。
+    pub fn mark_failed(&mut self) {
+        self.pending = true;
+    }
+
     pub fn is_pending(&self) -> bool {
         self.pending
     }
@@ -1298,10 +1445,27 @@ pub fn fmt_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+/// 常量时间字符串相等（纯函数，3.0.5）：长度不等直接
+/// false（长度本身不敏感，哈希长度固定）；等长逐字节异或
+/// 累积、不提前返回，比较耗时与首个不同字节位置无关，
+/// 防计时侧信道逐字节猜 token 哈希。
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// 托盘鉴权判定（纯函数）：回环来源 + token 哈希命中 + 无 Origin 头（原生客户端
 /// 不带 Origin；带 Origin 的是浏览器跨站请求，一律拒绝）。登录 token 不在此列。
+/// 哈希比较走常量时间（3.0.5），防计时侧信道。
 pub fn tray_auth_allowed(peer_loopback: bool, has_origin: bool, presented_hash: &str, expected_hash: &str) -> bool {
-    peer_loopback && !has_origin && !expected_hash.is_empty() && presented_hash == expected_hash
+    peer_loopback && !has_origin && !expected_hash.is_empty() && ct_eq(presented_hash, expected_hash)
 }
 
 /// 菜单内容签名：只包含影响菜单文案/勾选/可用态的字段。
@@ -1410,10 +1574,19 @@ pub const MENU_OPEN_FALLBACK_SECS: u64 = 45;
 /// - 菜单打开期：签名变化只记 pending，不重建（重建会关掉打开的菜单）；
 /// - 菜单关闭（选择事件或兜底超时）：pending 一次性放行重建，
 ///   保证下次打开时勾选态已是最新。
+/// 兜底时刻（3.0.5）：Esc 关闭无事件时 open 标记残留、用户
+/// 重开菜单——重开时刻 reopened_at 顺延兜底（用户正看着
+/// 菜单时不在 45 秒整点把菜单重建关掉），但总延迟封顶
+/// opened_at+90：force 时刻 = max(opened_at+45,
+/// min(reopened_at+45, opened_at+90))。反复开/关仍不会
+/// 活锁（封顶保证积压最迟 90 秒放行）。
 #[derive(Debug, Default)]
 pub struct MenuRefreshGate {
     open: bool,
     opened_at: u64,
+    /// 物理重开时刻（open 标记残留期间的最近一次打开）：
+    /// 兜底顺延从它起算，总延迟封顶 opened_at+90
+    reopened_at: u64,
     applied: Option<String>,
     pending: Option<String>,
 }
@@ -1424,7 +1597,12 @@ impl MenuRefreshGate {
     }
 
     fn open_expired(&self, now_secs: u64) -> bool {
-        self.open && now_secs.saturating_sub(self.opened_at) >= MENU_OPEN_FALLBACK_SECS
+        if !self.open {
+            return false;
+        }
+        let force_at = (self.opened_at + MENU_OPEN_FALLBACK_SECS)
+            .max((self.reopened_at + MENU_OPEN_FALLBACK_SECS).min(self.opened_at + MENU_OPEN_FALLBACK_SECS * 2));
+        now_secs >= force_at
     }
 
     /// 收到新快照签名：返回 true 表示应立即重建菜单。
@@ -1445,13 +1623,16 @@ impl MenuRefreshGate {
     }
 
     /// 菜单打开（托盘图标点击）：只记录，不重建——菜单正以当前内容显示。
-    /// 已处于打开标记时不重置 opened_at：Esc 关闭无事件时 open 标记会
-    /// 残留，若每次重开都重置兜底计时，反复开/关会让兜底永不触发、
-    /// 积压的结构重建永远不放行（2.6.2 真机缺陷的活锁形态）。
+    /// 已处于打开标记时（Esc 关闭无事件、标记残留）不重置
+    /// opened_at，只更新 reopened_at 顺延兜底：用户正看着
+    /// 重开的菜单时不在 45 秒整点重建关掉它；总延迟由
+    /// open_expired 封顶 opened_at+90，反复开/关不会活锁
+    /// （2.6.2 真机缺陷的活锁形态仍被封顶挡住）。
     pub fn on_menu_opened(&mut self, now_secs: u64) {
         if !self.open {
             self.opened_at = now_secs;
         }
+        self.reopened_at = now_secs;
         self.open = true;
     }
 
@@ -1610,15 +1791,15 @@ mod tests {
     #[test]
     fn download_path_resolution_and_toast_script() {
         let mut started = vec![
-            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/one.json")),
-            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/two.json")),
+            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/one.json"), 1_000),
+            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/two.json"), 2_000),
         ];
         assert_eq!(
-            resolve_download_path(&mut started, "blob:one", None),
+            resolve_download_path(&mut started, "blob:one", None, 3_000),
             Some(std::path::PathBuf::from("/tmp/one.json"))
         );
         assert_eq!(
-            resolve_download_path(&mut started, "blob:one", Some(std::path::PathBuf::from("/tmp/done.json"))),
+            resolve_download_path(&mut started, "blob:one", Some(std::path::PathBuf::from("/tmp/done.json")), 3_000),
             Some(std::path::PathBuf::from("/tmp/done.json"))
         );
         assert!(started.is_empty());
@@ -1645,20 +1826,26 @@ mod tests {
     fn tab_guard_heartbeat_decision() {
         use TabGuardAction::*;
         // 无心跳 → 本标签持有
-        assert_eq!(tab_guard_action("me", None, 10_000), Claim);
+        assert_eq!(tab_guard_action("me", "boot1", None, 20_000), Claim);
         // 本标签持有 → 续约
-        assert_eq!(tab_guard_action("me", Some(("me", 9_000)), 10_000), Claim);
-        // 他人新鲜持有 → 重复提示（边界 5 秒内含 5 秒）
-        assert_eq!(tab_guard_action("me", Some(("other", 9_000)), 10_000), ShowDuplicate);
-        assert_eq!(tab_guard_action("me", Some(("other", 5_000)), 10_000), ShowDuplicate);
+        assert_eq!(tab_guard_action("me", "boot1", Some(("me", "boot1", 19_000)), 20_000), Claim);
+        // 他人新鲜持有 → 重复提示（边界 15 秒内含 15 秒）
+        assert_eq!(tab_guard_action("me", "boot1", Some(("other", "boot1", 19_000)), 20_000), ShowDuplicate);
+        assert_eq!(tab_guard_action("me", "boot1", Some(("other", "boot1", 5_000)), 20_000), ShowDuplicate);
         // 他人心跳过期 → 接管持有
-        assert_eq!(tab_guard_action("me", Some(("other", 4_999)), 10_000), Claim);
-        assert_eq!(tab_guard_action("me", Some(("other", 0)), 10_000), Claim);
+        assert_eq!(tab_guard_action("me", "boot1", Some(("other", "boot1", 4_999)), 20_000), Claim);
+        assert_eq!(tab_guard_action("me", "boot1", Some(("other", "boot1", 0)), 20_000), Claim);
+        // 持有者 bootId 不同（守护重启过、心跳残留）→ 直接接管，不等过期
+        assert_eq!(tab_guard_action("me", "boot2", Some(("other", "boot1", 19_500)), 20_000), Claim);
+        // 任一侧 bootId 为空（版本未拉到）不比对：回退新鲜度判定
+        assert_eq!(tab_guard_action("me", "", Some(("other", "boot1", 19_500)), 20_000), ShowDuplicate);
+        assert_eq!(tab_guard_action("me", "boot1", Some(("other", "", 19_500)), 20_000), ShowDuplicate);
         // 时钟回拨按新鲜，不误接管
-        assert!(tab_heartbeat_fresh(10_000, 9_000));
-        assert!(!tab_heartbeat_fresh(0, 9_000));
+        assert!(tab_heartbeat_fresh(20_000, 19_000));
+        assert!(!tab_heartbeat_fresh(0, 19_000));
+        assert_eq!(TAB_HEARTBEAT_STALE_MS, 15_000);
         // 接管后旧标签视角：持有者已变他人且新鲜 → 反显提示
-        assert_eq!(tab_guard_action("other", Some(("me", 10_000)), 10_500), ShowDuplicate);
+        assert_eq!(tab_guard_action("other", "boot1", Some(("me", "boot1", 20_000)), 20_500), ShowDuplicate);
     }
 
     #[test]
@@ -1678,9 +1865,20 @@ mod tests {
         assert_eq!(download_toast_transition(s, Started), (Active, Show));
         // 失败收尾
         assert_eq!(download_toast_transition(Active, Failed), (Finished, FinishErr));
-        // 60 秒无回调兜底清；空闲时 Stale 无动作
-        assert_eq!(download_toast_transition(Active, Stale), (Finished, FinishStale));
+        // 60 秒无回调兜底转「下载状态未知」（FinishedStale 非终态）；
+        // 空闲时 Stale 无动作
+        let (s, a) = download_toast_transition(Active, Stale);
+        assert_eq!((s, a), (FinishedStale, FinishStale));
         assert_eq!(download_toast_transition(Idle, Stale), (Idle, Ignore));
+        // stale 后迟到完成仍报真实结果（显示已下载路径），迟到失败报失败
+        assert_eq!(download_toast_transition(s, Done), (Finished, FinishOk));
+        assert_eq!(download_toast_transition(s, Failed), (Finished, FinishErr));
+        // stale 后再次 Stale 无动作；新一轮 Started 重新建提示
+        assert_eq!(download_toast_transition(s, Stale), (FinishedStale, Ignore));
+        assert_eq!(download_toast_transition(s, Started), (Active, Show));
+        // stale 提示被用户关掉后，迟到完成不再复活
+        let (s2, _) = download_toast_transition(s, ClosedByUser);
+        assert_eq!(download_toast_transition(s2, Done), (Dismissed, Ignore));
         // 手动关后本轮回调全忽略，新一轮 Started 才重建
         let (s, a) = download_toast_transition(Active, ClosedByUser);
         assert_eq!((s, a), (Dismissed, Ignore));
@@ -1692,6 +1890,89 @@ mod tests {
         assert_eq!(DOWNLOAD_TOAST_STALE_MS, 60_000);
         assert_eq!(DOWNLOAD_TOAST_DONE_MS, 3_000);
         assert_eq!(DOWNLOAD_TOAST_FAIL_MS, 5_000);
+    }
+
+    #[test]
+    fn probe_debounce_requires_three_failures() {
+        let mut d = ProbeDebounce::new();
+        // 初始未就绪：失败不误报就绪
+        assert!(!d.observe(false));
+        assert!(!d.observe(false));
+        // 一次成功立即就绪
+        assert!(d.observe(true));
+        // 单次/两次失败不落 false（瞬时抖动不触发重载）
+        assert!(d.observe(false));
+        assert!(d.observe(false));
+        // 成功清零失败计数
+        assert!(d.observe(true));
+        assert!(d.observe(false));
+        assert!(d.observe(false));
+        // 连续第 3 次失败才落 false
+        assert!(!d.observe(false));
+        assert!(!d.observe(false));
+        // 恢复后一次成功即 true
+        assert!(d.observe(true));
+    }
+
+    #[test]
+    fn restore_redelivery_timing() {
+        // 未投递（0）/已确认/重投耗尽均不重投
+        assert!(!restore_redelivery_due(0, 100_000, false, 0));
+        assert!(!restore_redelivery_due(10_000, 100_000, true, 0));
+        assert!(!restore_redelivery_due(10_000, 100_000, false, 2));
+        assert!(!restore_redelivery_due(10_000, 100_000, false, 3));
+        // 10 秒未满不重投，满 10 秒重投（边界含 10 秒）
+        assert!(!restore_redelivery_due(10_000, 19_999, false, 0));
+        assert!(restore_redelivery_due(10_000, 20_000, false, 0));
+        assert!(restore_redelivery_due(10_000, 20_000, false, 1));
+        // 时钟回拨不误重投
+        assert!(!restore_redelivery_due(10_000, 9_000, false, 0));
+    }
+
+    #[test]
+    fn ack_decision_and_daemon_origin() {
+        // 守护页加载完成立即确认；未加载时可见满 8 秒兜底确认
+        assert!(ack_decision(true, 0));
+        assert!(!ack_decision(false, 0));
+        assert!(!ack_decision(false, 7_999));
+        assert!(ack_decision(false, 8_000));
+        assert_eq!(ACK_VISIBLE_FALLBACK_MS, 8_000);
+        // 守护源：host:port 完全一致才算
+        assert!(daemon_origin_matches("http://127.0.0.1:1949/", "http://127.0.0.1:1949"));
+        assert!(daemon_origin_matches("http://127.0.0.1:1949/nodes", "http://127.0.0.1:1949"));
+        assert!(!daemon_origin_matches("http://127.0.0.1:1950/", "http://127.0.0.1:1949"));
+        assert!(!daemon_origin_matches("http://localhost:1949/", "http://127.0.0.1:1949"));
+        assert!(!daemon_origin_matches("about:blank", "http://127.0.0.1:1949"));
+        assert!(!daemon_origin_matches("http://127.0.0.1/", "http://127.0.0.1:1949"));
+        // 改口候选：回环异端口是候选，同端口/非回环/无端口不是
+        assert!(loopback_daemon_move_candidate("http://127.0.0.1:1950/", "http://127.0.0.1:1949"));
+        assert!(loopback_daemon_move_candidate("http://localhost:1950/", "http://127.0.0.1:1949"));
+        assert!(!loopback_daemon_move_candidate("http://127.0.0.1:1949/", "http://127.0.0.1:1949"));
+        assert!(!loopback_daemon_move_candidate("http://192.168.1.5:1950/", "http://127.0.0.1:1949"));
+        assert!(!loopback_daemon_move_candidate("https://example.com:1950/", "http://127.0.0.1:1949"));
+        assert!(!loopback_daemon_move_candidate("http://127.0.0.1/", "http://127.0.0.1:1949"));
+    }
+
+    #[test]
+    fn download_started_prune_ttl_and_cap() {
+        let now = 1_000_000u64;
+        let mut started: Vec<(String, std::path::PathBuf, u64)> = vec![
+            ("old".into(), std::path::PathBuf::from("/tmp/old"), now - DOWNLOAD_STARTED_TTL_MS - 1),
+            ("edge".into(), std::path::PathBuf::from("/tmp/edge"), now - DOWNLOAD_STARTED_TTL_MS),
+            ("new".into(), std::path::PathBuf::from("/tmp/new"), now),
+        ];
+        prune_download_started(&mut started, now);
+        // 超过 10 分钟的丢弃，恰好 10 分钟的保留
+        assert_eq!(started.iter().map(|(u, _, _)| u.as_str()).collect::<Vec<_>>(), vec!["edge", "new"]);
+        // 总量封顶 16：超限丢最旧
+        let mut many: Vec<(String, std::path::PathBuf, u64)> = (0..20).map(|i| (format!("u{i}"), std::path::PathBuf::from(format!("/tmp/{i}")), now)).collect();
+        prune_download_started(&mut many, now);
+        assert_eq!(many.len(), DOWNLOAD_STARTED_MAX);
+        assert_eq!(many[0].0, "u4");
+        // 归并前先清理：过期条目不被错配
+        let mut stale = vec![("blob:x".to_string(), std::path::PathBuf::from("/tmp/stale"), now - DOWNLOAD_STARTED_TTL_MS - 1)];
+        assert_eq!(resolve_download_path(&mut stale, "blob:x", None, now), None);
+        assert!(stale.is_empty());
     }
 
     #[test]
@@ -1989,6 +2270,24 @@ mod tests {
         assert_eq!(th.on_event(700), GeometrySaveAction::WaitTrailing);
         assert!(!th.on_tick(850));
         assert!(th.on_tick(900));
+    }
+
+    #[test]
+    fn geometry_save_throttle_mark_failed_retries() {
+        // leading 写失败：mark_failed 置 pending，静默满窗后
+        // tick 重试（不置位则失败几何永远等不到 trailing）
+        let mut th = GeometrySaveThrottle::new();
+        assert_eq!(th.on_event(0), GeometrySaveAction::WriteNow);
+        th.mark_failed();
+        assert!(th.is_pending());
+        assert!(!th.on_tick(100), "距最近事件未满静默窗不重试");
+        assert!(th.on_tick(200), "静默满窗应重试写盘");
+        // 重试又失败：pending 保持，下一 tick 继续重试
+        th.mark_failed();
+        assert!(th.on_tick(250));
+        th.mark_written(250);
+        assert!(!th.is_pending());
+        assert!(!th.on_tick(1000));
     }
 
     #[test]
@@ -2318,6 +2617,14 @@ mod tests {
         assert!(!tray_auth_allowed(true, false, "wrong", "abc"), "错 token 拒绝");
         assert!(!tray_auth_allowed(true, false, "", "abc"), "无 token 拒绝");
         assert!(!tray_auth_allowed(true, false, "abc", ""), "守护未生成 token 时全拒");
+        // 常量时间比较：等长末字节不同、等长首字节不同、长度不同均拒绝
+        assert!(ct_eq("0123456789abcdef", "0123456789abcdef"));
+        assert!(!ct_eq("0123456789abcdeg", "0123456789abcdef"));
+        assert!(!ct_eq("1123456789abcdef", "0123456789abcdef"));
+        assert!(!ct_eq("0123456789abcde", "0123456789abcdef"));
+        assert!(!ct_eq("0123456789abcdef0", "0123456789abcdef"));
+        assert!(ct_eq("", ""));
+        assert!(!tray_auth_allowed(true, false, "abd", "abc"), "等长错末字节拒绝");
     }
 
     #[test]
@@ -2476,16 +2783,35 @@ mod tests {
     }
 
     #[test]
-    fn menu_gate_reopen_does_not_reset_fallback() {
-        // Esc 关闭无事件：open 标记残留时反复重开不得重置兜底计时，
-        // 否则积压重建永不放行（真机菜单冻结旧状态的活锁）。
+    fn menu_gate_reopen_extends_fallback_capped() {
+        // 3.0.5 口径：Esc 关闭无事件、标记残留时重开顺延兜底
+        // （用户正看着菜单不在 45 秒整点重建关掉），总延迟封顶
+        // opened_at+90：t0 打开、t0+40 重开、t0+45 不关、t0+85 关。
+        let mut g = MenuRefreshGate::new();
+        assert!(g.on_snapshot("a".into(), 0));
+        g.on_menu_opened(100);
+        assert!(!g.on_snapshot("b".into(), 102), "打开期积压");
+        g.on_menu_opened(140); // Esc 关闭后重开（无关闭事件，标记残留）
+        assert!(!g.poll(145), "重开顺延：t0+45 不关菜单");
+        assert!(g.is_open());
+        assert!(!g.poll(184), "顺延后兜底未到期不放行");
+        assert!(g.poll(185), "t0+85（重开+45）兜底放行积压刷新");
+        assert!(!g.is_open());
+        // 封顶：反复重开也最迟 opened_at+90 放行，不活锁
+        let mut g = MenuRefreshGate::new();
+        assert!(g.on_snapshot("a".into(), 0));
+        g.on_menu_opened(0);
+        assert!(!g.on_snapshot("b".into(), 1));
+        g.on_menu_opened(40);
+        g.on_menu_opened(80);
+        assert!(!g.poll(89), "封顶未到期");
+        assert!(g.poll(90), "总延迟封顶 90 秒放行");
+        // 无重开时与旧口径一致：45 秒整点放行
         let mut g = MenuRefreshGate::new();
         assert!(g.on_snapshot("a".into(), 0));
         g.on_menu_opened(10);
-        assert!(!g.on_snapshot("b".into(), 12), "打开期积压");
-        g.on_menu_opened(40); // Esc 关闭后重开（无关闭事件，标记残留）
-        assert!(g.poll(10 + MENU_OPEN_FALLBACK_SECS), "兜底按首次打开计时放行");
-        assert!(!g.is_open());
+        assert!(!g.on_snapshot("b".into(), 12));
+        assert!(g.poll(10 + MENU_OPEN_FALLBACK_SECS), "无重开按首次打开计时");
     }
 
     #[test]

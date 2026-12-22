@@ -6,6 +6,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+# Xray 版本与三平台资产 SHA-256 钉值（一处定义；与 build-pkg-local.sh 的
+# XRAY_VER/XRAY_SHA_*、deploy-mac.sh 的 XRAY_VER 须一致，一致性步会断言）
+env:
+  XRAY_VER: v26.11.9
+  XRAY_SHA256_MACOS_ARM64: 233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26
+  XRAY_SHA256_MACOS_X64: 488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0
+  XRAY_SHA256_WINDOWS_X64: 1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d
 jobs:
   build:
     strategy:
@@ -32,6 +39,66 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Assert tag version matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          echo "tag=$TAG_VER cargo=$CARGO_VER"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "::error::tag 版本 $TAG_VER 与 Cargo.toml workspace version $CARGO_VER 不一致"
+            exit 1
+          fi
+      - name: Assert pinned core versions consistent
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          def read(p):
+              return open(p, encoding='utf-8').read()
+          main_rs = read('crates/hapfq-server/src/main.rs')
+          build_sh = read('build-pkg-local.sh')
+          deploy_sh = read('deploy-mac.sh')
+          yml = read('.github/workflows/release.yml')
+          errors = []
+          # sing-box sha：main.rs 钉值表 vs build-pkg-local.sh SB_SHA vs 本文件矩阵/Windows 字面量
+          table = dict(re.findall(r'\("((?:sing-box)-[^"]+)",\s*"([0-9a-f]{64})"\)', main_rs))
+          sb_ver = re.search(r'SINGBOX_TAG: &str = "v([0-9.]+)"', main_rs).group(1)
+          def main_sha(asset):
+              return table.get(asset)
+          arm_line = next(l for l in build_sh.splitlines() if l.strip().startswith('arm64)'))
+          x64_line = next(l for l in build_sh.splitlines() if l.strip().startswith('x86_64)'))
+          def sh_sha(line, name):
+              m = re.search(name + r'=([0-9a-f]{64})', line)
+              return m.group(1) if m else None
+          checks = [
+              ('sing-box macos arm64', main_sha(f'sing-box-{sb_ver}-darwin-arm64.tar.gz'), sh_sha(arm_line, 'SB_SHA')),
+              ('sing-box macos amd64', main_sha(f'sing-box-{sb_ver}-darwin-amd64.tar.gz'), sh_sha(x64_line, 'SB_SHA')),
+          ]
+          yml_sbs = re.findall(r'singbox_sha256: ([0-9a-f]{64})', yml)
+          checks.append(('sing-box yml arm64', main_sha(f'sing-box-{sb_ver}-darwin-arm64.tar.gz'), yml_sbs[0] if len(yml_sbs) > 0 else None))
+          checks.append(('sing-box yml amd64', main_sha(f'sing-box-{sb_ver}-darwin-amd64.tar.gz'), yml_sbs[1] if len(yml_sbs) > 1 else None))
+          win_sb = re.search(r'if \(\$got -ne "([0-9a-f]{64})"\) \{ throw "sing-box sha256 mismatch"', yml)
+          checks.append(('sing-box windows', main_sha(f'sing-box-{sb_ver}-windows-amd64.zip'), win_sb.group(1) if win_sb else None))
+          # Xray 版本三处一致
+          xver_sh = re.search(r'XRAY_VER=(v[0-9.]+)', build_sh).group(1)
+          xver_deploy = re.search(r'XRAY_VER="(v[0-9.]+)"', deploy_sh).group(1)
+          checks.append(('xray version build-pkg vs yml env', xver_sh, os.environ.get('XRAY_VER')))
+          checks.append(('xray version deploy-mac vs yml env', xver_deploy, os.environ.get('XRAY_VER')))
+          # Xray 钉值 build-pkg vs yml env
+          for name, env_key in [('XRAY_SHA_MACOS_ARM64', 'XRAY_SHA256_MACOS_ARM64'), ('XRAY_SHA_MACOS_X64', 'XRAY_SHA256_MACOS_X64'), ('XRAY_SHA_WINDOWS_X64', 'XRAY_SHA256_WINDOWS_X64')]:
+              m = re.search(name + r'=([0-9a-f]{64})', build_sh)
+              checks.append((f'xray pin {name}', m.group(1) if m else None, os.environ.get(env_key)))
+          for label, a, b in checks:
+              if not a or not b or a != b:
+                  errors.append(f'{label}: {a} != {b}')
+              else:
+                  print(f'OK {label}: {a}')
+          if errors:
+              print('::error::钉值不一致:\n' + '\n'.join(errors))
+              sys.exit(1)
+          PY
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
       - name: Test
@@ -55,10 +122,15 @@ jobs:
         run: |
           # 解压用 Python zipfile（setup-python 固定解释器）
           echo "== download xray =="
-          curl -fL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/${{ matrix.xray_asset }}"
-          curl -fL -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/${{ matrix.xray_asset }}.dgst"
-          echo "== verify xray sha256 =="
-          python -c "import hashlib,re,sys; exp=re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('xray.zip.dgst').read()).group(1).lower(); got=hashlib.sha256(open('xray.zip','rb').read()).hexdigest(); print('xray sha256', got); sys.exit(0 if got==exp else 'xray sha256 mismatch')"
+          case "${{ matrix.pkg_arch }}" in
+            arm64) XRAY_SHA="$XRAY_SHA256_MACOS_ARM64" ;;
+            x86_64) XRAY_SHA="$XRAY_SHA256_MACOS_X64" ;;
+            *) echo "::error::unknown pkg_arch ${{ matrix.pkg_arch }}"; exit 1 ;;
+          esac
+          curl -fL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VER/${{ matrix.xray_asset }}"
+          curl -fL -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VER/${{ matrix.xray_asset }}.dgst" || echo "(.dgst reference download failed, ignored; pinned sha256 is the criterion)"
+          echo "== verify xray sha256 (pinned) =="
+          python -c "import hashlib,re,sys; got=hashlib.sha256(open('xray.zip','rb').read()).hexdigest(); print('xray sha256', got); print('xray .dgst reference', (re.search(r'SHA2-256=\s*([0-9a-fA-F]+)', open('xray.zip.dgst').read()).group(1).lower() if __import__('os').path.exists('xray.zip.dgst') else 'unavailable')); sys.exit(0 if got==sys.argv[1] else 'xray sha256 mismatch vs pinned')" "$XRAY_SHA"
           echo "== download sing-box =="
           curl -fL -o singbox.pkg "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/${{ matrix.singbox_asset }}"
           echo "== verify sing-box sha256 =="
@@ -109,6 +181,17 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+      - name: Assert tag version matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          echo "tag=$TAG_VER cargo=$CARGO_VER"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "::error::tag 版本 $TAG_VER 与 Cargo.toml workspace version $CARGO_VER 不一致"
+            exit 1
+          fi
       - name: Install Rust target
         run: rustup target add x86_64-pc-windows-msvc
       - name: Test
@@ -130,13 +213,16 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Output "== download xray =="
-          curl.exe -fL --ssl-revoke-best-effort -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip"
-          curl.exe -fL --ssl-revoke-best-effort -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip.dgst"
-          Write-Output "== verify xray sha256 =="
-          $exp = (Select-String -Path xray.zip.dgst -Pattern 'SHA2-256=\s*([0-9a-fA-F]+)').Matches[0].Groups[1].Value.ToLower()
+          curl.exe -fL --ssl-revoke-best-effort -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_VER/Xray-windows-64.zip"
+          curl.exe -fL --ssl-revoke-best-effort -o xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/$env:XRAY_VER/Xray-windows-64.zip.dgst"
+          Write-Output "== verify xray sha256 (pinned) =="
+          if (Test-Path xray.zip.dgst) {
+            $ref = (Select-String -Path xray.zip.dgst -Pattern 'SHA2-256=\s*([0-9a-fA-F]+)').Matches[0].Groups[1].Value.ToLower()
+            Write-Output "xray .dgst reference $ref"
+          }
           $got = (Get-FileHash xray.zip -Algorithm SHA256).Hash.ToLower()
           Write-Output "xray sha256 $got"
-          if ($got -ne $exp) { throw "xray sha256 mismatch" }
+          if ($got -ne $env:XRAY_SHA256_WINDOWS_X64) { throw "xray sha256 mismatch vs pinned" }
           Write-Output "== download sing-box =="
           curl.exe -fL --ssl-revoke-best-effort -o singbox.zip "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip"
           Write-Output "== verify sing-box sha256 =="
@@ -210,6 +296,36 @@ jobs:
     needs: [build, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Build release body from CHANGELOG
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          ver = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          text = open('CHANGELOG.md', encoding='utf-8').read()
+          lines = text.splitlines()
+          start = None
+          for i, line in enumerate(lines):
+              if line.startswith(f'- {ver}：') or line.startswith(f'- {ver}:'):
+                  start = i
+                  break
+          body = None
+          if start is not None:
+              chunk = [lines[start]]
+              for line in lines[start + 1:]:
+                  if re.match(r'- \d+\.\d+\.\d+', line):
+                      break
+                  chunk.append(line)
+              paragraph = '\n'.join(chunk).strip()
+              paragraph = re.sub(r'^- ' + re.escape(ver) + r'[：:]', '', paragraph).strip()
+              body = f'# HapFQ v{ver}\n\n## 更新内容\n\n{paragraph}\n\n完整变更记录见仓库 CHANGELOG.md。\n'
+          else:
+              print(f'::warning::CHANGELOG.md 未找到版本 {ver} 的段落，release body 使用兜底文案')
+              body = f'# HapFQ v{ver}\n\n更新内容见仓库 CHANGELOG.md 中 {ver} 段落。\n'
+          open('release-body.md', 'w', encoding='utf-8').write(body)
+          print(body[:500])
+          PY
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -217,6 +333,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-body.md
           files: |
             HapFQ-*.pkg
             HapFQ-*-windows-x86_64-setup.exe

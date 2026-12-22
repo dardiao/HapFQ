@@ -131,6 +131,114 @@ pub fn rank_mirrors(mirrors: &[String], probes: &[MirrorProbe]) -> Vec<String> {
     scored.into_iter().map(|(_, m)| m.clone()).collect()
 }
 
+/// 下载路线模式（3.0.5）：auto（默认，镜像+代理+直连一起测速排序）|
+/// mirror（优先镜像）| proxy（优先代理）| direct（仅官方直连）。
+pub fn validate_download_route_mode(mode: &str) -> Result<(), String> {
+    match mode {
+        "auto" | "mirror" | "proxy" | "direct" => Ok(()),
+        _ => Err("下载路线应为自动 / 优先镜像 / 优先代理 / 仅官方直连".into()),
+    }
+}
+
+/// 代理路线 id（经当前核心本地 SOCKS 入口访问 GitHub 官方地址）。
+pub const ROUTE_PROXY_ID: &str = "proxy";
+/// 官方直连路线 id。
+pub const ROUTE_DIRECT_ID: &str = "direct";
+
+/// 路线种类：镜像（id 为镜像前缀）| 代理 | 官方直连。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind {
+    Mirror,
+    Proxy,
+    Direct,
+}
+
+/// 一条下载路线的测速结果：ms/kbps 语义与 MirrorProbe 一致，
+/// None = 测速失败/不可用（排序垫底；代理路线核心未运行时根本不入列）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteProbe {
+    pub id: String,
+    pub kind: RouteKind,
+    pub ms: Option<u64>,
+    pub kbps: Option<u64>,
+}
+
+/// 路线展示名：代理/直连用固定文案，镜像用其前缀本身。
+pub fn route_display_label(id: &str) -> String {
+    match id {
+        ROUTE_PROXY_ID => "代理 → GitHub 官方".to_string(),
+        ROUTE_DIRECT_ID => "官方直连".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 下载路线排序（纯函数）：给定模式、各镜像 id、测速结果与核心是否运行，
+/// 返回下载尝试顺序的路线 id 列表。
+/// - direct 模式：只有官方直连（镜像与代理都不参与）；
+/// - 核心未运行时代理路线剔除（不入列、不报错）；
+/// - auto：全部路线按测速排（可用按吞吐高→低、耗时低→高，未测速居中、
+///   测速失败垫底），同档保持默认序（镜像输入序 → 代理 → 直连）；
+/// - mirror：镜像组先行（组内按测速排），再代理、再直连；
+/// - proxy：代理先行，再镜像组（组内按测速排）、再直连；
+/// - 未知模式按 auto 处理（运行期兜底，保存时已校验）。
+pub fn rank_download_routes(mode: &str, mirror_ids: &[String], probes: &[RouteProbe], core_on: bool) -> Vec<String> {
+    if mode == "direct" {
+        return vec![ROUTE_DIRECT_ID.to_string()];
+    }
+    // 候选：(默认序, id, kind)
+    let mut cands: Vec<(usize, String, RouteKind)> = mirror_ids
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i, m.clone(), RouteKind::Mirror))
+        .collect();
+    let n = cands.len();
+    if core_on {
+        cands.push((n, ROUTE_PROXY_ID.to_string(), RouteKind::Proxy));
+    }
+    cands.push((n + 1, ROUTE_DIRECT_ID.to_string(), RouteKind::Direct));
+    let group = |kind: RouteKind| -> u8 {
+        match (mode, kind) {
+            ("mirror", RouteKind::Mirror) => 0,
+            ("mirror", RouteKind::Proxy) => 1,
+            ("mirror", RouteKind::Direct) => 2,
+            ("proxy", RouteKind::Proxy) => 0,
+            ("proxy", RouteKind::Mirror) => 1,
+            ("proxy", RouteKind::Direct) => 2,
+            _ => 0, // auto：不分组，纯测速排
+        }
+    };
+    let probe_of = |id: &str| probes.iter().find(|p| p.id == id);
+    let bucket = |p: Option<&RouteProbe>| match p {
+        Some(p) if p.ms.is_some() => 0u8,
+        Some(_) => 2u8,
+        None => 1u8,
+    };
+    cands.sort_by(|(ia, a, ka), (ib, b, kb)| {
+        let (ga, gb) = (group(*ka), group(*kb));
+        if ga != gb {
+            return ga.cmp(&gb);
+        }
+        let (pa, pb) = (probe_of(a), probe_of(b));
+        let (ba, bb) = (bucket(pa), bucket(pb));
+        if ba != bb {
+            return ba.cmp(&bb);
+        }
+        if ba == 0 {
+            let (pa, pb) = (pa.unwrap(), pb.unwrap());
+            let (ka2, kb2) = (pa.kbps.unwrap_or(0), pb.kbps.unwrap_or(0));
+            if ka2 != kb2 {
+                return kb2.cmp(&ka2);
+            }
+            let (ma, mb) = (pa.ms.unwrap_or(u64::MAX), pb.ms.unwrap_or(u64::MAX));
+            if ma != mb {
+                return ma.cmp(&mb);
+            }
+        }
+        ia.cmp(ib)
+    });
+    cands.into_iter().map(|(_, id, _)| id).collect()
+}
+
 /// 多镜像下载候选：可镜像的 GitHub 文件下载按排序逐个给镜像候选、最后官方兜底；
 /// 不可镜像（API/订阅等）只有官方一个。返回 (URL, 镜像名)，官方的镜像名为 None。
 pub fn mirror_candidates_multi(url: &str, ranked_mirrors: &[String]) -> Vec<(String, Option<String>)> {
@@ -371,6 +479,57 @@ mod tests {
         // 不可镜像 URL / 无镜像：只有官方
         assert_eq!(mirror_candidates_multi("https://api.github.com/x", &ranked).len(), 1);
         assert_eq!(mirror_candidates_multi("https://github.com/a/b", &[]), vec![("https://github.com/a/b".to_string(), None)]);
+    }
+
+    #[test]
+    fn download_route_ranking() {
+        let mirrors = vec!["https://m1.com/".to_string(), "https://m2.com/".to_string()];
+        let probes = vec![
+            RouteProbe { id: "https://m1.com/".into(), kind: RouteKind::Mirror, ms: Some(900), kbps: Some(437) },
+            RouteProbe { id: "https://m2.com/".into(), kind: RouteKind::Mirror, ms: None, kbps: None },
+            RouteProbe { id: ROUTE_PROXY_ID.into(), kind: RouteKind::Proxy, ms: Some(300), kbps: Some(5000) },
+            RouteProbe { id: ROUTE_DIRECT_ID.into(), kind: RouteKind::Direct, ms: Some(2000), kbps: Some(100) },
+        ];
+        // auto：纯测速排（代理最快先行，失败镜像垫底）
+        assert_eq!(
+            rank_download_routes("auto", &mirrors, &probes, true),
+            vec![ROUTE_PROXY_ID, "https://m1.com/", ROUTE_DIRECT_ID, "https://m2.com/"]
+        );
+        // 优先镜像：镜像组先行（组内可用先于失败），再代理、再直连
+        assert_eq!(
+            rank_download_routes("mirror", &mirrors, &probes, true),
+            vec!["https://m1.com/", "https://m2.com/", ROUTE_PROXY_ID, ROUTE_DIRECT_ID]
+        );
+        // 优先代理：代理先行，再镜像组、再直连
+        assert_eq!(
+            rank_download_routes("proxy", &mirrors, &probes, true),
+            vec![ROUTE_PROXY_ID, "https://m1.com/", "https://m2.com/", ROUTE_DIRECT_ID]
+        );
+        // 仅官方直连：只有直连一条
+        assert_eq!(rank_download_routes("direct", &mirrors, &probes, true), vec![ROUTE_DIRECT_ID]);
+        // 核心未运行：代理路线剔除（auto 与优先代理都不入列）
+        assert_eq!(
+            rank_download_routes("auto", &mirrors, &probes, false),
+            vec!["https://m1.com/", ROUTE_DIRECT_ID, "https://m2.com/"]
+        );
+        assert_eq!(
+            rank_download_routes("proxy", &mirrors, &probes, false),
+            vec!["https://m1.com/", "https://m2.com/", ROUTE_DIRECT_ID]
+        );
+        // 未测速：保持默认序（镜像输入序 → 代理 → 直连）；未知模式按 auto
+        assert_eq!(
+            rank_download_routes("auto", &mirrors, &[], true),
+            vec!["https://m1.com/", "https://m2.com/", ROUTE_PROXY_ID, ROUTE_DIRECT_ID]
+        );
+        assert_eq!(rank_download_routes("bogus", &mirrors, &probes, true), rank_download_routes("auto", &mirrors, &probes, true));
+        // 无镜像：代理与直连按测速排
+        assert_eq!(rank_download_routes("auto", &[], &probes, true), vec![ROUTE_PROXY_ID, ROUTE_DIRECT_ID]);
+        // 校验与展示名
+        assert!(validate_download_route_mode("auto").is_ok());
+        assert!(validate_download_route_mode("bogus").is_err());
+        assert_eq!(route_display_label(ROUTE_PROXY_ID), "代理 → GitHub 官方");
+        assert_eq!(route_display_label(ROUTE_DIRECT_ID), "官方直连");
+        assert_eq!(route_display_label("https://m1.com/"), "https://m1.com/");
     }
 
     #[test]

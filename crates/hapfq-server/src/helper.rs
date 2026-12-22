@@ -62,6 +62,175 @@ fn exec_hint(e: &std::io::Error) -> String {
     format!("{e}")
 }
 
+/// 当前 epoch 秒（更新请求/状态文件的 at 字段）
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn epoch_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// 原子写 JSON：先写同目录临时文件再 rename 替换，读者不会读到写一半的内容
+/// （更新状态/请求文件被守护轮询，半写 JSON 会被误判为状态缺失）。
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn atomic_write_json(path: &Path, v: &Value) -> Result<(), String> {
+    let dir = path.parent().ok_or("目标路径无父目录")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state.json");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
+    let text = v.to_string();
+    let write_tmp = (|| -> Result<(), String> {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("写临时文件失败: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("写临时文件失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("同步临时文件失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_tmp {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("原子替换文件失败: {e}"));
+    }
+    Ok(())
+}
+
+/// 追加一行到 helper 目录 update.log（特权侧校验的留痕：API 不可达放行等）。
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn append_helper_log(msg: &str) {
+    let _ = std::fs::create_dir_all(helper_dir());
+    let path = helper_dir().join("update.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{}] {msg}", epoch_secs());
+    }
+}
+
+/// Windows 更新状态 JSON 形状（update-run 写、守护轮询读；nonce 区分本轮与旧残留）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn update_state_json(state: &str, code: Option<i32>, err: &str, nonce: u64, at: i64) -> Value {
+    json!({"state": state, "exitCode": code, "error": err, "at": at, "nonce": nonce})
+}
+
+/// Windows 更新请求 JSON 形状（守护写、update-run 读）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn update_request_json(setup: &str, target_version: &str, nonce: u64, ui_port: u16, asset_name: &str, at: i64) -> Value {
+    json!({"setup": setup, "targetVersion": target_version, "at": at, "nonce": nonce, "uiPort": ui_port, "assetName": asset_name})
+}
+
+/// GitHub Release API 地址：HAPFQ_GITHUB_API_BASE 覆盖时拼同一路径（测试/镜像用）。
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn github_release_api_url(base_env: Option<&str>, target_version: &str) -> String {
+    let ver = target_version.trim().strip_prefix('v').unwrap_or(target_version.trim());
+    match base_env.map(|b| b.trim()).filter(|b| !b.is_empty()) {
+        Some(base) => format!("{}/repos/dardiao/HapFQ/releases/tags/v{ver}", base.trim_end_matches('/')),
+        None => format!("https://api.github.com/repos/dardiao/HapFQ/releases/tags/v{ver}"),
+    }
+}
+
+/// 探活 host：HAPFQ_ADDR 的 host 部分非空且非通配（0.0.0.0/::）时用它，否则回环。
+/// 守护可能绑在局域网 IP 上（HAPFQ_ADDR=192.168.x.x:port），探活须连实际绑口。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn probe_host_from_env(env_addr: Option<&str>) -> String {
+    let fallback = "127.0.0.1".to_string();
+    let Some(raw) = env_addr.map(|s| s.trim()).filter(|s| !s.is_empty()) else { return fallback };
+    match raw.parse::<SocketAddr>() {
+        Ok(sa) if !sa.ip().is_unspecified() => sa.ip().to_string(),
+        _ => fallback,
+    }
+}
+
+/// 进程镜像路径相等判定（Windows TUN PID 复用防护的纯判定）：
+/// 大小写不敏感、/ 与 \ 等价、忽略 \\?\ 前缀；期望为裸文件名时按文件名比对。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn image_path_matches(image: &str, expected: &str) -> bool {
+    fn norm(p: &str) -> String {
+        let s = p.trim().replace('/', "\\").to_lowercase();
+        s.strip_prefix("\\\\?\\").map(|x| x.to_string()).unwrap_or(s)
+    }
+    let img = norm(image);
+    let exp = norm(expected);
+    if img.is_empty() || exp.is_empty() {
+        return false;
+    }
+    if img == exp {
+        return true;
+    }
+    if !exp.contains('\\') {
+        return img.rsplit('\\').next() == Some(exp.as_str());
+    }
+    false
+}
+
+/// macOS 安装包属主判定：pkg uid 须为控制台用户或 root（0），其余拒绝。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pkg_uid_allowed(uid: u32, console: Option<u32>) -> bool {
+    uid == 0 || console == Some(uid)
+}
+
+/// 对端 uid 放行判定（fail-closed）：root 或控制台用户放行；
+/// 控制台 uid 取不到时仅 root 放行；对端 uid 取不到一律拒绝。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn peer_uid_decision(peer: Option<u32>, console: Option<u32>) -> bool {
+    match (peer, console) {
+        (Some(p), Some(c)) => p == 0 || p == c,
+        (Some(0), None) => true,
+        _ => false,
+    }
+}
+
+/// 特权侧 GitHub digest 校验（M3，Windows/macOS 共用）：
+/// API 可达且 digest 不符 → Err 拒绝安装；API 不可达/无 digest/缺资产信息 →
+/// 记日志后 Ok（凭属主校验放行，不因 GitHub 抽风锁死更新）。
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+fn verify_release_digest(install_path: &Path, asset_name: &str, target_version: &str) -> Result<(), String> {
+    if asset_name.trim().is_empty() || target_version.trim().is_empty() {
+        append_helper_log("特权校验：缺资产名或目标版本，跳过 GitHub digest 校验，凭属主校验放行");
+        return Ok(());
+    }
+    let url = github_release_api_url(std::env::var("HAPFQ_GITHUB_API_BASE").ok().as_deref(), target_version);
+    let curl = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl);
+    cmd.args(["-fsS", "--max-time", "15", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: HapFQ-helper", &url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hapfq_core::no_window(&mut cmd);
+    let out = match cmd.output() {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            append_helper_log(&format!("特权校验：GitHub API 不可达（curl 退出码 {:?}），凭属主校验放行", o.status.code()));
+            return Ok(());
+        }
+        Err(e) => {
+            append_helper_log(&format!("特权校验：GitHub API 不可达（{e}），凭属主校验放行"));
+            return Ok(());
+        }
+    };
+    let release: Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(e) => {
+            append_helper_log(&format!("特权校验：GitHub API 响应解析失败（{e}），凭属主校验放行"));
+            return Ok(());
+        }
+    };
+    let Some(digest) = hapfq_core::selfupdate::find_asset_digest(&release, asset_name) else {
+        append_helper_log(&format!("特权校验：GitHub API 可达但资产 {asset_name} 无 digest，凭属主校验放行"));
+        return Ok(());
+    };
+    let size = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|arr| arr.iter().find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset_name)))
+        .and_then(|a| a.get("size").and_then(|s| s.as_u64()))
+        .unwrap_or(0);
+    match hapfq_core::selfupdate::verify_install_file(install_path, &digest, size) {
+        Ok(()) => {
+            append_helper_log(&format!("特权校验：GitHub digest 校验通过（资产 {asset_name}）"));
+            Ok(())
+        }
+        Err(e) => Err(format!("GitHub digest 校验失败，已拒绝安装: {e}")),
+    }
+}
+
 fn singbox_path() -> PathBuf {
     if let Ok(p) = std::env::var("HAPFQ_HELPER_SINGBOX") {
         return PathBuf::from(p);
@@ -265,6 +434,52 @@ fn terminate_pid(pid: u32) {
     }
 }
 
+/// Windows：取进程镜像完整路径（QueryFullProcessImageNameW），取不到返回 None。
+#[cfg(target_os = "windows")]
+fn win_process_image_path(pid: u32) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn QueryFullProcessImageNameW(handle: *mut std::ffi::c_void, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0; 32768];
+        let mut size: u32 = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        buf.truncate(size as usize);
+        Some(String::from_utf16_lossy(&buf))
+    }
+}
+
+/// Windows：该 PID 是否确为本机 TUN sing-box（镜像路径与 singbox_path 一致）。
+/// PID 复用防护：状态文件里的旧 PID 可能已被别的进程复用，杀之前必须核对镜像，
+/// 不符视为非本进程不清杀。
+#[cfg(target_os = "windows")]
+fn win_pid_is_tun(pid: u32) -> bool {
+    match win_process_image_path(pid) {
+        Some(image) => image_path_matches(&image, &singbox_path().display().to_string()),
+        None => false,
+    }
+}
+
+/// Windows：终止 TUN 进程（先核镜像路径，非本进程不杀）。
+#[cfg(target_os = "windows")]
+fn terminate_tun_pid(pid: u32) {
+    if win_pid_is_tun(pid) {
+        terminate_pid(pid);
+    }
+}
+
 fn pid_alive(pid: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -298,6 +513,27 @@ fn dns_upstream() -> SocketAddr {
         .unwrap_or_else(|| SocketAddr::from(([223, 5, 5, 5], 53)))
 }
 
+/// 解析守护传来的 DNS 上游：空 → dns_upstream() 环境回退；"IP" → IP:53；
+/// "IP:端口" 原样；不合法明说错误（不静默回退，免得用户设了上游却没生效）。
+fn resolve_dns_upstream(upstream: &str) -> Result<SocketAddr, String> {
+    let s = upstream.trim();
+    if s.is_empty() {
+        return Ok(dns_upstream());
+    }
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        if let Ok(ip) = inner.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, 53));
+        }
+    }
+    Err(format!("网关 DNS 上游不合法: {s}（应为 IP 或 IP:端口）"))
+}
+
 /// 应答校验：ID 与查询一致且 QR 位为应答，防串话与伪造应答
 fn dns_response_matches(query: &[u8], resp: &[u8]) -> bool {
     query.len() >= 12 && resp.len() >= 12 && query[0] == resp[0] && query[1] == resp[1] && (resp[2] & 0x80) != 0
@@ -305,7 +541,12 @@ fn dns_response_matches(query: &[u8], resp: &[u8]) -> bool {
 
 /// 一次 DNS 中继交换：把查询发给上游，收应答并校验（不匹配的包丢弃继续等，最多等满超时）
 fn dns_exchange(query: &[u8], upstream: SocketAddr, timeout: Duration) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // 按上游地址族绑本地口：IPv6 上游用 IPv4 socket connect 会直接失败、查询全丢
+    let sock = if upstream.is_ipv6() {
+        UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok()?
+    } else {
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?
+    };
     sock.connect(upstream).ok()?;
     sock.send(query).ok()?;
     let deadline = std::time::Instant::now() + timeout;
@@ -363,6 +604,8 @@ struct GatewayRuntime {
     dns_stop: Arc<AtomicBool>,
     dns_thread: Option<std::thread::JoinHandle<()>>,
     lan_ip: String,
+    /// 当前 DNS 中继上游（变化时重建中继，与 lan_ip 变化同路）
+    upstream: SocketAddr,
 }
 
 impl GatewayRuntime {
@@ -586,21 +829,24 @@ impl HelperState {
                 "forwarding": forwarding,
                 "dnsRunning": g.dns_running(),
                 "lanIp": g.lan_ip,
+                "dnsUpstream": g.upstream.to_string(),
             }),
-            None => json!({"active": false, "forwarding": forwarding, "dnsRunning": false, "lanIp": Value::Null}),
+            None => json!({"active": false, "forwarding": forwarding, "dnsRunning": false, "lanIp": Value::Null, "dnsUpstream": Value::Null}),
         }
     }
 
     /// 开网关：先开 IP 转发（读回验证），再绑 DNS 中继；任一步失败回滚已开的部分
     #[cfg(not(target_os = "windows"))]
-    fn gateway_on(&mut self, lan_ip: &str) -> Result<Value, String> {
+    fn gateway_on(&mut self, lan_ip: &str, upstream_str: &str) -> Result<Value, String> {
         if !self.running() {
             return Err("TUN 未运行：网关模式靠 TUN 分流，先开 TUN 再开网关".into());
         }
+        let upstream = resolve_dns_upstream(upstream_str)?;
         if let Some(g) = &self.gateway {
-            if g.lan_ip == lan_ip && g.dns_running() {
+            if g.lan_ip == lan_ip && g.upstream == upstream && g.dns_running() {
                 return Ok(self.gateway_json());
             }
+            // lan_ip 或上游变化：先关旧网关再重建 DNS 中继
             let _ = self.gateway_off();
         }
         let ip: Ipv4Addr = lan_ip.parse().map_err(|_| format!("局域网 IP 不合法: {lan_ip}"))?;
@@ -614,9 +860,8 @@ impl HelperState {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
-        let upstream = dns_upstream();
         let thread = std::thread::spawn(move || run_dns_relay(sock, upstream, stop2));
-        self.gateway = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string() });
+        self.gateway = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string(), upstream });
         Ok(self.gateway_json())
     }
 
@@ -630,9 +875,10 @@ impl HelperState {
         Ok(self.gateway_json())
     }
 
-    fn stop(&mut self) {
-        // TUN 停止即网关停止：先恢复网关（DNS+转发），再停 sing-box 恢复路由
-        let _ = self.gateway_off();
+    fn stop(&mut self) -> Result<(), String> {
+        // TUN 停止即网关停止：先恢复网关（DNS+转发），再停 sing-box 恢复路由。
+        // 网关恢复失败也照常停 sing-box，但把错误带回（不恒报成功掩盖转发残留）。
+        let gw_result = self.gateway_off();
         if let Some(mut c) = self.child.take() {
             terminate_pid(c.id());
             let _ = c.wait();
@@ -641,6 +887,7 @@ impl HelperState {
         for t in self.log_threads.drain(..) {
             let _ = t.join();
         }
+        gw_result.map(|_| ())
     }
 
     fn start(&mut self, cfg: &Value) -> Result<(), String> {
@@ -657,7 +904,8 @@ impl HelperState {
         }
         let bin = singbox_path();
         run_singbox_check(&bin, &cfg_path)?;
-        self.stop();
+        // 重启 TUN 前停旧实例：网关恢复失败不阻断新 TUN 启动（新网关按偏好重开时会再恢复）
+        let _ = self.stop();
         let log_path = dir.join("tun.log");
         // 输出走管道由轮转写入器落盘（8MB 轮转 tun.log.1），长跑不无限增长
         let mut cmd = Command::new(&bin);
@@ -705,7 +953,7 @@ impl HelperState {
                 });
             }
             Err(e) => {
-                self.stop();
+                let _ = self.stop();
                 return Err(format!("看门狗启动失败，已停 TUN: {e}"));
             }
         }
@@ -713,39 +961,118 @@ impl HelperState {
     }
 }
 
+/// macOS 更新结果文件路径（helper 写、守护经 update_result_raw 读）。
+fn update_result_path() -> PathBuf {
+    helper_dir().join("update-result.json")
+}
+
+/// 写 macOS 更新结果（形状与 Windows update-state 同构：state/exitCode/error/at/nonce，原子写）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn write_update_result(state: &str, code: Option<i32>, err: &str, nonce: u64) {
+    let _ = atomic_write_json(&update_result_path(), &update_state_json(state, code, err, nonce, epoch_secs()));
+    // 守护以普通用户读结果文件：helper 目录在 /var/root 下，/var/root 默认 750
+    // root:wheel，普通用户连目录都穿越不了，结果文件 644 也读不到。root 侧在此
+    // 放行穿越：结果文件 644、helper 目录 755、/var/root 只补 others 执行位
+    // （751：可按已知路径穿越、不可列目录，目录内其他文件仍受各自权限保护）。
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(update_result_path(), std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::set_permissions(helper_dir(), std::fs::Permissions::from_mode(0o755));
+        if helper_dir() == Path::new("/var/root/hapfq-helper") {
+            if let Ok(meta) = std::fs::metadata("/var/root") {
+                let mode = meta.permissions().mode();
+                if mode & 0o001 == 0 {
+                    let _ = std::fs::set_permissions("/var/root", std::fs::Permissions::from_mode(mode | 0o001));
+                }
+            }
+        }
+    }
+}
+
+/// 读日志尾巴摘要（更新失败时带进结果文件，守护可直接展示给用户）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn log_tail_summary(path: &Path, max_chars: usize) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let tail: String = text.chars().rev().take(max_chars).collect::<String>().chars().rev().collect();
+    tail.trim().replace(['\n', '\r'], " ")
+}
+
 /// macOS 本体在线更新：以 root 运行系统 installer 安装守护已下载校验好的 .pkg。
-/// 路径先过 validate_installer_path（只接受数据目录 updates/ 下的 .pkg，防路径注入）。
+/// 路径先过 validate_installer_path（只接受数据目录 updates/ 下的 .pkg，防路径注入），
+/// 再过特权侧校验（M3：属主 + GitHub digest，见 verify_release_digest）。
 /// installer 以忽略 SIGTERM 的方式脱离启动：postinstall 会 bootout 本 helper，
 /// 若 installer 随 helper 一起被终止，安装会半途而废。日志写 helper 目录 update.log；
-/// 安装结果由守护/页面探活新守护版本判定，这里只负责把 installer 拉起来。
+/// 结果写 update-result.json：先 running（含 nonce），installer 退出后 done/failed
+/// （含 exitCode 与日志尾巴摘要）。结果由 sh 包装与 wait 线程双写：postinstall
+/// bootout helper 后 wait 线程随进程消失，sh 包装（忽略 TERM）仍能落终态。
 #[cfg_attr(target_os = "windows", allow(dead_code))]
-fn run_pkg_installer(pkg: &str) -> Result<(), String> {
+fn run_pkg_installer(pkg: &str, asset_name: &str, target_version: &str, nonce: u64) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = pkg;
+        let _ = (pkg, asset_name, target_version, nonce);
         Err("当前系统不支持经 helper 安装（仅 macOS）".into())
     }
     #[cfg(target_os = "macos")]
     {
         let override_dir = std::env::var("HAPFQ_UPDATE_DIR").ok().map(PathBuf::from);
         let canon = hapfq_core::selfupdate::validate_installer_path(std::path::Path::new(pkg), "pkg", override_dir.as_deref())?;
-        let log_path = helper_dir().join("update.log");
         let _ = std::fs::create_dir_all(helper_dir());
+        write_update_result("running", None, "", nonce);
+        // M3 属主校验：pkg uid 须为控制台用户或 root（同 uid 恶意进程塞的包过不了这关：
+        // 包由守护以控制台用户身份下载落盘，属主必然是控制台用户）
+        {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&canon).map(|m| m.uid()).unwrap_or(u32::MAX);
+            if !pkg_uid_allowed(uid, console_uid()) {
+                let msg = format!("安装包属主校验失败：pkg 属主 uid={uid} 不是控制台用户（{:?}）也不是 root，已拒绝安装", console_uid());
+                append_helper_log(&msg);
+                write_update_result("failed", None, &msg, nonce);
+                return Err(msg);
+            }
+        }
+        // M3 GitHub digest 校验：API 可达且不符拒绝；不可达记日志凭属主校验放行
+        if let Err(e) = verify_release_digest(&canon, asset_name, target_version) {
+            append_helper_log(&e);
+            write_update_result("failed", None, &e, nonce);
+            return Err(e);
+        }
+        let log_path = helper_dir().join("update.log");
+        let result_path = update_result_path();
         // sh 单引号转义：' -> '\''
-        let pkg_s = canon.display().to_string().replace('\'', "'\\''");
-        let log_s = log_path.display().to_string().replace('\'', "'\\''");
-        let script = format!("trap '' TERM; exec /usr/sbin/installer -pkg '{pkg_s}' -target / >>'{log_s}' 2>&1");
+        let esc = |p: &Path| p.display().to_string().replace('\'', "'\\''");
+        let pkg_s = esc(&canon);
+        let log_s = esc(&log_path);
+        let result_s = esc(&result_path);
+        // sh 包装：跑 installer、按退出码写结果文件（tmp+mv 原子替换，尾巴摘要去引号/换行防 JSON 破损）
+        let script = format!(
+            "trap '' TERM; /usr/sbin/installer -pkg '{pkg_s}' -target / >>'{log_s}' 2>&1; rc=$?; \
+             tail=$(tail -c 400 '{log_s}' 2>/dev/null | tr '\\n\\r\\t\"\\\\' '     ' | cut -c1-400); \
+             if [ $rc -eq 0 ]; then st=done; err=''; else st=failed; err=$tail; fi; \
+             printf '{{\"state\":\"%s\",\"exitCode\":%s,\"error\":\"%s\",\"at\":%s,\"nonce\":{nonce}}}' \"$st\" \"$rc\" \"$err\" \"$(date +%s)\" > '{result_s}.tmp' && mv '{result_s}.tmp' '{result_s}'"
+        );
         let mut installer = Command::new("/bin/sh")
             .args(["-c", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动 installer 失败: {e}"))?;
-        // wait 线程回收：helper 存活期间 installer 结束不留僵尸
-        // （helper 被 postinstall bootout 时 installer 已忽略 TERM 脱离，照常跑完）
+            .map_err(|e| {
+                let msg = format!("启动 installer 失败: {e}");
+                write_update_result("failed", None, &msg, nonce);
+                msg
+            })?;
+        // wait 线程：helper 存活期间 installer 结束不留僵尸，并写终态（与 sh 包装双写同终态）
         std::thread::spawn(move || {
-            let _ = installer.wait();
+            match installer.wait() {
+                Ok(status) if status.success() => write_update_result("done", status.code(), "", nonce),
+                Ok(status) => {
+                    let tail = log_tail_summary(&log_path, 400);
+                    let msg = if tail.is_empty() { format!("installer 退出码 {:?}", status.code()) } else { tail };
+                    write_update_result("failed", status.code(), &msg, nonce);
+                }
+                Err(e) => write_update_result("failed", None, &format!("等待 installer 结束失败: {e}"), nonce),
+            }
         });
         Ok(())
     }
@@ -762,18 +1089,20 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
             },
             None => json!({"ok": false, "error": "缺少 config"}),
         },
-        Some("stop") => {
-            st.stop();
-            json!({"ok": true, "running": false})
-        }
+        Some("stop") => match st.stop() {
+            Ok(()) => json!({"ok": true, "running": false}),
+            // 网关恢复失败（如 IP 转发关不掉）如实回报，不恒报成功
+            Err(e) => json!({"ok": false, "running": st.running(), "error": e}),
+        },
         Some("gateway") => {
             let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             if on {
                 let lan_ip = req.get("lanIp").and_then(|v| v.as_str()).unwrap_or("");
+                let upstream = req.get("dnsUpstream").and_then(|v| v.as_str()).unwrap_or("");
                 #[cfg(target_os = "windows")]
-                let _ = lan_ip; // Windows 网关走计划任务通道，不用 lan_ip
+                let _ = (lan_ip, upstream); // Windows 网关走计划任务通道，不用 lan_ip
                 #[cfg(not(target_os = "windows"))]
-                match st.gateway_on(lan_ip) {
+                match st.gateway_on(lan_ip, upstream) {
                     Ok(g) => json!({"ok": true, "gateway": g}),
                     Err(e) => json!({"ok": false, "gateway": st.gateway_json(), "error": e}),
                 }
@@ -788,7 +1117,10 @@ fn handle(state: &Arc<Mutex<HelperState>>, req: &Value) -> Value {
         }
         Some("update") => {
             let pkg = req.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
-            match run_pkg_installer(pkg) {
+            let asset_name = req.get("assetName").and_then(|v| v.as_str()).unwrap_or("");
+            let target_version = req.get("targetVersion").and_then(|v| v.as_str()).unwrap_or("");
+            let nonce = req.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0);
+            match run_pkg_installer(pkg, asset_name, target_version, nonce) {
                 Ok(()) => json!({"ok": true, "started": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
@@ -855,14 +1187,12 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     }
 }
 
-/// 对端是否允许：root 或控制台用户放行；取不到对端 uid 或控制台 uid 时放行
-/// （配置白名单仍兜底，避免异常环境把 TUN 锁死）。
+/// 对端是否允许（fail-closed，判定见 peer_uid_decision）：
+/// 取不到对端 uid 一律拒绝；控制台 uid 取不到时仅 root 放行。
+/// 配置白名单仍是第二道防线，但身份不明时不再放行。
 #[cfg(unix)]
 fn peer_uid_allowed(stream: &UnixStream) -> bool {
-    match (peer_uid(stream), console_uid()) {
-        (Some(peer), Some(console)) => peer == 0 || peer == console,
-        _ => true,
-    }
+    peer_uid_decision(peer_uid(stream), console_uid())
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -937,6 +1267,10 @@ pub fn run_watchdog(singbox_pid: &str, helper_pid: &str) {
         }
         if !pid_alive(helper_pid) {
             if let Ok(pid) = singbox_pid.parse::<u32>() {
+                // Windows 先核镜像路径防 PID 复用误杀（sing-box 已退出、PID 被复用时不清杀）
+                #[cfg(target_os = "windows")]
+                terminate_tun_pid(pid);
+                #[cfg(not(target_os = "windows"))]
                 terminate_pid(pid);
             }
             return;
@@ -1001,7 +1335,19 @@ fn win_read_state_pid() -> Option<u32> {
 
 #[cfg(target_os = "windows")]
 fn win_running() -> bool {
-    win_read_state_pid().map(|pid| pid_alive(&pid.to_string())).unwrap_or(false)
+    // PID 复用防护：状态 PID 活着但镜像不是 TUN sing-box（PID 已被别的进程复用）
+    // 按未运行处理；镜像取不到（权限等）时按存活处理，避免误判停机重复拉起
+    win_read_state_pid()
+        .map(|pid| {
+            if !pid_alive(&pid.to_string()) {
+                return false;
+            }
+            match win_process_image_path(pid) {
+                Some(image) => image_path_matches(&image, &singbox_path().display().to_string()),
+                None => true,
+            }
+        })
+        .unwrap_or(false)
 }
 
 // ---------- Windows 网关：守护写 gateway.json 期望，tun-run（SYSTEM）执行并写 gateway-state.json ----------
@@ -1100,31 +1446,43 @@ fn win_call(req: Value) -> Result<Value, String> {
         Some("gateway") => {
             let on = req.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             let lan_ip = req.get("lanIp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let upstream = req.get("dnsUpstream").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if on && !win_running() {
                 return Err("TUN 未运行：网关模式靠 TUN 分流，先开 TUN 再开网关".into());
             }
             let dir = helper_dir();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(win_gateway_desired_path(), json!({"on": on, "lanIp": lan_ip}).to_string())
+            let trigger_at = epoch_secs();
+            atomic_write_json(&win_gateway_desired_path(), &json!({"on": on, "lanIp": lan_ip, "dnsUpstream": upstream}))
                 .map_err(|e| format!("写网关期望状态失败: {e}"))?;
             if !win_running() {
                 // TUN 没在跑：tun-run 退出时已恢复转发与 DNS，这里只落期望文件
                 return Ok(json!({"ok": true, "gateway": win_gateway_json()}));
             }
-            // 等 tun-run 执行并写回状态（最多 8 秒）
-            for _ in 0..40 {
+            let want_upstream = resolve_dns_upstream(&upstream).map(|u| u.to_string()).unwrap_or_default();
+            // 等 tun-run 执行并写回状态（最多 8 秒）。成功须与本轮期望一致
+            // （lanIp/上游对上才算生效）；error 只认本轮新状态（at 不早于触发时刻，
+            // 给 tun-run 约 1 秒宽限把旧 error 刷掉），关网关恢复失败同样如实回报。
+            for i in 0..40 {
                 let g = win_gateway_json();
                 let active = g.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
-                if on && active && g.get("forwarding").and_then(|v| v.as_bool()) == Some(true) && g.get("dnsRunning").and_then(|v| v.as_bool()) == Some(true) {
+                let err = g.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                let at = g.get("at").and_then(|v| v.as_i64()).unwrap_or(0);
+                let fresh = at == 0 || at >= trigger_at - 1 || i >= 5;
+                if on
+                    && active
+                    && g.get("forwarding").and_then(|v| v.as_bool()) == Some(true)
+                    && g.get("dnsRunning").and_then(|v| v.as_bool()) == Some(true)
+                    && g.get("lanIp").and_then(|v| v.as_str()) == Some(lan_ip.as_str())
+                    && (want_upstream.is_empty() || g.get("dnsUpstream").and_then(|v| v.as_str()) == Some(want_upstream.as_str()))
+                {
                     return Ok(json!({"ok": true, "gateway": g}));
                 }
-                if !on && !active {
+                if !on && !active && err.is_empty() {
                     return Ok(json!({"ok": true, "gateway": g}));
                 }
-                if let Some(err) = g.get("error").and_then(|v| v.as_str()) {
-                    if !err.is_empty() {
-                        return Err(err.to_string());
-                    }
+                if !err.is_empty() && fresh && (!on || !active) {
+                    return Err(err.to_string());
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1156,7 +1514,7 @@ fn win_call(req: Value) -> Result<Value, String> {
                     hapfq_core::no_window(&mut cmd);
                     let _ = cmd.status();
                     if let Some(pid) = win_read_state_pid() {
-                        terminate_pid(pid);
+                        terminate_tun_pid(pid);
                     }
                     for _ in 0..10 {
                         if !win_running() {
@@ -1202,7 +1560,7 @@ fn win_call(req: Value) -> Result<Value, String> {
         Some("stop") => {
             // 网关期望一并关掉：tun-run 退出时恢复转发；守护在 TUN 重新启动后
             // 按偏好重新发 gateway on，不靠残留期望文件擅自恢复
-            let _ = std::fs::write(win_gateway_desired_path(), json!({"on": false, "lanIp": ""}).to_string());
+            let _ = atomic_write_json(&win_gateway_desired_path(), &json!({"on": false, "lanIp": "", "dnsUpstream": ""}));
             // 先写停止标志等 tun-run 自行终止 sing-box 并删状态文件（路由干净恢复），
             // /End 只作等不到干净退出时的兜底：/End 硬杀 tun-run 会让 sing-box 成孤儿占路由
             let _ = std::fs::write(win_stop_flag(), "stop");
@@ -1220,7 +1578,7 @@ fn win_call(req: Value) -> Result<Value, String> {
                 hapfq_core::no_window(&mut cmd);
                 let _ = cmd.status();
                 if let Some(pid) = win_read_state_pid() {
-                    terminate_pid(pid);
+                    terminate_tun_pid(pid);
                 }
                 for _ in 0..10 {
                     if !win_running() {
@@ -1288,7 +1646,7 @@ pub fn run_tun_run() -> anyhow::Result<()> {
     loop {
         if win_stop_flag().exists() {
             // 先恢复网关（DNS+转发），再停 sing-box 恢复路由
-            gateway.restore();
+            let _ = gateway.restore();
             terminate_pid(child.id());
             let _ = child.wait();
             let _ = std::fs::remove_file(win_state_path());
@@ -1297,7 +1655,7 @@ pub fn run_tun_run() -> anyhow::Result<()> {
         gateway.poll();
         match child.try_wait() {
             Ok(Some(status)) => {
-                gateway.restore();
+                let _ = gateway.restore();
                 let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
                 let tail: String = tail.chars().rev().take(400).collect::<String>().chars().rev().collect();
                 let _ = std::fs::remove_file(win_state_path());
@@ -1305,7 +1663,7 @@ pub fn run_tun_run() -> anyhow::Result<()> {
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(300)),
             Err(e) => {
-                gateway.restore();
+                let _ = gateway.restore();
                 return fail(format!("sing-box 状态检查失败: {e}"));
             }
         }
@@ -1320,6 +1678,8 @@ pub fn run_tun_run() -> anyhow::Result<()> {
 struct WinGateway {
     active: bool,
     lan_ip: String,
+    /// 当前 DNS 中继上游（期望上游变化时重建中继，与 lan_ip 变化同路）
+    upstream: Option<SocketAddr>,
     dns: Option<GatewayRuntime>,
     /// 本次开启时由我们从 disabled 改成 enabled 的接口 idx（恢复时只关这些）
     enabled_idx: Vec<u32>,
@@ -1334,26 +1694,32 @@ impl WinGateway {
     fn write_state(&self) {
         let v = json!({
             "active": self.active,
-            "forwarding": if self.active { win_forwarding_readback() } else { Some(false) },
+            // 转发如实读回（恢复失败时仍为 true，不假装已关）
+            "forwarding": win_forwarding_readback(),
             "dnsRunning": self.dns.as_ref().map(|d| d.dns_running()).unwrap_or(false),
             "lanIp": if self.lan_ip.is_empty() { Value::Null } else { json!(self.lan_ip) },
+            "dnsUpstream": self.upstream.map(|u| u.to_string()),
             "error": self.error,
+            // at 供守护区分本轮状态与旧残留（写期望后只认新状态）
+            "at": epoch_secs(),
         });
-        let _ = std::fs::write(win_gateway_state_path(), v.to_string());
+        let _ = atomic_write_json(&win_gateway_state_path(), &v);
     }
 
-    fn desired() -> (bool, String) {
-        let Ok(text) = std::fs::read_to_string(win_gateway_desired_path()) else { return (false, String::new()) };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else { return (false, String::new()) };
+    fn desired() -> (bool, String, String) {
+        let Ok(text) = std::fs::read_to_string(win_gateway_desired_path()) else { return (false, String::new(), String::new()) };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { return (false, String::new(), String::new()) };
         (
             v.get("on").and_then(|x| x.as_bool()).unwrap_or(false),
             v.get("lanIp").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            v.get("dnsUpstream").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         )
     }
 
     fn poll(&mut self) {
-        let (on, lan_ip) = Self::desired();
-        if on && (!self.active || self.lan_ip != lan_ip) {
+        let (on, lan_ip, upstream_str) = Self::desired();
+        let want_upstream = resolve_dns_upstream(&upstream_str).ok();
+        if on && (!self.active || self.lan_ip != lan_ip || self.upstream != want_upstream) {
             // 失败退避：5 秒起步、连败翻倍、上限 60 秒（成功或期望关闭后清零）
             if let Some(t) = self.last_fail_at {
                 let delay = Duration::from_secs((5u64 << self.fail_streak.min(3)).min(60));
@@ -1361,7 +1727,7 @@ impl WinGateway {
                     return;
                 }
             }
-            self.apply(&lan_ip);
+            self.apply(&lan_ip, &upstream_str);
             if self.active {
                 self.last_fail_at = None;
                 self.fail_streak = 0;
@@ -1369,16 +1735,41 @@ impl WinGateway {
                 self.last_fail_at = Some(std::time::Instant::now());
                 self.fail_streak = self.fail_streak.saturating_add(1);
             }
-        } else if !on && self.active {
-            self.restore();
-            self.last_fail_at = None;
-            self.fail_streak = 0;
+        } else if !on && (self.active || !self.enabled_idx.is_empty() || !self.error.is_empty()) {
+            // 恢复失败退避同上：恢复不成功时不每 300ms 高频跑 netsh
+            if let Some(t) = self.last_fail_at {
+                let delay = Duration::from_secs((5u64 << self.fail_streak.min(3)).min(60));
+                if t.elapsed() < delay {
+                    return;
+                }
+            }
+            match self.restore() {
+                Ok(()) => {
+                    // 恢复成功清掉旧错误（restore 本身不清除，apply 回滚路径要保留原错误）
+                    self.error.clear();
+                    self.write_state();
+                    self.last_fail_at = None;
+                    self.fail_streak = 0;
+                }
+                Err(_) => {
+                    self.last_fail_at = Some(std::time::Instant::now());
+                    self.fail_streak = self.fail_streak.saturating_add(1);
+                }
+            }
         }
     }
 
-    fn apply(&mut self, lan_ip: &str) {
-        self.restore();
+    fn apply(&mut self, lan_ip: &str, upstream_str: &str) {
+        let _ = self.restore();
         self.error.clear();
+        let upstream = match resolve_dns_upstream(upstream_str) {
+            Ok(u) => u,
+            Err(e) => {
+                self.error = e;
+                self.write_state();
+                return;
+            }
+        };
         let ip: Ipv4Addr = match lan_ip.parse() {
             Ok(ip) => ip,
             Err(_) => {
@@ -1422,14 +1813,14 @@ impl WinGateway {
                 Ok(o) => {
                     self.error = format!("接口 {name} 开转发失败: {}", String::from_utf8_lossy(&o.stdout).trim());
                     self.enabled_idx = enabled_idx;
-                    self.restore();
+                    let _ = self.restore();
                     self.write_state();
                     return;
                 }
                 Err(e) => {
                     self.error = format!("接口 {name} 开转发失败: {e}");
                     self.enabled_idx = enabled_idx;
-                    self.restore();
+                    let _ = self.restore();
                     self.write_state();
                     return;
                 }
@@ -1438,7 +1829,7 @@ impl WinGateway {
         if win_forwarding_readback() != Some(true) {
             self.error = "IP 转发开启后读回仍为关（netsh 未生效）".into();
             self.enabled_idx = enabled_idx;
-            self.restore();
+            let _ = self.restore();
             self.write_state();
             return;
         }
@@ -1448,36 +1839,68 @@ impl WinGateway {
             Err(e) => {
                 self.error = format!("DNS 转发服务绑定 {lan_ip}:53 失败（{e}）：53 端口可能被其他服务占用，已回滚 IP 转发");
                 self.enabled_idx = enabled_idx;
-                self.restore();
+                let _ = self.restore();
                 self.write_state();
                 return;
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = Arc::clone(&stop);
-        let upstream = dns_upstream();
         let thread = std::thread::spawn(move || run_dns_relay(sock, upstream, stop2));
-        self.dns = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string() });
+        self.dns = Some(GatewayRuntime { dns_stop: stop, dns_thread: Some(thread), lan_ip: lan_ip.to_string(), upstream });
         self.enabled_idx = enabled_idx;
         self.lan_ip = lan_ip.to_string();
+        self.upstream = Some(upstream);
         self.active = true;
         self.write_state();
     }
 
-    /// 恢复：先停 DNS 再关自己开过的接口转发（GATEWAY_STOP_ORDER）
-    fn restore(&mut self) {
+    /// 恢复：先停 DNS 再关自己开过的接口转发（GATEWAY_STOP_ORDER），关后逐接口读回验证。
+    /// 自己开过的接口读回仍为转发开 → error 记入网关状态并返回 Err（不假装恢复成功）；
+    /// 开网关前已是 enabled 的接口不在记账内，其转发保持开启不算恢复失败。
+    /// 成功时不清除已有 error（apply 回滚路径靠它保留原失败原因，poll 关网关路径另行清除）。
+    fn restore(&mut self) -> Result<(), String> {
         if let Some(mut d) = self.dns.take() {
             d.stop_dns();
         }
-        for idx in self.enabled_idx.drain(..) {
+        let ours: Vec<u32> = self.enabled_idx.drain(..).collect();
+        for idx in &ours {
             let mut cmd = Command::new("netsh");
             cmd.args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=disabled"]);
             hapfq_core::no_window(&mut cmd);
             let _ = cmd.output();
         }
+        // 读回验证：逐个复查自己开过的接口；逐个查不到时以全局读回兜底判定
+        let mut still_on: Vec<u32> = Vec::new();
+        let mut unreadable = false;
+        for idx in &ours {
+            let mut cmd = Command::new("netsh");
+            cmd.args(["interface", "ipv4", "show", "interface", &idx.to_string()]);
+            hapfq_core::no_window(&mut cmd);
+            let cur = cmd.output().ok().and_then(|o| parse_netsh_forwarding(&String::from_utf8_lossy(&o.stdout)));
+            match cur {
+                Some(true) => still_on.push(*idx),
+                Some(false) => {}
+                None => unreadable = true,
+            }
+        }
         self.active = false;
         self.lan_ip.clear();
+        self.upstream = None;
+        if !still_on.is_empty() || (unreadable && !ours.is_empty() && win_forwarding_readback() == Some(true)) {
+            // 未关掉的接口留账，poll 退避后重试恢复
+            self.enabled_idx = if still_on.is_empty() { ours } else { still_on.clone() };
+            let detail = if still_on.is_empty() {
+                "IP 转发恢复后读回仍为开（接口状态无法逐个确认）".to_string()
+            } else {
+                format!("IP 转发恢复后读回仍为开（接口 {:?} 未关掉）", still_on)
+            };
+            self.error = if self.error.is_empty() { detail } else { format!("{}；{detail}", self.error) };
+            self.write_state();
+            return Err(self.error.clone());
+        }
         self.write_state();
+        Ok(())
     }
 }
 
@@ -1518,9 +1941,18 @@ fn win_update_state_path() -> PathBuf {
 }
 
 /// 读更新任务状态原文（守护安装期轮询用）：文件缺失/读失败返回 None。
-#[cfg(target_os = "windows")]
+/// 非 Windows 平台恒 None（守护的接管等待按通道分派，WinTask 分支在
+/// 非 Windows 上不可达但需可编译）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn win_update_state_raw() -> Option<String> {
-    std::fs::read_to_string(win_update_state_path()).ok()
+    #[cfg(target_os = "windows")]
+    {
+        std::fs::read_to_string(win_update_state_path()).ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// 更新任务通道是否可用（标记文件存在 = 任务已由安装脚本建好）
@@ -1529,10 +1961,90 @@ pub fn win_update_task_ready() -> bool {
     helper_dir().join("update-task.txt").exists()
 }
 
+/// Windows：取文件属主 SID 字符串（GetNamedSecurityInfoW + ConvertSidToStringSidW）。
+#[cfg(target_os = "windows")]
+fn win_owner_sid_string(path: &Path) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut *mut std::ffi::c_void,
+            group: *mut *mut std::ffi::c_void,
+            dacl: *mut *mut std::ffi::c_void,
+            sacl: *mut *mut std::ffi::c_void,
+            sd: *mut *mut std::ffi::c_void,
+        ) -> u32;
+        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, out: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut owner: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 || owner.is_null() {
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+            return Err(format!("读取属主失败（GetNamedSecurityInfoW 错误码 {rc}）: {}", path.display()));
+        }
+        let mut sid_str: *mut u16 = std::ptr::null_mut();
+        let ok = ConvertSidToStringSidW(owner, &mut sid_str);
+        let result = if ok != 0 && !sid_str.is_null() {
+            let mut len = 0usize;
+            while *sid_str.add(len) != 0 {
+                len += 1;
+            }
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, len)))
+        } else {
+            Err(format!("属主 SID 转换失败: {}", path.display()))
+        };
+        if !sid_str.is_null() {
+            LocalFree(sid_str as *mut std::ffi::c_void);
+        }
+        LocalFree(sd);
+        result
+    }
+}
+
+/// Windows M3 属主校验：setup 文件、更新请求文件、数据目录（setup 祖父 .hapfq）
+/// 三者属主 SID 必须一致（包与请求都由守护以同一用户身份落盘，不一致即有人塞包）。
+#[cfg(target_os = "windows")]
+fn win_check_setup_owner(canon: &Path) -> Result<(), String> {
+    let setup_sid = win_owner_sid_string(canon)?;
+    let request_sid = win_owner_sid_string(&win_update_request_path())?;
+    let data_dir = canon.parent().and_then(|p| p.parent()).ok_or("安装包路径无数据目录")?;
+    let data_sid = win_owner_sid_string(data_dir)?;
+    if setup_sid == request_sid && setup_sid == data_sid {
+        Ok(())
+    } else {
+        Err(format!(
+            "安装包属主校验失败：setup 属主 {setup_sid}、更新请求属主 {request_sid}、数据目录属主 {data_sid} 不一致，已拒绝安装"
+        ))
+    }
+}
+
 /// 守护侧触发在线更新：写请求文件 + schtasks /Run（普通用户靠任务 SD 的 AU GRGX 可运行）
 #[cfg(target_os = "windows")]
-pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), String> {
-    std::fs::write(win_update_request_path(), json!({"setup": setup, "targetVersion": target_version, "at": 0}).to_string())
+pub fn win_request_update(setup: &str, target_version: &str, nonce: u64, ui_port: u16, asset_name: &str) -> Result<(), String> {
+    atomic_write_json(&win_update_request_path(), &update_request_json(setup, target_version, nonce, ui_port, asset_name, epoch_secs()))
         .map_err(|e| format!("写更新请求失败: {e}"))?;
     let mut cmd = Command::new("schtasks");
     cmd.args(["/Run", "/TN", UPDATE_TASK]);
@@ -1551,7 +2063,7 @@ pub fn win_request_update(setup: &str, target_version: &str) -> Result<(), Strin
 /// 只查 TCP 监听会误判：旧守护没被杀掉、或错身份（SYSTEM）守护占着端口，
 /// 端口都通但跑的不是新守护（2026-12-17 审计）。版本以安装目录 VERSION 文件为准。
 #[cfg(target_os = "windows")]
-fn daemon_ready() -> bool {
+fn daemon_ready(port: u16) -> bool {
     use std::io::{Read, Write};
     let want = std::env::current_exe()
         .ok()
@@ -1559,14 +2071,18 @@ fn daemon_ready() -> bool {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", hapfq_core::state::read_ui_port()).parse().unwrap();
+    // 探活 host：HAPFQ_ADDR 指定具体 IP 时连该 IP（守护可能绑局域网口），通配/缺失回环
+    let host = probe_host_from_env(std::env::var("HAPFQ_ADDR").ok().as_deref());
+    let ip: std::net::IpAddr = host.parse().unwrap_or_else(|_| std::net::IpAddr::from([127, 0, 0, 1]));
+    let addr = std::net::SocketAddr::new(ip, port);
     let mut stream = match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) {
         Ok(s) => s,
         Err(_) => return false,
     };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+    let host_header = if ip.is_ipv6() { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     if stream
-        .write_all(b"GET /api/version HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET /api/version HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n").as_bytes())
         .is_err()
     {
         return false;
@@ -1581,12 +2097,12 @@ fn daemon_ready() -> bool {
     body.contains(&format!("\"version\":\"{want}\"")) || body.contains(&format!("\"version\": \"{want}\""))
 }
 
-/// 等守护以新版本就绪
+/// 等守护以新版本就绪（探活口由更新请求的 uiPort 决定）
 #[cfg(target_os = "windows")]
-fn wait_daemon_ready(secs: u64) -> bool {
+fn wait_daemon_ready(secs: u64, port: u16) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
-        if daemon_ready() {
+        if daemon_ready(port) {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -1622,24 +2138,26 @@ fn relaunch_daemon() {
     }
 }
 
-/// update-run 主体（SYSTEM 运行）：读请求、校验路径、静默运行 setup.exe、写状态。
+/// 写 Windows 更新状态（原子写；at=写入时刻，守护只认本轮 nonce 且触发之后的状态）。
+#[cfg(target_os = "windows")]
+fn write_update_state(state: &str, code: Option<i32>, err: &str, nonce: u64) {
+    let _ = atomic_write_json(&win_update_state_path(), &update_state_json(state, code, err, nonce, epoch_secs()));
+}
+
+/// update-run 主体（SYSTEM 运行）：读请求、校验路径与特权校验（M3）、静默运行 setup.exe、写状态。
 /// setup.exe 的 PrepareToInstall 会杀掉守护与核心并覆盖安装，装完由安装器拉起新守护。
 #[cfg(target_os = "windows")]
 pub fn run_update_run() -> anyhow::Result<()> {
-    let write_state = |state: &str, code: Option<i32>, err: &str| {
-        // at=写入时刻（epoch 秒）：守护只认触发之后的状态，防旧状态残留误判
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let _ = std::fs::write(win_update_state_path(), json!({"state": state, "exitCode": code, "error": err, "at": at}).to_string());
-    };
     // 先写 running 再读请求：任务只要真启动就留痕，守护能区分「任务没启动」
     // 与「任务启动后早期失败」；读/解析请求的失败也写 failed 带原因，不静默退出
     // （2026-12-20 事故：setup 从未运行且状态文件无痕，子因无从判定）。
-    write_state("running", None, "");
+    // 请求读到前 nonce 未知先写 0，读到后全程带本轮 nonce。
+    write_update_state("running", None, "", 0);
     let text = match std::fs::read_to_string(win_update_request_path()) {
         Ok(t) => t,
         Err(e) => {
             let msg = format!("读更新请求失败: {e}");
-            write_state("failed", None, &msg);
+            write_update_state("failed", None, &msg, 0);
             return Err(anyhow::anyhow!(msg));
         }
     };
@@ -1647,40 +2165,96 @@ pub fn run_update_run() -> anyhow::Result<()> {
         Ok(v) => v,
         Err(e) => {
             let msg = format!("更新请求解析失败: {e}");
-            write_state("failed", None, &msg);
+            write_update_state("failed", None, &msg, 0);
             return Err(anyhow::anyhow!(msg));
         }
     };
+    let nonce = req.get("nonce").and_then(|v| v.as_u64()).unwrap_or(0);
+    let ui_port = req
+        .get("uiPort")
+        .and_then(|v| v.as_u64())
+        .filter(|p| (1..=65535).contains(p))
+        .map(|p| p as u16)
+        .unwrap_or_else(hapfq_core::state::read_ui_port);
+    let asset_name = req.get("assetName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let target_version = req.get("targetVersion").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    write_update_state("running", None, "", nonce);
     let setup = req.get("setup").and_then(|v| v.as_str()).unwrap_or("");
     let override_dir = std::env::var("HAPFQ_UPDATE_DIR").ok().map(PathBuf::from);
     let canon = match hapfq_core::selfupdate::validate_installer_path(std::path::Path::new(setup), "exe", override_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            write_state("failed", None, &e);
+            write_update_state("failed", None, &e, nonce);
             return Err(anyhow::anyhow!(e));
         }
     };
+    // M3 特权侧校验：属主三方一致 + GitHub digest（API 可达且不符拒绝；不可达记日志放行）。
+    // 校验失败时 setup 尚未运行、守护仍在，不拉守护（拉了反而可能重复）。
+    if let Err(e) = win_check_setup_owner(&canon) {
+        append_helper_log(&e);
+        write_update_state("failed", None, &e, nonce);
+        return Err(anyhow::anyhow!(e));
+    }
+    if let Err(e) = verify_release_digest(&canon, &asset_name, &target_version) {
+        append_helper_log(&e);
+        write_update_state("failed", None, &e, nonce);
+        return Err(anyhow::anyhow!(e));
+    }
     let log_path = helper_dir().join("update-install.log");
-    let status = Command::new(&canon)
+    // 上一轮安装日志留底：新一轮 setup 的 /LOG 会覆盖，先改名 .prev 保住失败证据链
+    if log_path.exists() {
+        let prev = helper_dir().join("update-install.log.prev");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(&log_path, &prev);
+    }
+    let mut child = match Command::new(&canon)
         .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
         .arg(format!("/LOG={}", log_path.display()))
-        .status();
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("运行 setup.exe 失败: {e}");
+            write_update_state("failed", None, &msg, nonce);
+            return Err(anyhow::anyhow!(msg));
+        }
+    };
+    // 心跳：setup 运行期间每 10 秒刷新 running 的 at，守护据此区分「安装中」与「任务卡死」
+    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let heartbeat = {
+        let stop = Arc::clone(&heartbeat_stop);
+        std::thread::spawn(move || {
+            let mut waited = Duration::ZERO;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                waited += Duration::from_millis(100);
+                if waited >= Duration::from_secs(10) && !stop.load(Ordering::Relaxed) {
+                    write_update_state("running", None, "", nonce);
+                    waited = Duration::ZERO;
+                }
+            }
+        })
+    };
+    let status = child.wait();
+    heartbeat_stop.store(true, Ordering::Relaxed);
+    let _ = heartbeat.join();
     match status {
         Ok(s) if s.success() => {
-            // 装完必须确认新守护真的在监听：安装器 [Run] 拉起守护若失败，
+            // 装完必须确认新守护真的在监听：安装器 [Code] 拉起守护若失败，
             // 页面会一直连不上且无人兜底（2026-12-17 真机：安装中断后守护未起）。
-            // 60 秒内没监听就经 run-hidden.vbs 再拉一次并复查，仍不行如实写 failed。
-            if wait_daemon_ready(60) {
-                write_state("done", s.code(), "");
+            // 60 秒内没监听就补拉一次并复查，仍不行如实写 failed（文案带实际探活口）。
+            if wait_daemon_ready(60, ui_port) {
+                write_update_state("done", s.code(), "", nonce);
                 return Ok(());
             }
             relaunch_daemon();
-            if wait_daemon_ready(30) {
-                write_state("done", s.code(), "安装器未拉起守护，已由更新任务补拉");
+            if wait_daemon_ready(30, ui_port) {
+                write_update_state("done", s.code(), "安装器未拉起守护，已由更新任务补拉", nonce);
                 return Ok(());
             }
-            let e = format!("setup.exe 已完成但新守护未在 90 秒内以新版本应答页面口 {}：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue", hapfq_core::state::read_ui_port());
-            write_state("failed", s.code(), &e);
+            let probe_host = probe_host_from_env(std::env::var("HAPFQ_ADDR").ok().as_deref());
+            let e = format!("setup.exe 已完成但新守护未在 90 秒内以新版本应答探活地址 {probe_host}:{ui_port}：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue");
+            write_update_state("failed", s.code(), &e, nonce);
             Err(anyhow::anyhow!(e))
         }
         Ok(s) => {
@@ -1688,12 +2262,12 @@ pub fn run_update_run() -> anyhow::Result<()> {
             // 不让用户停在页面连不上的状态
             relaunch_daemon();
             let e = format!("setup.exe 退出码 {:?}", s.code());
-            write_state("failed", s.code(), &e);
+            write_update_state("failed", s.code(), &e, nonce);
             Err(anyhow::anyhow!(e))
         }
         Err(e) => {
-            let msg = format!("运行 setup.exe 失败: {e}");
-            write_state("failed", None, &msg);
+            let msg = format!("等待 setup.exe 结束失败: {e}");
+            write_update_state("failed", None, &msg, nonce);
             Err(anyhow::anyhow!(msg))
         }
     }
@@ -1724,9 +2298,10 @@ pub fn status_full() -> Option<Value> {
     call(json!({"cmd": "status"})).ok()
 }
 
-/// 网关开关：返回 helper 读回的 gateway 对象（active/forwarding/dnsRunning/lanIp）
-pub fn gateway(on: bool, lan_ip: &str) -> Result<Value, String> {
-    let v = call(json!({"cmd": "gateway", "on": on, "lanIp": lan_ip}))?;
+/// 网关开关：返回 helper 读回的 gateway 对象（active/forwarding/dnsRunning/lanIp/dnsUpstream）。
+/// dns_upstream 为空时 helper 侧用环境回退（HAPFQ_GATEWAY_DNS_UPSTREAM 或 223.5.5.5）。
+pub fn gateway(on: bool, lan_ip: &str, dns_upstream: &str) -> Result<Value, String> {
+    let v = call(json!({"cmd": "gateway", "on": on, "lanIp": lan_ip, "dnsUpstream": dns_upstream}))?;
     if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
         Ok(v.get("gateway").cloned().unwrap_or_else(|| json!({"active": false})))
     } else {
@@ -1766,15 +2341,22 @@ pub fn caps() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// macOS 在线更新：请 helper 以 root 运行 installer 安装已下载校验好的 .pkg
+/// macOS 在线更新：请 helper 以 root 运行 installer 安装已下载校验好的 .pkg。
+/// asset_name/target_version 供 helper 特权侧复核 GitHub digest，nonce 区分本轮结果。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn update(pkg: &str) -> Result<(), String> {
-    let v = call(json!({"cmd": "update", "pkg": pkg}))?;
+pub fn update(pkg: &str, asset_name: &str, target_version: &str, nonce: u64) -> Result<(), String> {
+    let v = call(json!({"cmd": "update", "pkg": pkg, "assetName": asset_name, "targetVersion": target_version, "nonce": nonce}))?;
     if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
         Ok(())
     } else {
         Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("在线安装启动失败").to_string())
     }
+}
+
+/// 读 macOS 更新结果原文（helper 写 update-result.json，守护安装期轮询用）：
+/// 文件缺失/读失败返回 None。
+pub fn update_result_raw() -> Option<String> {
+    std::fs::read_to_string(update_result_path()).ok()
 }
 
 #[cfg(test)]
@@ -1910,6 +2492,85 @@ mod tests {
         assert_eq!(parse_netsh_forwarding("转发                        : 已启用"), Some(true));
         assert_eq!(parse_netsh_forwarding("转发                        : 已禁用"), Some(false));
         assert_eq!(parse_netsh_forwarding("MTU : 1500"), None);
+    }
+
+    #[test]
+    fn peer_uid_decision_fail_closed() {
+        // root 与控制台用户放行
+        assert!(peer_uid_decision(Some(0), Some(501)));
+        assert!(peer_uid_decision(Some(501), Some(501)));
+        // 其他用户拒绝
+        assert!(!peer_uid_decision(Some(502), Some(501)));
+        // 控制台 uid 取不到：仅 root 放行
+        assert!(peer_uid_decision(Some(0), None));
+        assert!(!peer_uid_decision(Some(501), None));
+        // 对端 uid 取不到：拒绝（fail-closed，不再放行）
+        assert!(!peer_uid_decision(None, Some(501)));
+        assert!(!peer_uid_decision(None, None));
+    }
+
+    #[test]
+    fn tun_image_path_matching() {
+        // 完整路径：大小写与分隔符等价、\\?\ 前缀忽略
+        assert!(image_path_matches("C:\\ProgramData\\HapFQ\\hapfq-sing-box.exe", "c:/programdata/hapfq/hapfq-sing-box.exe"));
+        assert!(image_path_matches("\\\\?\\C:\\ProgramData\\HapFQ\\hapfq-sing-box.exe", "C:\\ProgramData\\HapFQ\\hapfq-sing-box.exe"));
+        // PID 复用：别的进程镜像不符
+        assert!(!image_path_matches("C:\\Windows\\explorer.exe", "C:\\ProgramData\\HapFQ\\hapfq-sing-box.exe"));
+        assert!(!image_path_matches("C:\\ProgramData\\HapFQ\\sing-box.exe", "C:\\ProgramData\\HapFQ\\hapfq-sing-box.exe"));
+        // 期望为裸文件名时按文件名比对
+        assert!(image_path_matches("C:\\x\\hapfq-sing-box.exe", "hapfq-sing-box.exe"));
+        assert!(!image_path_matches("", "hapfq-sing-box.exe"));
+        assert!(!image_path_matches("C:\\x\\a.exe", ""));
+    }
+
+    #[test]
+    fn pkg_owner_and_upstream_and_probe_host() {
+        assert!(pkg_uid_allowed(0, Some(501)));
+        assert!(pkg_uid_allowed(501, Some(501)));
+        assert!(!pkg_uid_allowed(502, Some(501)));
+        assert!(!pkg_uid_allowed(501, None));
+        // 上游解析：IP 补 53、IP:端口原样、不合法报错、空走回退
+        assert_eq!(resolve_dns_upstream("1.1.1.1").unwrap(), SocketAddr::from(([1, 1, 1, 1], 53)));
+        assert_eq!(resolve_dns_upstream("1.1.1.1:5353").unwrap(), SocketAddr::from(([1, 1, 1, 1], 5353)));
+        assert!(resolve_dns_upstream("not-an-ip").is_err());
+        assert_eq!(resolve_dns_upstream("").unwrap(), dns_upstream());
+        // 探活 host：具体 IP 用之，通配/缺失/不合法回环
+        assert_eq!(probe_host_from_env(Some("192.168.1.5:1949")), "192.168.1.5");
+        assert_eq!(probe_host_from_env(Some("0.0.0.0:1949")), "127.0.0.1");
+        assert_eq!(probe_host_from_env(Some("[::]:1949")), "127.0.0.1");
+        assert_eq!(probe_host_from_env(Some("[::1]:1949")), "::1");
+        assert_eq!(probe_host_from_env(None), "127.0.0.1");
+        assert_eq!(probe_host_from_env(Some("garbage")), "127.0.0.1");
+    }
+
+    #[test]
+    fn update_json_shapes_and_atomic_write() {
+        let req = update_request_json("C:\\x\\setup.exe", "3.0.5", 42, 1949, "HapFQ-3.0.5-windows-x86_64-setup.exe", 1000);
+        assert_eq!(req["setup"], "C:\\x\\setup.exe");
+        assert_eq!(req["targetVersion"], "3.0.5");
+        assert_eq!(req["at"], 1000);
+        assert_eq!(req["nonce"], 42);
+        assert_eq!(req["uiPort"], 1949);
+        assert_eq!(req["assetName"], "HapFQ-3.0.5-windows-x86_64-setup.exe");
+        let st = update_state_json("running", None, "", 42, 1001);
+        assert_eq!(st["state"], "running");
+        assert!(st["exitCode"].is_null());
+        assert_eq!(st["nonce"], 42);
+        // 原子写：落盘可读回、临时文件不残留、覆盖替换生效
+        let dir = std::env::temp_dir().join(format!("hapfq-helper-atomic-{}", std::process::id()));
+        let path = dir.join("update-state.json");
+        atomic_write_json(&path, &st).unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["nonce"], 42);
+        atomic_write_json(&path, &update_state_json("done", Some(0), "", 42, 1002)).unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["state"], "done");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(leftovers.is_empty(), "原子写不得残留临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+        // GitHub API 地址：默认与覆盖、v 前缀去重
+        assert_eq!(github_release_api_url(None, "3.0.5"), "https://api.github.com/repos/dardiao/HapFQ/releases/tags/v3.0.5");
+        assert_eq!(github_release_api_url(Some("http://127.0.0.1:9999/"), "v3.0.5"), "http://127.0.0.1:9999/repos/dardiao/HapFQ/releases/tags/v3.0.5");
     }
 
     #[test]

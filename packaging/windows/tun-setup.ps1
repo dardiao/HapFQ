@@ -8,8 +8,31 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 Copy-Item (Join-Path $app 'sing-box.exe') (Join-Path $dir 'hapfq-sing-box.exe') -Force
 Copy-Item (Join-Path $app 'wintun.dll') (Join-Path $dir 'wintun.dll') -Force
 $version = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim()
-icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
+# ACL 收紧：ProgramData\HapFQ 里有 SYSTEM 任务读的 TUN 配置与更新请求，
+# BUILTIN\Users 可写等于任意本地用户可塞配置/请求。收紧为 SYSTEM/Administrators
+# 完全控制 + 当前交互用户 Modify（守护以交互用户写 tun.json/gateway.json/更新请求）。
+# 交互用户 SID 解析失败时保留原 ACL（Users Modify）并写日志警告，不阻断安装。
+$aclTightened = $false
+try {
+  $interactiveUser = (Get-CimInstance Win32_ComputerSystem).UserName
+  if (-not $interactiveUser) { throw 'no interactive user' }
+  $userSid = (New-Object System.Security.Principal.NTAccount($interactiveUser)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+  icacls $dir /inheritance:r | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls inheritance failed: $LASTEXITCODE" }
+  icacls $dir /remove:g 'BUILTIN\Users' | Out-Null
+  icacls $dir /remove:g 'NT AUTHORITY\Authenticated Users' | Out-Null
+  icacls $dir /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*$userSid:(OI)(CI)M" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls grant failed: $LASTEXITCODE" }
+  $aclTightened = $true
+} catch {
+  $aclWarn = "ACL tighten failed, keeping original ACL: $_"
+  Write-Warning $aclWarn
+  try { Add-Content -Path (Join-Path $dir 'tun-setup.log') -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $aclWarn) -Encoding UTF8 } catch {}
+}
+if (-not $aclTightened) {
+  icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls failed: $LASTEXITCODE" }
+}
 $exeEsc = [System.Security.SecurityElement]::Escape((Join-Path $app 'hapfq.exe'))
 $workEsc = [System.Security.SecurityElement]::Escape($app)
 $xml = @"

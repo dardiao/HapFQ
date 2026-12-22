@@ -1,4 +1,5 @@
 #!/bin/zsh
+# 遗留脚本：日常打包用 build-pkg-local.sh（本脚本只作源码包直装的备用路径保留）
 # HapFQ — Mac (Apple Silicon) 通用部署脚本（不绑定版本，以后不用换）
 # 作用：自动找 Downloads 里最新的 hapfq-*.zip -> 解压 -> 编译 -> 装 Xray -> 装 launchd 自启 -> 健康检查
 # 用法：zsh ~/Downloads/HapFQ/deploy-mac.sh [可选：指定 zip 路径]（zip 放 Downloads 或 Downloads/HapFQ 都能找到）
@@ -7,6 +8,9 @@ set -euo pipefail
 DATA="$HOME/.hapfq"
 XRAY_VER="v26.11.9"
 XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-macos-arm64-v8a.zip"
+# Xray macOS arm64 资产 SHA-256 钉值（与 build-pkg-local.sh 的 XRAY_SHA_MACOS_ARM64 同值，
+# 取自官方 .dgst 实查；下载校验以钉值为判据，.dgst 仅作参考）
+XRAY_SHA256="233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26"
 
 echo "== 1/6 检查架构与 cargo =="
 ARCH="$(uname -m)"
@@ -40,11 +44,22 @@ cargo build --release
 
 echo "== 4/6 Xray 核心 ${XRAY_VER} =="
 mkdir -p "$DATA/bin"
-if [ -x "$DATA/xray" ] && "$DATA/xray" version 2>/dev/null | head -1 | grep -q "26.11.9"; then
+if [ -x "$DATA/xray" ] && "$DATA/xray" version 2>/dev/null | head -1 | grep -q "${XRAY_VER#v}"; then
   echo "Xray 已是 ${XRAY_VER}，跳过下载"
 else
   TMP="$(mktemp -d)"
   curl -fL "$XRAY_URL" -o "$TMP/xray.zip"
+  # 校验：钉值优先作判据，.dgst 仅参考打印（同源同站文件被换时 .dgst 也会被换）
+  curl -fL "${XRAY_URL}.dgst" -o "$TMP/xray.zip.dgst" || echo "（.dgst 参考文件下载失败，忽略，校验以钉值为准）"
+  if [ -f "$TMP/xray.zip.dgst" ]; then
+    echo "xray .dgst 参考: $(grep 'SHA2-256' "$TMP/xray.zip.dgst" || echo '（解析不到）')"
+  fi
+  GOT_SHA=$(shasum -a 256 "$TMP/xray.zip" | awk '{print $1}')
+  echo "xray sha256 $GOT_SHA"
+  if [ "$GOT_SHA" != "$XRAY_SHA256" ]; then
+    echo "Xray SHA-256 校验失败（期望钉值 $XRAY_SHA256），已拒绝解压安装"
+    exit 1
+  fi
   unzip -o "$TMP/xray.zip" xray geoip.dat geosite.dat -d "$DATA" >/dev/null
   chmod +x "$DATA/xray"
   xattr -dr com.apple.quarantine "$DATA/xray" 2>/dev/null || true
@@ -94,8 +109,30 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo "== 6/6 健康检查 =="
 sleep 2
-PORT=1949
-curl -sf "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 || PORT=2017
+# 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+PORT=""
+SET_PORT=""
+if [ -f "$DATA/ui-port.txt" ]; then
+  _p=$(tr -d ' \t\r\n' < "$DATA/ui-port.txt" 2>/dev/null || echo "")
+  case "$_p" in
+    ''|*[!0-9]*|0|??????*) ;;
+    *) SET_PORT="$_p" ;;
+  esac
+fi
+PROBE_PORTS=""
+for _p in $SET_PORT 1949 2017; do
+  case " $PROBE_PORTS " in
+    *" $_p "*) ;;
+    *) PROBE_PORTS="$PROBE_PORTS $_p" ;;
+  esac
+done
+for _p in $PROBE_PORTS; do
+  if curl -sf "http://127.0.0.1:$_p/api/version" >/dev/null 2>&1; then
+    PORT=$_p
+    break
+  fi
+done
+PORT=${PORT:-1949}
 curl -s "http://127.0.0.1:$PORT/api/version" || { echo "服务没起来，看日志: $DATA/daemon.log"; exit 1; }
 echo ""
 echo "部署完成。正在打开 HapFQ 页面 http://127.0.0.1:$PORT （数据在 $DATA，升级不丢；已有安装保持原页面口）。"

@@ -14,6 +14,7 @@
 //! 平台：macOS WKWebView、Windows WebView2（系统运行时，不打包浏览器）。
 //! 窗口创建失败由调用方回退浏览器并写日志，本模块只报 Err。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,10 +27,15 @@ use wry::{WebContext, WebView, WebViewBuilder};
 /// 主线程每 tick 处理的窗口动作
 pub enum WindowTick {
     None,
-    /// 加载页点了「用浏览器打开」：调用方走既有 open_page 路径
+    /// 加载页点了「用浏览器打开」：调用方走既有 open_page 路径，
+    /// 并回 ack(false, "loading-page-browser")（3.0.5 M22④）
     OpenBrowser,
-    /// 页面外链被拦截：调用方用系统浏览器打开该 URL（窗口不被带走）
-    OpenExternal(String),
+    /// 页面外链被拦截：调用方用系统浏览器逐个打开（窗口不被
+    /// 带走）；一 tick 内多条外链全部交付，不再只留最后一个
+    OpenExternal(Vec<String>),
+    /// 窗口显示确认到期（3.0.5 M22④）：守护页已加载完成
+    /// 或窗口可见满 8 秒兜底，调用方回 ack(true)
+    AckShown,
 }
 
 pub struct AppWindow {
@@ -37,7 +43,21 @@ pub struct AppWindow {
     webview: WebView,
     /// WebContext 必须与 WebView 同寿（数据目录在此）
     _context: WebContext,
-    base_url: String,
+    /// 守护地址（共享格）：导航/页面加载回调与探活线程共读；
+    /// 页面改口后窗口内跳新口经探活确认采纳新地址（3.0.5），
+    /// 三处口径同步更新，不再各持一份旧地址
+    base_url: Arc<std::sync::Mutex<String>>,
+    /// 守护页已加载完成（3.0.5 M22④）：页面加载 Finished
+    /// 且 URL 为守护源时置位，ack(true) 时机判定输入
+    page_loaded: Arc<AtomicBool>,
+    /// 待回的窗口显示确认（3.0.5 M22④）：show/raise 后置位，
+    /// tick 按 ack_decision 到期交付 AckShown 后清除
+    ack_pending: bool,
+    /// 本轮确认周期窗口可见起始时刻（8 秒兜底计时）
+    visible_since: Option<std::time::Instant>,
+    /// 待交付的外链队列（3.0.5）：ack 优先交付时外链留队
+    /// 下一 tick 全部交付，不丢不合并
+    pending_externals: VecDeque<String>,
     loaded_real: bool,
     /// 上一 tick 的守护就绪状态：就绪上升沿触发真实页重载（D2）
     was_ready: bool,
@@ -52,8 +72,9 @@ pub struct AppWindow {
     probe_stop: Arc<AtomicBool>,
     /// 导航拦截队列：外链交浏览器、同源新窗请求在本窗口加载
     nav_queue: Arc<std::sync::Mutex<Vec<NavAction>>>,
-    /// 下载 started 阶段捕获的目标路径（macOS 完成回调不带路径）
-    download_started: Arc<std::sync::Mutex<Vec<(String, PathBuf)>>>,
+    /// 下载 started 阶段捕获的目标路径与开始时刻（macOS
+    /// 完成回调不带路径；时刻供归并前过期清理，3.0.5）
+    download_started: Arc<std::sync::Mutex<Vec<(String, PathBuf, u64)>>>,
     /// 下载完成事件队列：tick 里归并路径并 toast 真实落盘位置
     download_events: Arc<std::sync::Mutex<Vec<DownloadEvent>>>,
     /// macOS 应用菜单「退出 HapFQ」项 id（托盘侧据此走退出托盘语义；
@@ -94,6 +115,26 @@ pub struct AppWindow {
 enum NavAction {
     External(String),
     LoadSame(String),
+    /// 回环异端口导航（3.0.5）：可能是守护改口后的新地址，
+    /// tick 探活确认是守护才采纳新口并在窗口内加载，
+    /// 否则按外链交系统浏览器
+    DaemonMove(String),
+}
+
+/// 当前 epoch 毫秒（下载条目时刻用）
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// URL 的 host:port 段（改口采纳时拼新守护地址用）
+fn url_host_port(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://"))?;
+    let hp = rest.split('/').next()?;
+    if hp.is_empty() {
+        None
+    } else {
+        Some(hp.to_string())
+    }
 }
 
 /// 原生下载事件（rc.5）：started 也入队，tick 里喂给页面下载
@@ -179,12 +220,19 @@ fn loading_html() -> String {
 /// 探活线程：持续轮询守护 /api/version 并上报就绪状态（alpha.3 改
 /// 为不退出：守护加载途中死掉时就绪状态落回 false，恢复时主线程
 /// 凭上升沿重载真实页面，不再永久停在 WebKit 错误页）。守护地址
-/// 是回环+实际端口（HAPFQ_TRAY_ADDR 口径）。
-fn spawn_probe(base_url: String, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+/// 是回环+实际端口（HAPFQ_TRAY_ADDR 口径），每轮从共享格现读
+/// （改口采纳后探活自动跟新口）。3.0.5：结果经 ProbeDebounce
+/// 去抖上报——单次失败不落 ready=false，连续 3 次失败才判定
+/// 不可达，瞬时抖动不再触发页面重载。
+fn spawn_probe(base_cell: Arc<std::sync::Mutex<String>>, ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
-        let addr = base_url.trim_start_matches("http://").trim_end_matches('/').to_string();
+        let mut debounce = hapfq_core::tray::ProbeDebounce::new();
         while !stop.load(Ordering::SeqCst) {
-            ready.store(probe_version(&addr), Ordering::SeqCst);
+            let addr = base_cell
+                .lock()
+                .map(|g| g.trim_start_matches("http://").trim_end_matches('/').to_string())
+                .unwrap_or_default();
+            ready.store(debounce.observe(probe_version(&addr)), Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(500));
         }
     });
@@ -341,18 +389,28 @@ impl AppWindow {
         let ipc_flag = browser_requested.clone();
         let clipboard_requested = Arc::new(AtomicBool::new(false));
         let ipc_clip = clipboard_requested.clone();
+        // 守护地址共享格（3.0.5）：导航/页面加载回调与探活
+        // 线程共读，改口采纳后统一更新
+        let base_cell: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new(base_url.to_string()));
+        // 页面加载完成标记（3.0.5 M22④）：Finished 且守护源
+        // 才置位，ack(true) 时机判定输入
+        let page_loaded = Arc::new(AtomicBool::new(false));
+        let pl_flag = page_loaded.clone();
+        let pl_base = base_cell.clone();
         // 导航拦截（alpha.2）：窗口只承载守护页面；外链交系统浏览器，
         // 同源 target=_blank 在本窗口加载——窗口无前进/后退，外链
-        // 带走即困死（判定纯函数见 hapfq_core::tray::webview_nav_decision）
+        // 带走即困死（判定纯函数见 hapfq_core::tray::webview_nav_decision）。
+        // 回环异端口（守护改口候选，3.0.5）入队 DaemonMove，
+        // tick 探活确认后采纳新口在窗口内加载
         let nav_queue: Arc<std::sync::Mutex<Vec<NavAction>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let nav_q = nav_queue.clone();
-        let nav_base = base_url.to_string();
+        let nav_base = base_cell.clone();
         let newwin_q = nav_queue.clone();
-        let newwin_base = base_url.to_string();
+        let newwin_base = base_cell.clone();
         // 下载回调（alpha.3 D5）：started 捕获目标路径（macOS 完成
         // 回调不带路径），completed 只入队，tick 里归并路径后才
         // toast 真实落盘位置——不再静默落盘、完成前抢报成功
-        let download_started: Arc<std::sync::Mutex<Vec<(String, PathBuf)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let download_started: Arc<std::sync::Mutex<Vec<(String, PathBuf, u64)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let download_events: Arc<std::sync::Mutex<Vec<DownloadEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let dl_started = download_started.clone();
         let dl_events = download_events.clone();
@@ -367,9 +425,29 @@ impl AppWindow {
             // 加自定义头，UA 后缀是等价的注入路径。
             .with_user_agent(hapfq_core::tray::APP_WINDOW_USER_AGENT)
             .with_html(loading_html())
+            // 页面加载事件（3.0.5 M22④）：守护源 Finished 才算
+            // 守护页真正显示（ack 时机）；守护源/本地加载页开始
+            // 加载时清标记，重载期间 ack 等新一轮 Finished
+            .with_on_page_load_handler(move |event, url| {
+                let base = pl_base.lock().map(|g| g.clone()).unwrap_or_default();
+                match event {
+                    wry::PageLoadEvent::Finished => {
+                        if hapfq_core::tray::daemon_origin_matches(&url, &base) {
+                            pl_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    wry::PageLoadEvent::Started => {
+                        if hapfq_core::tray::daemon_origin_matches(&url, &base) || url.starts_with("about:") || url.starts_with("data:") {
+                            pl_flag.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+            })
             .with_download_started_handler(move |url, path| {
                 if let Ok(mut v) = dl_started.lock() {
-                    v.push((url.clone(), path.clone()));
+                    let now = epoch_ms_now();
+                    v.push((url.clone(), path.clone(), now));
+                    hapfq_core::tray::prune_download_started(&mut v, now);
                 }
                 if let Ok(mut v) = dl_events_started.lock() {
                     v.push(DownloadEvent::Started { path: path.clone() });
@@ -389,20 +467,32 @@ impl AppWindow {
                 }
             })
             .with_navigation_handler(move |url| {
-                match hapfq_core::tray::webview_nav_decision(&url, &nav_base) {
+                let base = nav_base.lock().map(|g| g.clone()).unwrap_or_default();
+                match hapfq_core::tray::webview_nav_decision(&url, &base) {
                     hapfq_core::tray::NavDecision::Allow => true,
                     hapfq_core::tray::NavDecision::External => {
                         if let Ok(mut q) = nav_q.lock() {
-                            q.push(NavAction::External(url));
+                            if hapfq_core::tray::loopback_daemon_move_candidate(&url, &base) {
+                                q.push(NavAction::DaemonMove(url));
+                            } else {
+                                q.push(NavAction::External(url));
+                            }
                         }
                         false
                     }
                 }
             })
             .with_new_window_req_handler(move |url, _features| {
-                let action = match hapfq_core::tray::webview_nav_decision(&url, &newwin_base) {
+                let base = newwin_base.lock().map(|g| g.clone()).unwrap_or_default();
+                let action = match hapfq_core::tray::webview_nav_decision(&url, &base) {
                     hapfq_core::tray::NavDecision::Allow => NavAction::LoadSame(url),
-                    hapfq_core::tray::NavDecision::External => NavAction::External(url),
+                    hapfq_core::tray::NavDecision::External => {
+                        if hapfq_core::tray::loopback_daemon_move_candidate(&url, &base) {
+                            NavAction::DaemonMove(url)
+                        } else {
+                            NavAction::External(url)
+                        }
+                    }
                 };
                 if let Ok(mut q) = newwin_q.lock() {
                     q.push(action);
@@ -427,12 +517,16 @@ impl AppWindow {
         let quit_id = String::new();
         let daemon_ready = Arc::new(AtomicBool::new(false));
         let probe_stop = Arc::new(AtomicBool::new(false));
-        spawn_probe(base_url.to_string(), daemon_ready.clone(), probe_stop.clone());
+        spawn_probe(base_cell.clone(), daemon_ready.clone(), probe_stop.clone());
         let mut app_window = Self {
             window,
             webview,
             _context: context,
-            base_url: base_url.to_string(),
+            base_url: base_cell,
+            page_loaded,
+            ack_pending: false,
+            visible_since: None,
+            pending_externals: VecDeque::new(),
             loaded_real: false,
             was_ready: false,
             daemon_ready,
@@ -464,7 +558,25 @@ impl AppWindow {
         self.window.id()
     }
 
-    pub fn show(&mut self) {
+    /// 当前守护地址（共享格现读，改口采纳后为新地址）
+    fn base_url(&self) -> String {
+        self.base_url.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// 开启一轮窗口显示确认（3.0.5 M22④）：ack(true) 不再
+    /// 显示当刻立即发，等守护页加载完成或可见满 8 秒由
+    /// tick 交付 AckShown。上一轮确认未交付时保留原可见
+    /// 起始时刻（窗口连续可见，兜底计时不重置）。
+    fn begin_ack_cycle(&mut self) {
+        if !self.ack_pending {
+            self.visible_since = Some(std::time::Instant::now());
+        }
+        self.ack_pending = true;
+    }
+
+    /// 显示窗口并强带前，返回带前是否成功（Windows 前台
+    /// 锁定抢不过时 false，托盘日志 ok= 留痕）。
+    pub fn show(&mut self) -> bool {
         // 最小化窗口先 deminiaturize（alpha.3 D1）：tao set_focus 对
         // miniaturized 窗口跳过激活、set_visible 不保证恢复，黄点
         // 最小化后托盘打开必须显式取消最小化再显示聚焦
@@ -472,20 +584,28 @@ impl AppWindow {
             self.window.set_minimized(false);
         }
         self.window.set_visible(true);
-        self.raise_to_front();
+        let ok = self.raise_to_front();
         self.visible = true;
+        self.begin_ack_cycle();
+        ok
     }
 
     /// 已可见窗口强制带前（3.0.1）：窗口开着但被其他应用埋住
-    /// （或最小化）时，打开页面走此路径——取消最小化后强带前，
-    /// 不得因「已可见」短路。判定见核心纯函数
+    /// （或最小化）时，打开页面走此路径——先 set_visible(true)
+    /// 兜底（窗口可能被系统/其他路径隐藏而 visible 标记未
+    /// 同步，3.0.5），再取消最小化后强带前，不得因「已可见」
+    /// 短路。判定见核心纯函数
     /// hapfq_core::tray::window_open_action（Visible→Raise）。
-    pub fn raise(&mut self) {
+    /// 返回带前是否成功。
+    pub fn raise(&mut self) -> bool {
         if self.window.is_minimized() {
             self.window.set_minimized(false);
         }
-        self.raise_to_front();
+        self.window.set_visible(true);
+        let ok = self.raise_to_front();
         self.visible = true;
+        self.begin_ack_cycle();
+        ok
     }
 
     /// 强带前（3.0.1）：show 与 raise 共用。macOS：进程全程
@@ -500,8 +620,10 @@ impl AppWindow {
     /// accessory（原始值 1）防任何路径把策略切回 Regular。
     /// Windows：AttachThreadInput 兜底 SetForegroundWindow
     /// （同路径核对：tao set_focus 对已被埋住的窗口同样不
-    /// 保证抢前台）。
-    fn raise_to_front(&mut self) {
+    /// 保证抢前台）。返回是否真正抢到前台（3.0.5：Windows
+    /// 以 GetForegroundWindow 核对，失败闪任务栏；macOS
+    /// orderFrontRegardless 无前台锁定问题，恒 true）。
+    fn raise_to_front(&mut self) -> bool {
         #[cfg(target_os = "macos")]
         {
             use tao::platform::macos::WindowExtMacOS;
@@ -517,14 +639,22 @@ impl AppWindow {
             }
         }
         #[cfg(target_os = "windows")]
-        raise_foreground_windows(&self.window);
+        let ok = raise_foreground_windows(&self.window);
+        #[cfg(not(target_os = "windows"))]
+        let ok = true;
         self.window.set_focus();
         let _ = self.webview.focus();
+        ok
     }
 
     pub fn hide(&mut self) {
         self.window.set_visible(false);
         self.visible = false;
+        // 隐藏后本轮显示确认作废（3.0.5）：窗口已不在屏上，
+        // 不再补发 ack(true)；浏览器模式切换的 ack(false)
+        // 由托盘侧动作执行路径另行回
+        self.ack_pending = false;
+        self.visible_since = None;
     }
 
     /// 当前是否可见（3.0.0-rc.4）：托盘显隐决策的窗口状态输入
@@ -578,7 +708,10 @@ impl AppWindow {
     /// 覆盖：最小化时合并直接返回现值）。
     fn refresh_geometry(&mut self) {
         let minimized = self.window.is_minimized();
-        let maximized = self.window.is_maximized();
+        // 全屏按最大化同路处理（3.0.5）：macOS 全屏矩形是
+        // 整屏尺寸，tao is_maximized 不报全屏，不拦截会把
+        // 全屏矩形写成正常矩形、退出全屏后窗口尺寸记忆被污染
+        let maximized = self.window.is_maximized() || macos_window_fullscreen(&self.window);
         let live = if minimized || maximized {
             None
         } else {
@@ -602,10 +735,14 @@ impl AppWindow {
         let dir = self.data_dir.join("webview");
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join("window.json.tmp-hapfq");
-        if let Ok(text) = serde_json::to_string(&self.geometry) {
-            // 原子写：临时文件 + rename，托盘被杀在写盘中途也不
-            // 留半截 window.json
-            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, dir.join("window.json")).is_ok() {
+        // 原子写：临时文件 + rename，托盘被杀在写盘中途也不
+        // 留半截 window.json。写失败登记节流 pending（3.0.5
+        // mark_failed），tick 静默满窗后重试，不再静默丢几何
+        let written = serde_json::to_string(&self.geometry)
+            .map(|text| std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, dir.join("window.json")).is_ok())
+            .unwrap_or(false);
+        if written {
+            {
                 self.geometry_dirty = false;
                 self.persisted_geometry = self.geometry;
                 let now_ms = self.geometry_now_ms();
@@ -627,6 +764,9 @@ impl AppWindow {
                     ),
                 );
             }
+        } else {
+            self.geometry_throttle.mark_failed();
+            self.geometry_dirty = true;
         }
     }
 
@@ -637,7 +777,7 @@ impl AppWindow {
     pub fn tick(&mut self) -> WindowTick {
         let ready = self.daemon_ready.load(Ordering::SeqCst);
         let terminated = self.content_terminated.swap(false, Ordering::SeqCst);
-        let real_url = format!("{}/", self.base_url.trim_end_matches('/'));
+        let real_url = format!("{}/", self.base_url().trim_end_matches('/'));
         match hapfq_core::tray::webview_recovery(self.was_ready, ready, self.loaded_real, terminated) {
             hapfq_core::tray::WebviewRecovery::LoadReal => {
                 if self.webview.load_url(&real_url).is_ok() {
@@ -652,6 +792,7 @@ impl AppWindow {
             hapfq_core::tray::WebviewRecovery::ShowLoading => {
                 let _ = self.webview.load_html(&loading_html());
                 self.loaded_real = false;
+                self.page_loaded.store(false, Ordering::SeqCst);
             }
             hapfq_core::tray::WebviewRecovery::None => {}
         }
@@ -668,7 +809,7 @@ impl AppWindow {
                         .download_started
                         .lock()
                         .ok()
-                        .and_then(|mut started| hapfq_core::tray::resolve_download_path(&mut started, &url, path));
+                        .and_then(|mut started| hapfq_core::tray::resolve_download_path(&mut started, &url, path, epoch_ms_now()));
                     if success {
                         hapfq_core::tray::download_event_script("done", resolved.as_deref().and_then(|p| p.to_str()))
                     } else {
@@ -693,26 +834,93 @@ impl AppWindow {
             let _ = self.webview.evaluate_script(&script);
         }
         if self.browser_requested.swap(false, Ordering::SeqCst) {
+            // 加载页选浏览器（3.0.5 M22④）：本轮显示确认作废，
+            // 托盘侧回 ack(false, "loading-page-browser") 并开浏览器
+            self.ack_pending = false;
+            self.visible_since = None;
             return WindowTick::OpenBrowser;
         }
-        let mut external: Option<String> = None;
-        if let Ok(mut q) = self.nav_queue.lock() {
-            for action in q.drain(..) {
-                match action {
-                    NavAction::LoadSame(url) => {
-                        let _ = self.webview.load_url(&url);
-                    }
-                    NavAction::External(url) => {
-                        external = Some(url);
-                    }
+        // 导航队列（3.0.5）：外链全部入队逐个交付（不再只留
+        // 最后一个）；改口候选探活确认后采纳新守护地址
+        let nav_actions: Vec<NavAction> = self.nav_queue.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        for action in nav_actions {
+            match action {
+                NavAction::LoadSame(url) => {
+                    let _ = self.webview.load_url(&url);
+                }
+                NavAction::External(url) => {
+                    self.pending_externals.push_back(url);
+                }
+                NavAction::DaemonMove(url) => {
+                    self.handle_daemon_move(url);
                 }
             }
         }
-        if let Some(url) = external {
-            return WindowTick::OpenExternal(url);
+        // 显示确认到期（3.0.5 M22④）：守护页加载完成或可见
+        // 满 8 秒兜底才回 ack(true)；优先于外链交付（桌面
+        // 入口等确认有 8 秒时限），外链留队下一 tick
+        if self.ack_pending && self.visible {
+            let visible_ms = self.visible_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+            if hapfq_core::tray::ack_decision(self.page_loaded.load(Ordering::SeqCst), visible_ms) {
+                self.ack_pending = false;
+                self.visible_since = None;
+                return WindowTick::AckShown;
+            }
+        }
+        if !self.pending_externals.is_empty() {
+            let urls: Vec<String> = self.pending_externals.drain(..).collect();
+            return WindowTick::OpenExternal(urls);
         }
         WindowTick::None
     }
+
+    /// 守护改口采纳（3.0.5）：回环异端口导航先探活新地址
+    /// /api/version，确认是守护才把共享格切到新地址并在
+    /// 窗口内加载（探活线程随共享格自动跟新口）；探活失败
+    /// 按外链交系统浏览器，与旧行为一致。探活在主线程同步
+    /// 执行（连接拒绝通常立即返回；改口是低频路径）。
+    fn handle_daemon_move(&mut self, url: String) {
+        let Some(host_port) = url_host_port(&url) else {
+            self.pending_externals.push_back(url);
+            return;
+        };
+        if !probe_version(&host_port) {
+            self.pending_externals.push_back(url);
+            return;
+        }
+        let new_base = format!("http://{host_port}");
+        if let Ok(mut g) = self.base_url.lock() {
+            *g = new_base.clone();
+        }
+        log_window_line(&self.data_dir, &format!("daemon-moved base={new_base}"));
+        self.page_loaded.store(false, Ordering::SeqCst);
+        if self.webview.load_url(&url).is_ok() {
+            self.loaded_real = true;
+        } else {
+            // 加载发起失败：回未加载态，探活就绪上升沿重试
+            self.loaded_real = false;
+            self.was_ready = false;
+        }
+    }
+}
+
+/// macOS 窗口是否全屏（3.0.5）：NSWindow styleMask 的
+/// fullScreen 位（1<<14）。全屏时几何按最大化同路处理，
+/// 不把整屏矩形写成正常矩形。
+#[cfg(target_os = "macos")]
+fn macos_window_fullscreen(window: &Window) -> bool {
+    use tao::platform::macos::WindowExtMacOS;
+    let ns_win = window.ns_window() as *mut objc2::runtime::AnyObject;
+    if ns_win.is_null() {
+        return false;
+    }
+    let mask: usize = unsafe { objc2::msg_send![&*ns_win, styleMask] };
+    mask & (1usize << 14) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_window_fullscreen(_window: &Window) -> bool {
+    false
 }
 
 /// 读系统剪贴板文本（rc.2 原生粘贴）：macOS NSPasteboard /
@@ -739,18 +947,23 @@ fn read_native_clipboard_text() -> Option<String> {
 /// 不保证抢前台（前台锁定），AttachThreadInput 把当前线程
 /// 输入队列临时并入前台线程后 SetForegroundWindow +
 /// BringWindowToTop，用完立即分离；最小化先 SW_RESTORE。
-/// 任一步失败不阻塞（set_focus 仍在后面兜底）。
+/// 返回是否真正抢到前台（3.0.5）：SetForegroundWindow 后
+/// GetForegroundWindow()==本 hwnd 才算成功；前台锁定抢
+/// 不过时 FlashWindowEx 闪任务栏按钮提醒用户点它（窗口
+/// 已在任务栏，闪烁是系统给的正道提示），并返回 false
+/// 供托盘日志 ok=false 留痕。任一步失败不阻塞
+/// （set_focus 仍在后面兜底）。
 #[cfg(target_os = "windows")]
-fn raise_foreground_windows(window: &Window) {
+fn raise_foreground_windows(window: &Window) -> bool {
     use tao::platform::windows::WindowExtWindows;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        BringWindowToTop, FlashWindowEx, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindow, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, SW_RESTORE,
     };
     let hwnd = window.hwnd() as HWND;
     if hwnd == 0 {
-        return;
+        return false;
     }
     unsafe {
         if IsIconic(hwnd) != 0 {
@@ -765,6 +978,18 @@ fn raise_foreground_windows(window: &Window) {
         if attached {
             let _ = AttachThreadInput(cur_thread, fg_thread, 0);
         }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let info = FLASHWINFO {
+            cbSize: core::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&info);
+        false
     }
 }
 
@@ -781,7 +1006,7 @@ fn hide_titlebar_icon(window: &Window) -> bool {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, LoadIconW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, ICON_BIG, ICON_SMALL,
+        GetSystemMetrics, GetWindowLongPtrW, LoadIconW, LoadImageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_SETICON, WS_EX_DLGMODALFRAME,
     };
     unsafe {
@@ -789,17 +1014,42 @@ fn hide_titlebar_icon(window: &Window) -> bool {
         if hwnd == 0 {
             return false;
         }
-        // 任务栏/Alt-Tab 大图标：显式设 exe 资源 FQ 图标
-        // （winresource set_icon 内嵌资源 ID 1）。大小图标都设
-        // 同一 FQ：标题栏图标槽被样式隐藏后小图标不显示，
-        // 任务栏在任何 DPI 下取到的都是 FQ、不会取到黑块
+        // 任务栏/Alt-Tab 图标：显式设 exe 资源 FQ 图标
+        // （winresource set_icon 内嵌资源 ID 1）。3.0.5：按
+        // 系统度量取对应尺寸的图标分别设 ICON_BIG/ICON_SMALL
+        // （LoadIconW 只给默认尺寸，高 DPI 下任务栏缩放发糊/
+        // 取图回退链不可靠）；LoadImageW 取图失败的槽位回退
+        // LoadIconW 路径。标题栏图标槽被样式隐藏后小图标不
+        // 显示，任务栏在任何 DPI 下取到的都是 FQ、不会取到黑块
         let hinst = GetModuleHandleW(core::ptr::null());
         // MAKEINTRESOURCE(1)：winresource 内嵌图标资源 ID 1
-        let fq_icon = if hinst != 0 { LoadIconW(hinst, 1 as *const u16) } else { 0 };
-        let big_set = fq_icon != 0;
+        let load_sized = |cx: i32, cy: i32| -> isize {
+            if hinst == 0 {
+                return 0;
+            }
+            LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR)
+        };
+        let metric = |idx: u32, fallback: i32| -> i32 {
+            let v = GetSystemMetrics(idx);
+            if v > 0 { v } else { fallback }
+        };
+        let mut big_icon = load_sized(metric(SM_CXICON, 32), metric(SM_CYICON, 32));
+        let mut small_icon = load_sized(metric(SM_CXSMICON, 16), metric(SM_CYSMICON, 16));
+        if big_icon == 0 || small_icon == 0 {
+            let fq_icon = if hinst != 0 { LoadIconW(hinst, 1 as *const u16) } else { 0 };
+            if big_icon == 0 {
+                big_icon = fq_icon;
+            }
+            if small_icon == 0 {
+                small_icon = fq_icon;
+            }
+        }
+        let big_set = big_icon != 0;
         if big_set {
-            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, fq_icon as LPARAM);
-            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, fq_icon as LPARAM);
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
+        }
+        if small_icon != 0 {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small_icon as LPARAM);
         }
         // 样式法：扩展样式加 WS_EX_DLGMODALFRAME 后强制重绘边框
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);

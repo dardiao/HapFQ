@@ -47,9 +47,10 @@ objc2-foundation = "0.3"
 # 0.45 已在依赖树内（经 tao/tray-icon），直接依赖零新增包；
 # rc.8 标题栏透明小图标另需 WindowsAndMessaging（WM_SETICON/
 # CreateIconIndirect）与 Gdi（CreateBitmap），同为零新增包；
-# 3.0.1 窗口强带前另需 System_Threading（AttachThreadInput）
+# 3.0.1 窗口强带前另需 System_Threading（AttachThreadInput）；
+# 3.0.11 双击启动判定另需 System_Console（GetConsoleWindow/ProcessList）
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.45", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.45", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Console"] }
 
 [build-dependencies]
 winresource = "0.1"

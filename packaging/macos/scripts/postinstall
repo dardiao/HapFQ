@@ -135,14 +135,84 @@ cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
 <key>StandardErrorPath</key><string>/tmp/hapfq-daemon.log</string>
 </dict></plist>
 PLIST
-# 为当前登录用户立即启动并打开页面
+# 控制台用户与设置页面口：探活顺序 [设置口,1949,2017] 去重
+# （ui-port.txt 由守护落盘，存在且为纯数字才认；无设置口时新装 1949、旧安装 2017）
 CONSOLE_USER=$(stat -f %Su /dev/console)
 USER_HOME=""
+UID_NUM=""
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   UID_NUM=$(id -u "$CONSOLE_USER")
+  USER_HOME=$(eval echo "~$CONSOLE_USER")
+fi
+SET_PORT=""
+if [ -n "$USER_HOME" ] && [ -f "$USER_HOME/.hapfq/ui-port.txt" ]; then
+  _p=$(tr -d ' \t\r\n' < "$USER_HOME/.hapfq/ui-port.txt" 2>/dev/null || echo "")
+  case "$_p" in
+    ''|*[!0-9]*|0|??????*) ;;
+    *) SET_PORT="$_p" ;;
+  esac
+fi
+PROBE_PORTS=""
+for _p in $SET_PORT 1949 2017; do
+  case " $PROBE_PORTS " in
+    *" $_p "*) ;;
+    *) PROBE_PORTS="$PROBE_PORTS $_p" ;;
+  esac
+done
+echo "页面探活顺序:$PROBE_PORTS（设置口: ${SET_PORT:-无}）"
+# 一键恢复入口内容（与守护 RESCUE_ENTRY_CONTENT 同文案）：二进制可执行则跑 rescue；
+# 否则逐服务关系统代理恢复直连并提示重装（程序文件损坏时页面与 rescue 都靠不住）
+write_rescue_entry() {
+  cat > "$1" <<'RESCUE'
+#!/bin/zsh
+if [ -x /usr/local/hapfq/hapfq ]; then
+  /usr/local/hapfq/hapfq rescue
+else
+  echo "HapFQ 程序文件缺失或不可执行，正在关闭系统代理恢复直连…"
+  networksetup -listallnetworkservices | tail -n +2 | while IFS= read -r svc; do
+    case "$svc" in \**) svc=${svc#?} ;; esac
+    [ -n "$svc" ] || continue
+    networksetup -setwebproxystate "$svc" off
+    networksetup -setsecurewebproxystate "$svc" off
+    networksetup -setsocksfirewallproxystate "$svc" off
+  done
+  echo "系统代理已关闭。请重新安装 HapFQ 后再使用。"
+fi
+RESCUE
+}
+# 保底恢复入口与 LaunchServices 注册无条件执行（不依赖控制台用户分支：
+# 无登录用户时装包也要留恢复入口、注册 .app，登录后自启照常）
+RESCUE_FALLBACK="/Applications/HapFQ紧急恢复.command"
+if write_rescue_entry "$RESCUE_FALLBACK" 2>/dev/null; then
+  chmod 755 "$RESCUE_FALLBACK" 2>/dev/null || true
+  echo "保底恢复入口已写入: $RESCUE_FALLBACK"
+else
+  echo "WARN: 保底恢复入口写入失败: $RESCUE_FALLBACK"
+fi
+# 刷新 HapFQ.app 的 LaunchServices/Spotlight 索引（升级换包后图标与版本跟随；与守护健康无关，无条件执行）
+touch /Applications/HapFQ.app 2>/dev/null || true
+# lsregister 强制注册（rc.4：rc.1 真机 Spotlight 搜 HapFQ 只出源码
+# 文件夹、app 排不出；touch 只刷 mtime 不保证 LaunchServices 收录）。
+# 有控制台用户时以其身份注册进其 LS 数据库，无用户时以当前身份尽力注册，失败只记录不阻断安装
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+if [ -x "$LSREGISTER" ]; then
+  if [ -n "$UID_NUM" ]; then
+    launchctl asuser "$UID_NUM" "$LSREGISTER" -f /Applications/HapFQ.app >/dev/null 2>&1 && _ls_ok=1 || _ls_ok=""
+  else
+    "$LSREGISTER" -f /Applications/HapFQ.app >/dev/null 2>&1 && _ls_ok=1 || _ls_ok=""
+  fi
+  if [ -n "$_ls_ok" ]; then
+    echo "HapFQ.app 已强制注册 LaunchServices（lsregister -f）"
+  else
+    echo "WARN: lsregister 注册 HapFQ.app 失败（Spotlight 可能排不出应用，不阻断安装）"
+  fi
+else
+  echo "WARN: lsregister 不存在，跳过 LaunchServices 强制注册"
+fi
+# 为当前登录用户立即启动并打开页面
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   # 脚本部署时代的每用户 LaunchAgent 与本包的 /Library/LaunchAgents 同名 com.hapfq，
   # 两份都在会在下次登录时抢同一标签、可能拉起旧二进制；本包接管自启，删旧的那份
-  USER_HOME=$(eval echo "~$CONSOLE_USER")
   rm -f "$USER_HOME/Library/LaunchAgents/com.hapfq.plist"
   # bootout 前记下旧守护 pid：拆除判定 = job 查不到 + 旧进程真退出 + 端口释放
   OLD_PIDS=$(pgrep -f "$APP/hapfq" 2>/dev/null || true)
@@ -167,9 +237,14 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
       echo "旧守护 pid $_pid 已退出（等了 ${_i}s）"
     fi
   done
-  # 等页面口释放（新装 1949 / 已有安装 2017 或设置值，双口都查；
+  # 等页面口释放（设置口与 1949/2017 逐个查；
   # job 拆除后端口应随即释放，此处兜底确认）
-  port_listening() { lsof -nP -iTCP:1949 -sTCP:LISTEN >/dev/null 2>&1 || lsof -nP -iTCP:2017 -sTCP:LISTEN >/dev/null 2>&1; }
+  port_listening() {
+    for _pp in $PROBE_PORTS; do
+      if lsof -nP -iTCP:$_pp -sTCP:LISTEN >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
+  }
   i=0
   while port_listening && [ $i -lt 15 ]; do
     sleep 1
@@ -177,8 +252,7 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   done
   if port_listening; then
     echo "WARN: 页面口 15s 未释放（占用者见下）"
-    lsof -nP -iTCP:1949 -sTCP:LISTEN || true
-    lsof -nP -iTCP:2017 -sTCP:LISTEN || true
+    for _pp in $PROBE_PORTS; do lsof -nP -iTCP:$_pp -sTCP:LISTEN || true; done
   else
     echo "页面口已释放（等了 ${i}s）"
   fi
@@ -193,9 +267,15 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   _elapsed=0
   _last_kick_at=0
   _kicks=0
+  HIT_PORT=""
   while [ "$_elapsed" -lt 90 ]; do
-    RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:1949/api/version 2>/dev/null || echo "")
-    case "$RESP" in *'"version"'*) ;; *) RESP=$(curl -s --noproxy "*" --max-time 2 http://127.0.0.1:2017/api/version 2>/dev/null || echo "") ;; esac
+    RESP=""
+    for _pp in $PROBE_PORTS; do
+      RESP=$(curl -s --noproxy "*" --max-time 2 "http://127.0.0.1:$_pp/api/version" 2>/dev/null || echo "")
+      case "$RESP" in
+        *'"version"'*) HIT_PORT=$_pp; break ;;
+      esac
+    done
     case "$RESP" in
       *'"version":"'"$EXPECTED"'"'*) OK=1; break ;;
     esac
@@ -216,46 +296,24 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     sleep 1
     _elapsed=$(( $(date +%s) - _start ))
   done
-  # 一键恢复入口双写：页面打不开时双击即可（停 TUN/核心/代理 + 拉起守护 + 开页面）。
-  # 保底正本写 /Applications（root 可写、不受 TCC 限制）；桌面在在线更新（root installer）
-  # 时会被 TCC 受保护文件夹拒绝，写失败只记录——守护跑在用户会话，启动后会自检补写桌面。
-  # 写入失败不能阻断安装与开页面（set -e 下裸命令失败会中断脚本）
-  RESCUE_FALLBACK="/Applications/HapFQ紧急恢复.command"
-  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_FALLBACK" 2>/dev/null; then
-    chmod 755 "$RESCUE_FALLBACK" 2>/dev/null || true
-    echo "保底恢复入口已写入: $RESCUE_FALLBACK"
-  else
-    echo "WARN: 保底恢复入口写入失败: $RESCUE_FALLBACK"
-  fi
+  # 桌面恢复入口（保底正本已在分支外无条件写入 /Applications）：
+  # 桌面在在线更新（root installer）时会被 TCC 受保护文件夹拒绝，写失败只记录——
+  # 守护跑在用户会话，启动后会自检补写桌面。写入失败不能阻断安装与开页面
   RESCUE_CMD="$USER_HOME/Desktop/HapFQ紧急恢复.command"
-  if printf '#!/bin/zsh\n/usr/local/hapfq/hapfq rescue\n' > "$RESCUE_CMD" 2>/dev/null; then
+  if write_rescue_entry "$RESCUE_CMD" 2>/dev/null; then
     chmod 755 "$RESCUE_CMD" 2>/dev/null || true
     chown "$CONSOLE_USER" "$RESCUE_CMD" 2>/dev/null || true
     echo "桌面恢复入口已写入: $RESCUE_CMD"
   else
     echo "WARN: 桌面恢复入口写入失败（在线更新时 TCC 拒绝属预期，保底入口在 /Applications，守护启动后自检补写）"
   fi
-  # 刷新 HapFQ.app 的 LaunchServices/Spotlight 索引（升级换包后图标与版本跟随；与守护健康无关，无条件执行）
-  touch /Applications/HapFQ.app 2>/dev/null || true
-  # lsregister 强制注册（rc.4：rc.1 真机 Spotlight 搜 HapFQ 只出源码
-  # 文件夹、app 排不出；touch 只刷 mtime 不保证 LaunchServices 收录）。
-  # 以控制台用户身份注册进其 LS 数据库，失败只记录不阻断安装
-  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
-  if [ -x "$LSREGISTER" ]; then
-    if launchctl asuser "$UID_NUM" "$LSREGISTER" -f /Applications/HapFQ.app >/dev/null 2>&1; then
-      echo "HapFQ.app 已强制注册 LaunchServices（lsregister -f）"
-    else
-      echo "WARN: lsregister 注册 HapFQ.app 失败（Spotlight 可能排不出应用，不阻断安装）"
-    fi
-  else
-    echo "WARN: lsregister 不存在，跳过 LaunchServices 强制注册"
-  fi
   if [ -n "$OK" ]; then
     echo "daemon $EXPECTED up（健康检查 ${_elapsed}s，kickstart ${_kicks} 次）"
     # 按打开方式设置打开页面（应用窗口或浏览器）；失败兜底开浏览器地址
     if ! launchctl asuser "$UID_NUM" "$APP/hapfq" open; then
       echo "WARN: hapfq open 失败，兜底用浏览器打开页面"
-      launchctl asuser "$UID_NUM" open "http://127.0.0.1:1949" || launchctl asuser "$UID_NUM" open "http://127.0.0.1:2017" || true
+      OPEN_PORT=${SET_PORT:-${HIT_PORT:-1949}}
+      launchctl asuser "$UID_NUM" open "http://127.0.0.1:$OPEN_PORT" || true
     fi
     copy_install_log_durable
     echo "== postinstall done =="
@@ -264,9 +322,8 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
     echo "FAIL: daemon $EXPECTED not up after 90s; resp=$RESP"
     echo "--- launchctl print gui/$UID_NUM/com.hapfq ---"
     launchctl print "gui/$UID_NUM/com.hapfq" || echo "（job 不在册）"
-    echo "--- lsof 页面口 1949/2017 ---"
-    lsof -nP -iTCP:1949 || true
-    lsof -nP -iTCP:2017 || true
+    echo "--- lsof 页面口$PROBE_PORTS ---"
+    for _pp in $PROBE_PORTS; do lsof -nP -iTCP:$_pp || true; done
     echo "--- /tmp/hapfq-daemon.log 尾 30 行 ---"
     tail -n 30 /tmp/hapfq-daemon.log 2>/dev/null || echo "（无此文件）"
     echo "--- ~/.hapfq/daemon.log 尾 30 行 ---"

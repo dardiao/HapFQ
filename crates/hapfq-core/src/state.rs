@@ -1056,6 +1056,13 @@ pub fn read_ui_port() -> u16 {
     read_ui_port_from(&data_dir())
 }
 
+/// 把页面端口写进数据目录的 ui-port.txt（十进制 + 换行，尽力写，失败静默）。
+/// 守护之外的入口（托盘手动运行、rescue、更新探活）在状态库不可读时
+/// 靠它连对端口；save_state_to 每次保存时同步刷新。
+pub fn write_ui_port_file(dir: &std::path::Path, port: u16) {
+    let _ = std::fs::write(dir.join("ui-port.txt"), format!("{port}\n"));
+}
+
 fn read_ui_port_from(dir: &std::path::Path) -> u16 {
     if let DbStateRead::Ok(st) = read_state_from_db_file(&dir.join("hapfq.db")) {
         return st.ports.ui_port;
@@ -1065,7 +1072,21 @@ fn read_ui_port_from(dir: &std::path::Path) -> u16 {
             return st.ports.ui_port;
         }
     }
-    crate::setting::DEFAULT_UI_PORT
+    // 状态库读不到时回退 ui-port.txt（保存时同步落盘的页面端口）
+    if let Ok(s) = std::fs::read_to_string(dir.join("ui-port.txt")) {
+        if let Ok(p) = s.trim().parse::<u16>() {
+            if p > 0 {
+                return p;
+            }
+        }
+    }
+    // 旧安装（有状态文件但读不出端口）回退旧默认 2017，已有安装端口不变；
+    // 全新目录（无任何状态文件）用新装默认 1949
+    if dir.join("hapfq.db").exists() || dir.join("state.json").exists() {
+        crate::setting::LEGACY_UI_PORT
+    } else {
+        crate::setting::DEFAULT_UI_PORT
+    }
 }
 
 fn read_page_open_mode_from(dir: &std::path::Path) -> String {
@@ -1279,6 +1300,8 @@ fn save_state_to(dir: &std::path::Path, state: &State) -> Result<()> {
         dir.join("ports.txt"),
         format!("{}\n{}\n{}\n", state.ports.socks5, state.ports.http, state.ports.http_with_pac),
     );
+    // ui-port.txt：页面端口同步落盘，供守护之外的入口在状态库不可读时回退连对端口
+    write_ui_port_file(dir, state.ports.ui_port);
     Ok(())
 }
 
@@ -1318,6 +1341,49 @@ mod tests {
         assert_eq!(loaded3.account.as_ref().unwrap().username, "u");
         assert!(std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("corrupt")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_port_file_written_and_read_fallback_chain() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(200);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hapfq-uiport-test-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 全新目录：新装默认 1949
+        assert_eq!(read_ui_port_from(&dir), crate::setting::DEFAULT_UI_PORT);
+        // 保存后 ui-port.txt 同步落盘（十进制 + 换行），且库可读时优先读库
+        let mut st = State::new();
+        st.ports.ui_port = 21017;
+        save_state_to(&dir, &st).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("ui-port.txt")).unwrap(), "21017\n");
+        assert_eq!(read_ui_port_from(&dir), 21017);
+        // 库损坏（不可读）但 ui-port.txt 在：回退读文件
+        std::fs::write(dir.join("hapfq.db"), b"not sqlite garbage................").unwrap();
+        assert_eq!(read_ui_port_from(&dir), 21017);
+        // ui-port.txt 内容非法（0 / 非数字）：旧安装回退 2017
+        std::fs::write(dir.join("ui-port.txt"), "0\n").unwrap();
+        assert_eq!(read_ui_port_from(&dir), crate::setting::LEGACY_UI_PORT);
+        std::fs::write(dir.join("ui-port.txt"), "abc\n").unwrap();
+        assert_eq!(read_ui_port_from(&dir), crate::setting::LEGACY_UI_PORT);
+        // 无库无 state.json 但有合法 ui-port.txt：读文件值
+        let dir2 = std::env::temp_dir().join(format!("hapfq-uiport-test-{}-{}b", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        write_ui_port_file(&dir2, 1949);
+        assert_eq!(read_ui_port_from(&dir2), 1949);
+        // 只有损坏的 state.json（旧安装）：回退 2017
+        std::fs::remove_file(dir2.join("ui-port.txt")).unwrap();
+        std::fs::write(dir2.join("state.json"), "not json").unwrap();
+        assert_eq!(read_ui_port_from(&dir2), crate::setting::LEGACY_UI_PORT);
+        // state.json 可读时读存档端口（优先于 ui-port.txt）
+        let mut st2 = State::new();
+        st2.ports.ui_port = 2017;
+        std::fs::write(dir2.join("state.json"), serde_json::to_string(&st2).unwrap()).unwrap();
+        write_ui_port_file(&dir2, 9999);
+        assert_eq!(read_ui_port_from(&dir2), 2017);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]

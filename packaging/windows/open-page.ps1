@@ -6,11 +6,22 @@ $logFile = Join-Path (Join-Path $env:ProgramData 'HapFQ') 'install-launch.log'
 $expected = ''
 try { $expected = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim() } catch {}
 $up = $false
-$port = 1949
+# 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+$probePorts = @()
+$uiPortFile = Join-Path $env:USERPROFILE '.hapfq\ui-port.txt'
+if (Test-Path $uiPortFile) {
+  $raw = (Get-Content $uiPortFile -Raw -ErrorAction SilentlyContinue)
+  if ($raw -and $raw.Trim() -match '^\d+$') {
+    $setPort = [int]$raw.Trim()
+    if ($setPort -ge 1 -and $setPort -le 65535) { $probePorts += $setPort }
+  }
+}
+foreach ($p in @(1949, 2017)) { if ($probePorts -notcontains $p) { $probePorts += $p } }
+$port = $probePorts[0]
 for ($i = 0; $i -lt 60; $i++) {
   $resp = $null
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-  foreach ($p in @(1949, 2017)) {
+  foreach ($p in $probePorts) {
     if ($curl) {
       $out = & curl.exe --noproxy '*' -s --max-time 2 "http://127.0.0.1:$p/api/version" 2>$null
       if ($out) { $resp = ($out -join ''); $port = $p; break }

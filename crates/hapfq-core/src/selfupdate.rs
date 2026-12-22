@@ -215,30 +215,32 @@ pub fn validate_installer_path(path: &Path, ext: &str, override_dir: Option<&Pat
 }
 
 /// Windows 更新任务状态判定（update-run 写 update-state.json，守护在安装期轮询）：
-/// 只认触发时刻之后写入的状态，旧状态（上一次更新残留）一律 Unknown，
+/// 只认本轮 nonce 匹配的状态，旧状态（上一次更新残留，nonce 不同）一律 Unknown，
 /// 防把历史失败误判成本轮失败、或把历史 running 误判成本轮已启动。
+/// nonce 由守护触发更新时生成并传给 update-run 写回状态文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WinUpdateVerdict {
-    /// 更新任务已启动（setup 运行中）
-    Running,
+    /// 更新任务已启动（setup 运行中）；携带状态写入时刻 at（unix 秒，缺失为 0）
+    Running(i64),
     /// setup 完成且新守护已应答（守护应被替换；旧守护仍存活则属接管失败）
     Done,
     /// 明确失败：带可直接展示给用户的原因（含退出码）
     Failed(String),
-    /// 状态缺失/过期/不可解析：还不能下结论
+    /// 状态缺失/nonce 不匹配/不可解析：还不能下结论
     Unknown,
 }
 
-pub fn win_update_verdict(state_json: &str, min_at: i64) -> WinUpdateVerdict {
+pub fn win_update_verdict(state_json: &str, nonce: u64) -> WinUpdateVerdict {
     let Ok(v) = serde_json::from_str::<Value>(state_json) else {
         return WinUpdateVerdict::Unknown;
     };
-    let at = v.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
-    if at < min_at {
-        return WinUpdateVerdict::Unknown;
+    match v.get("nonce").and_then(|n| n.as_u64()) {
+        Some(n) if n == nonce => {}
+        _ => return WinUpdateVerdict::Unknown,
     }
+    let at = v.get("at").and_then(|a| a.as_i64()).unwrap_or(0);
     match v.get("state").and_then(|s| s.as_str()).unwrap_or("") {
-        "running" => WinUpdateVerdict::Running,
+        "running" => WinUpdateVerdict::Running(at),
         "done" => WinUpdateVerdict::Done,
         "failed" => {
             let err = v.get("error").and_then(|e| e.as_str()).unwrap_or("").trim().to_string();
@@ -255,28 +257,246 @@ pub fn win_update_verdict(state_json: &str, min_at: i64) -> WinUpdateVerdict {
     }
 }
 
+/// 解析语义化版本：容忍 v 前缀与构建元数据（+...）；预发布后缀按点拆分。
+/// 与守护侧 version_newer 同口径（3.0.5 起判定逻辑下沉 core，守护复用）。
+fn parse_semver(s: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+    let s = s.trim().trim_start_matches('v').trim_start_matches('V');
+    let s = s.split('+').next()?;
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, p.split('.').map(|x| x.to_string()).collect::<Vec<_>>()),
+        None => (s, Vec::new()),
+    };
+    let mut it = core.split('.');
+    let major: u64 = it.next()?.parse().ok()?;
+    let minor: u64 = it.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = it.next().unwrap_or("0").parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+/// latest 是否比 current 新（语义化比较：正式版 > 同号预发布；预发布逐段比，数字段按数值）。
+fn version_newer(latest: &str, current: &str) -> bool {
+    let (Some(l), Some(c)) = (parse_semver(latest), parse_semver(current)) else { return false };
+    if (l.0, l.1, l.2) != (c.0, c.1, c.2) {
+        return (l.0, l.1, l.2) > (c.0, c.1, c.2);
+    }
+    match (l.3.is_empty(), c.3.is_empty()) {
+        (true, false) => true,
+        (false, true) => false,
+        (true, true) => false,
+        (false, false) => {
+            for i in 0..l.3.len().max(c.3.len()) {
+                let (a, b) = (l.3.get(i), c.3.get(i));
+                match (a, b) {
+                    (None, Some(_)) => return false,
+                    (Some(_), None) => return true,
+                    (Some(a), Some(b)) => {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(x), Ok(y)) => x.cmp(&y),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord == std::cmp::Ordering::Greater;
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            false
+        }
+    }
+}
+
+/// current 是否已达到 target（两者都可解析且 target 不比 current 新）。
+/// 任一不可解析返回 false（不误判更新已完成）。
+pub fn version_at_least(current: &str, target: &str) -> bool {
+    parse_semver(current).is_some() && parse_semver(target).is_some() && !version_newer(target, current)
+}
+
+/// Windows UAC 提权安装路径的完成判定（3.0.5）：提权 setup 由系统拉起，
+/// 守护只能靠「版本变化 + setup 进程存活 + 已等待时长」推断结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UacVerdict {
+    /// 版本已达到目标，安装完成
+    Done,
+    /// 明确失败：带可直接展示给用户的原因
+    Failed(String),
+    /// 还不能下结论，继续等
+    Pending,
+}
+
+/// UAC 判定（seen_alive/gone_secs 由调用方跨轮询维护）：见过安装器
+/// 存活后连续消失 20 秒才判退出失败；从未见过存活给 120 秒出现窗
+/// （UAC 确认 + 解压期进程名切换不误杀）；总上限 600 秒。
+pub fn uac_update_verdict(version_now: &str, target: &str, setup_alive: bool, seen_alive: bool, gone_secs: u64, elapsed_secs: u64) -> UacVerdict {
+    if version_at_least(version_now, target) {
+        return UacVerdict::Done;
+    }
+    if seen_alive && !setup_alive && gone_secs > 20 {
+        return UacVerdict::Failed("安装器已退出但版本未变化（可能被取消或失败）".into());
+    }
+    if !seen_alive && elapsed_secs > 120 {
+        return UacVerdict::Failed("安装器进程 2 分钟内未出现（UAC 可能未完成或被拦截）".into());
+    }
+    if elapsed_secs > 600 {
+        return UacVerdict::Failed("安装超时（10 分钟）".into());
+    }
+    UacVerdict::Pending
+}
+
+/// 安装文件复验（3.0.5）：执行安装器前流式重算 SHA-256 并核对大小，
+/// 防下载校验后文件被替换/截断。expected_size=0 表示不校验大小；
+/// expected_sha256 为空表示不校验摘要（可带 sha256: 前缀，大小写不敏感）。
+pub fn verify_install_file(path: &Path, expected_sha256: &str, expected_size: u64) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("安装包不存在或不可读：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("读取安装包失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    if expected_size > 0 && size != expected_size {
+        return Err(format!("安装包大小不一致（期望 {expected_size} B，实际 {size} B），拒绝安装"));
+    }
+    let want = expected_sha256.trim();
+    if !want.is_empty() {
+        let want = want.strip_prefix("sha256:").unwrap_or(want);
+        let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if !want.eq_ignore_ascii_case(&got) {
+            return Err(format!("安装包 SHA-256 校验失败（期望 {want}，实际 {got}），拒绝安装"));
+        }
+    }
+    Ok(())
+}
+
+/// 按资产名精确取 Release 资产的 digest（无此资产或资产无 digest 时 None）。
+pub fn find_asset_digest(release: &Value, asset_name: &str) -> Option<String> {
+    parse_release_assets(release).into_iter().find(|a| a.name == asset_name).and_then(|a| a.digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     #[test]
-    fn win_update_verdict_reads_fresh_state_only() {
-        // 触发时刻之后的状态才算数；旧状态/坏 JSON 一律 Unknown
-        let running = json!({"state":"running","exitCode":null,"error":"","at":1000}).to_string();
-        assert_eq!(win_update_verdict(&running, 999), WinUpdateVerdict::Running);
-        assert_eq!(win_update_verdict(&running, 1001), WinUpdateVerdict::Unknown);
-        let done = json!({"state":"done","exitCode":0,"error":"","at":1005}).to_string();
-        assert_eq!(win_update_verdict(&done, 1000), WinUpdateVerdict::Done);
-        let failed = json!({"state":"failed","exitCode":5,"error":"setup.exe 已完成但新守护未应答","at":1010}).to_string();
-        assert_eq!(win_update_verdict(&failed, 1000), WinUpdateVerdict::Failed("setup.exe 已完成但新守护未应答（退出码 5）".into()));
-        let failed_no_err = json!({"state":"failed","exitCode":3,"error":"","at":1010}).to_string();
-        assert_eq!(win_update_verdict(&failed_no_err, 1000), WinUpdateVerdict::Failed("setup.exe 退出码 3".into()));
-        assert_eq!(win_update_verdict("not json", 0), WinUpdateVerdict::Unknown);
-        assert_eq!(win_update_verdict("{}", 0), WinUpdateVerdict::Unknown);
-        // 无 at 字段的旧格式状态按过期处理，不误判
-        let legacy = json!({"state":"failed","exitCode":1,"error":"旧失败"}).to_string();
-        assert_eq!(win_update_verdict(&legacy, 1000), WinUpdateVerdict::Unknown);
+    fn win_update_verdict_requires_matching_nonce() {
+        // nonce 匹配组：按 state 判定，running 携带 at
+        let running = json!({"state":"running","exitCode":null,"error":"","at":1000,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&running, 42), WinUpdateVerdict::Running(1000));
+        let done = json!({"state":"done","exitCode":0,"error":"","at":1005,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&done, 42), WinUpdateVerdict::Done);
+        let failed = json!({"state":"failed","exitCode":5,"error":"setup.exe 已完成但新守护未应答","at":1010,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&failed, 42), WinUpdateVerdict::Failed("setup.exe 已完成但新守护未应答（退出码 5）".into()));
+        let failed_no_err = json!({"state":"failed","exitCode":3,"error":"","at":1010,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&failed_no_err, 42), WinUpdateVerdict::Failed("setup.exe 退出码 3".into()));
+        let failed_bare = json!({"state":"failed","at":1010,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&failed_bare, 42), WinUpdateVerdict::Failed("更新任务报告失败（无详情）".into()));
+        // running 缺 at 时携带 0；未知 state 仍 Unknown
+        let running_no_at = json!({"state":"running","nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&running_no_at, 42), WinUpdateVerdict::Running(0));
+        let weird = json!({"state":"paused","at":1000,"nonce":42}).to_string();
+        assert_eq!(win_update_verdict(&weird, 42), WinUpdateVerdict::Unknown);
+        // nonce 不匹配组：旧状态残留一律 Unknown，不误判本轮结果
+        assert_eq!(win_update_verdict(&running, 43), WinUpdateVerdict::Unknown);
+        assert_eq!(win_update_verdict(&failed, 7), WinUpdateVerdict::Unknown);
+        // 无 nonce 字段的旧格式状态、坏 JSON、空对象一律 Unknown
+        let legacy = json!({"state":"failed","exitCode":1,"error":"旧失败","at":9999}).to_string();
+        assert_eq!(win_update_verdict(&legacy, 42), WinUpdateVerdict::Unknown);
+        assert_eq!(win_update_verdict("not json", 42), WinUpdateVerdict::Unknown);
+        assert_eq!(win_update_verdict("{}", 42), WinUpdateVerdict::Unknown);
+        // nonce 类型不对（字符串）也不认
+        let str_nonce = json!({"state":"done","at":1005,"nonce":"42"}).to_string();
+        assert_eq!(win_update_verdict(&str_nonce, 42), WinUpdateVerdict::Unknown);
+    }
+
+    #[test]
+    fn version_at_least_semantics() {
+        assert!(version_at_least("3.0.5", "3.0.5"));
+        assert!(version_at_least("v3.0.5", "3.0.4"));
+        assert!(version_at_least("3.1.0", "3.0.9"));
+        assert!(!version_at_least("3.0.4", "3.0.5"));
+        // 预发布 < 同号正式版
+        assert!(version_at_least("3.0.5", "3.0.5-rc.1"));
+        assert!(!version_at_least("3.0.5-rc.1", "3.0.5"));
+        assert!(version_at_least("3.0.5-rc.2", "3.0.5-rc.1"));
+        assert!(!version_at_least("3.0.5-rc.1", "3.0.5-rc.2"));
+        // 不可解析一律 false
+        assert!(!version_at_least("junk", "3.0.5"));
+        assert!(!version_at_least("3.0.5", "junk"));
+        assert!(!version_at_least("", ""));
+    }
+
+    #[test]
+    fn uac_verdict_branches() {
+        // 版本达到目标即 Done（setup 是否存活、等了多久都不影响）
+        assert_eq!(uac_update_verdict("3.0.5", "3.0.5", true, true, 0, 5), UacVerdict::Done);
+        assert_eq!(uac_update_verdict("3.0.6", "3.0.5", false, true, 9999, 9999), UacVerdict::Done);
+        // 见过存活后消失超过 20 秒版本未变：取消/失败
+        assert_eq!(
+            uac_update_verdict("3.0.4", "3.0.5", false, true, 21, 60),
+            UacVerdict::Failed("安装器已退出但版本未变化（可能被取消或失败）".into())
+        );
+        // 刚消失（<=20 秒）先等一等，版本文件可能还没刷新
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", false, true, 20, 60), UacVerdict::Pending);
+        // 从未见过存活：120 秒出现窗内不误杀，超窗判未出现
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", false, false, 0, 60), UacVerdict::Pending);
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", false, false, 0, 120), UacVerdict::Pending);
+        assert_eq!(
+            uac_update_verdict("3.0.4", "3.0.5", false, false, 0, 121),
+            UacVerdict::Failed("安装器进程 2 分钟内未出现（UAC 可能未完成或被拦截）".into())
+        );
+        // setup 还活着但超过 10 分钟：超时
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", true, true, 0, 601), UacVerdict::Failed("安装超时（10 分钟）".into()));
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", true, true, 0, 600), UacVerdict::Pending);
+        assert_eq!(uac_update_verdict("3.0.4", "3.0.5", true, true, 0, 60), UacVerdict::Pending);
+        // 版本不可解析时不误判 Done
+        assert_eq!(uac_update_verdict("", "3.0.5", true, true, 0, 60), UacVerdict::Pending);
+    }
+
+    #[test]
+    fn verify_install_file_streaming() {
+        let dir = std::env::temp_dir().join(format!("hapfq-verify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("setup.bin");
+        // 大于 8KB 的内容验证流式分块哈希
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let digest = sha256_hex(&data);
+        assert!(verify_install_file(&f, &digest, data.len() as u64).is_ok());
+        // sha256: 前缀与大小写不敏感
+        assert!(verify_install_file(&f, &format!("sha256:{}", digest.to_uppercase()), 0).is_ok());
+        // 不校验项：摘要空、大小 0
+        assert!(verify_install_file(&f, "", 0).is_ok());
+        // 大小不符 / 摘要不符 / 文件不存在
+        let e = verify_install_file(&f, "", 99).unwrap_err();
+        assert!(e.contains("期望 99") && e.contains("实际 100000"), "{e}");
+        assert!(verify_install_file(&f, "00", 0).unwrap_err().contains("SHA-256"));
+        assert!(verify_install_file(&dir.join("nope.bin"), "", 0).unwrap_err().contains("不存在"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_asset_digest_by_exact_name() {
+        let release = sample_release();
+        assert_eq!(find_asset_digest(&release, "HapFQ-2.1.0-macos-arm64.pkg").as_deref(), Some("sha256:ABCDEF"));
+        assert_eq!(find_asset_digest(&release, "HapFQ-2.1.0-windows-x86_64-setup.exe").as_deref(), Some("sha256:0011"));
+        // 资产存在但无 digest / 资产不存在 / 名字不精确匹配
+        assert_eq!(find_asset_digest(&release, "HapFQ-2.1.0-macos-x86_64.pkg"), None);
+        assert_eq!(find_asset_digest(&release, "nope.pkg"), None);
+        assert_eq!(find_asset_digest(&release, "hapfq-2.1.0-macos-arm64.pkg"), None);
+        assert_eq!(find_asset_digest(&json!({}), "x"), None);
     }
 
     #[test]

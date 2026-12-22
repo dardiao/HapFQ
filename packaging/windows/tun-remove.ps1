@@ -2,8 +2,13 @@
 $ErrorActionPreference = 'SilentlyContinue'
 schtasks /End /TN HapFQTun | Out-Null
 taskkill /IM hapfq-sing-box.exe /T /F | Out-Null
-taskkill /IM sing-box.exe /T /F | Out-Null
-taskkill /IM xray.exe /T /F | Out-Null
+# sing-box/xray 按 ExecutablePath 限定终止（脚本目录即 {app}，另加 ProgramData\HapFQ）：
+# 按镜像名全杀会误杀其他代理软件（如 v2rayN）的同名核心；hapfq.exe/hapfq-sing-box.exe
+# 是 HapFQ 专有镜像名保留 taskkill（/T 连带清掉守护拉起的数据目录核心子进程）
+$scriptDir = $PSScriptRoot
+if (-not $scriptDir) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+$coreDirs = @("$scriptDir\", (Join-Path $env:ProgramData 'HapFQ\'))
+Get-CimInstance Win32_Process | Where-Object { $p = $_; @('sing-box.exe', 'xray.exe') -contains $p.Name -and $p.ExecutablePath -and (@($coreDirs | Where-Object { $p.ExecutablePath.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 taskkill /IM hapfq.exe /T /F | Out-Null
 schtasks /Delete /TN HapFQTun /F | Out-Null
 schtasks /End /TN HapFQUpdate | Out-Null
@@ -36,7 +41,26 @@ Remove-Item (Join-Path $dir 'task.xml') -Force
 Remove-Item (Join-Path $dir 'update-task.xml') -Force
 Remove-Item (Join-Path $dir 'launch-task.xml') -Force
 Remove-Item (Join-Path $dir 'update-task.txt') -Force
+# 更新失败证据保全：删请求前若状态为 failed，把状态与安装日志尾 100 行拷到
+# %USERPROFILE%\.hapfq\update-failure-evidence\<时间戳>\（卸载/重装后仍可取证）；
+# update-state.json 本身不再删除（重装后守护/人工可据此判定上次更新结果）
+$stateFile = Join-Path $dir 'update-state.json'
+$stateFailed = $false
+if (Test-Path $stateFile) {
+  try {
+    $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+    if ($st.state -eq 'failed') { $stateFailed = $true }
+  } catch {}
+}
+if ($stateFailed) {
+  $evidenceDir = Join-Path $env:USERPROFILE ('.hapfq\update-failure-evidence\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+  New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+  Copy-Item $stateFile (Join-Path $evidenceDir 'update-state.json') -Force
+  $installLog = Join-Path $dir 'update-install.log'
+  if (Test-Path $installLog) {
+    Get-Content $installLog -Tail 100 | Set-Content -Path (Join-Path $evidenceDir 'update-install.log') -Encoding UTF8
+  }
+}
 Remove-Item (Join-Path $dir 'update-request.json') -Force
-Remove-Item (Join-Path $dir 'update-state.json') -Force
 Remove-Item (Join-Path $dir 'helper-version.txt') -Force
 Write-Output 'REMOVE_OK'

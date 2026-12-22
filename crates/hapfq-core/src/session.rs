@@ -156,6 +156,26 @@ pub fn touch_session(
     }
 }
 
+/// 会话是否过期（3.0.5 纯函数）：两道期限任一命中即过期。
+/// - ttl_days <= 0：永不过期（恒 false，闲置期限也不生效）；
+/// - 绝对过期：基准 = created_at（>0 时）否则 last_seen；基准 >0 且
+///   now - 基准 > ttl_days 天 → 过期；
+/// - 闲置过期：last_seen >0 且 now - last_seen > 7 天 → 过期；
+/// - 基准与 last_seen 皆 0（旧会话无时间信息）：不过期。
+pub fn session_expired(meta: &SessionMeta, now: i64, ttl_days: i64) -> bool {
+    if ttl_days <= 0 {
+        return false;
+    }
+    let base = if meta.created_at > 0 { meta.created_at } else { meta.last_seen };
+    if base > 0 && now - base > ttl_days * 86400 {
+        return true;
+    }
+    if meta.last_seen > 0 && now - meta.last_seen > 7 * 86400 {
+        return true;
+    }
+    false
+}
+
 /// 清理元数据中已不在 token 表里的残留（淘汰/注销后调用）
 pub fn prune_session_meta(meta: &mut HashMap<String, SessionMeta>, token_hashes: &HashMap<String, String>) {
     meta.retain(|k, _| token_hashes.contains_key(k));
@@ -340,6 +360,31 @@ mod tests {
         let list = list_sessions(&tokens, &meta, "u", "hash-win");
         assert_eq!(list[0].browser, "应用窗口");
         assert_eq!(list[0].surface, "window");
+    }
+
+    #[test]
+    fn session_expired_branches() {
+        let day = 86400i64;
+        let now = 100 * day;
+        let mk = |created_at: i64, last_seen: i64| SessionMeta { created_at, last_seen, ..Default::default() };
+        // ttl<=0 永不过期（绝对与闲置都不生效）
+        assert!(!session_expired(&mk(now - 1000 * day, now - 1000 * day), now, 0));
+        assert!(!session_expired(&mk(now - 1000 * day, now - 1000 * day), now, -1));
+        // 绝对过期：created_at 基准超过 ttl（即使最近活跃也过期）
+        assert!(session_expired(&mk(now - 31 * day, now - day), now, 30));
+        assert!(!session_expired(&mk(now - 30 * day, now - day), now, 30), "恰满 30 天未超过");
+        assert!(session_expired(&mk(now - 30 * day - 1, now), now, 30));
+        // 闲置过期：last_seen 超过 7 天（绝对期限未到也过期）
+        assert!(session_expired(&mk(now - 10 * day, now - 8 * day), now, 30));
+        assert!(!session_expired(&mk(now - 10 * day, now - 7 * day), now, 30), "恰满 7 天未超过");
+        assert!(session_expired(&mk(now - 10 * day, now - 7 * day - 1), now, 30));
+        // created_at=0（旧会话回填）：绝对基准回退 last_seen
+        assert!(session_expired(&mk(0, now - 31 * day), now, 30));
+        assert!(!session_expired(&mk(0, now - day), now, 30));
+        // 基准与 last_seen 皆 0：无时间信息，不过期
+        assert!(!session_expired(&mk(0, 0), now, 30));
+        // 活跃会话不过期
+        assert!(!session_expired(&mk(now - day, now - 60), now, 30));
     }
 
     #[test]

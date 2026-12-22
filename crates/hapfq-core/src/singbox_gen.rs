@@ -65,6 +65,7 @@ fn apply_tfo(ob: &mut Value, node: &Node, setting: &Setting) {
 pub const RULESET_GEOSITE_CN: &str = "geosite-cn.srs";
 pub const RULESET_GEOIP_CN: &str = "geoip-cn.srs";
 pub const RULESET_GEOSITE_GFW: &str = "geosite-gfw.srs";
+pub const RULESET_GEOSITE_ADS: &str = "geosite-category-ads-all.srs";
 
 fn tls_block(node: &Node) -> Value {
     let sni = if node.sni.is_empty() { &node.address } else { &node.sni };
@@ -226,6 +227,7 @@ struct RuleSets {
     geosite_cn: bool,
     geoip_cn: bool,
     geosite_gfw: bool,
+    geosite_ads: bool,
 }
 
 /// .srs 文件是否可用：二进制规则集以 "SRS" 魔数开头。下载中断留下的残缺文件
@@ -245,6 +247,7 @@ fn probe_rulesets(rules_dir: &Path) -> RuleSets {
         geosite_cn: srs_file_valid(&rules_dir.join(RULESET_GEOSITE_CN)),
         geoip_cn: srs_file_valid(&rules_dir.join(RULESET_GEOIP_CN)),
         geosite_gfw: srs_file_valid(&rules_dir.join(RULESET_GEOSITE_GFW)),
+        geosite_ads: srs_file_valid(&rules_dir.join(RULESET_GEOSITE_ADS)),
     }
 }
 
@@ -261,6 +264,9 @@ fn ruleset_entries(rules_dir: &Path, rs: &RuleSets) -> Vec<Value> {
     }
     if rs.geosite_gfw {
         push("geosite-gfw", RULESET_GEOSITE_GFW);
+    }
+    if rs.geosite_ads {
+        push("geosite-category-ads-all", RULESET_GEOSITE_ADS);
     }
     out
 }
@@ -305,6 +311,7 @@ fn rules_to_singbox(rules: &Rules, rs: &RuleSets, inbound: Option<&str>, ctx: &G
                     "cn" => rs.geosite_cn.then_some("geosite-cn"),
                     // 黑名单预设的 geolocation-!cn 在 sing-box 侧用随附的 geosite-gfw 规则集表达
                     "gfw" | "geolocation-!cn" => rs.geosite_gfw.then_some("geosite-gfw"),
+                    "category-ads-all" => rs.geosite_ads.then_some("geosite-category-ads-all"),
                     _ => None,
                 };
                 match avail {
@@ -373,7 +380,69 @@ fn tun_process_rules(setting: &Setting, custom_rules: &Rules) -> Vec<Value> {
 /// 规则集可用性（供连接页规则求值与生成器共用同一探针结果）。
 pub fn geo_availability(rules_dir: &Path) -> GeoAvailability {
     let rs = probe_rulesets(rules_dir);
-    GeoAvailability { geosite_cn: rs.geosite_cn, geosite_gfw: rs.geosite_gfw, geoip_cn: rs.geoip_cn }
+    GeoAvailability { geosite_cn: rs.geosite_cn, geosite_gfw: rs.geosite_gfw, geoip_cn: rs.geoip_cn, geosite_ads: rs.geosite_ads }
+}
+
+/// geosite 类别在 sing-box 侧的支持情况（3.0.5）：保存规则时逐类校验用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeositeSupport {
+    /// 有对应表达（规则集就绪或原生表达），规则可生效
+    Mapped,
+    /// 类别已知但对应 .srs 文件缺失/损坏，规则会被跳过
+    MissingFile,
+    /// 类别未知，sing-box 侧无表达
+    Unknown,
+}
+
+pub fn geosite_category_support(cat: &str, avail: &GeoAvailability) -> GeositeSupport {
+    match cat {
+        "cn" => {
+            if avail.geosite_cn {
+                GeositeSupport::Mapped
+            } else {
+                GeositeSupport::MissingFile
+            }
+        }
+        "gfw" | "geolocation-!cn" => {
+            if avail.geosite_gfw {
+                GeositeSupport::Mapped
+            } else {
+                GeositeSupport::MissingFile
+            }
+        }
+        "category-ads-all" => {
+            if avail.geosite_ads {
+                GeositeSupport::Mapped
+            } else {
+                GeositeSupport::MissingFile
+            }
+        }
+        // private 用 sing-box 原生 ip_is_private 表达，不依赖规则集文件
+        "private" => GeositeSupport::Mapped,
+        _ => GeositeSupport::Unknown,
+    }
+}
+
+/// 网关 DNS 上游地址（3.0.5）：规范化为 "ip:port"（IPv6 带方括号）。
+/// 优先 setting.gateway_dns_upstream（可解析时）；否则取 dns_server_entries
+/// 中第一个纯 IP 条目补 53；再否则回退 223.5.5.5:53。
+pub fn gateway_dns_upstream_addr(setting: &Setting) -> String {
+    fn fmt_addr(ip: std::net::IpAddr, port: u16) -> String {
+        if ip.is_ipv6() {
+            format!("[{ip}]:{port}")
+        } else {
+            format!("{ip}:{port}")
+        }
+    }
+    if let Some((ip, port)) = crate::setting::parse_ip_port(&setting.gateway_dns_upstream) {
+        return fmt_addr(ip, port);
+    }
+    for e in setting.dns_server_entries() {
+        if let Ok(ip) = e.trim().parse::<std::net::IpAddr>() {
+            return fmt_addr(ip, 53);
+        }
+    }
+    "223.5.5.5:53".to_string()
 }
 
 /// 规则里是否含靠 geosite-gfw 规则集表达的境外识别规则（gfw / geolocation-!cn）。
@@ -484,7 +553,7 @@ fn sb_dns_server(tag: &str, entry: &str, detour_proxy: bool) -> Option<Value> {
 /// remote：dns-local 223.5.5.5 直连 + dns-remote Google DoH 经 proxy。
 /// custom：条目逐个建 server，首条为 dns-local（直连），第二条为 dns-remote（经 proxy），
 /// 其余 dns-custom-N；空/全非法回退默认防污染对。
-fn sb_dns_servers(setting: &Setting, tun: bool) -> (Vec<Value>, String) {
+pub fn sb_dns_servers(setting: &Setting, tun: bool) -> (Vec<Value>, String) {
     match setting.dns_mode.as_str() {
         "remote" => (
             vec![
@@ -792,9 +861,13 @@ pub fn build_singbox_provider(ctx: &ChainContext, entity_key: &str, port: u16, s
     let (mut outbounds, endpoints) = b.build_entity(entity_key, "proxy")?;
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
     outbounds.push(json!({"type": "block", "tag": "block"}));
+    // DNS 与主配置同源（3.0.5）：按 setting 的 dns_mode 建服务器，final 指其返回 tag；
+    // default_domain_resolver 保持 dns-local（sb_dns_servers 恒含该 tag，
+    // 与主生成路径一致，避免经 detour 的 dns-remote 解析出站域名成环）
+    let (dns_servers, dns_final) = sb_dns_servers(setting, false);
     let mut cfg = json!({
         "log": {"level": sb_log_level(setting)},
-        "dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "223.5.5.5"}], "final": "dns-local"},
+        "dns": {"servers": dns_servers, "final": dns_final},
         "inbounds": [{"type": "socks", "tag": "socks", "listen": "127.0.0.1", "listen_port": port}],
         "outbounds": outbounds,
         "route": {"final": "proxy", "default_domain_resolver": "dns-local", "auto_detect_interface": true}
@@ -1474,6 +1547,89 @@ mod tests {
         let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
         assert_eq!(v["route"]["rule_set"].as_array().unwrap().len(), 0);
         assert!(v["route"]["rules"].as_array().unwrap().iter().all(|r| r["rule_set"] != "geosite-cn"));
+    }
+
+    #[test]
+    fn geosite_ads_ruleset_mapped_when_file_present() {
+        // 广告规则集文件就绪时：rule_set 声明 + geosite:category-ads-all 规则都进配置
+        let dir = rules_dir_tagged("ads", &[RULESET_GEOSITE_CN, RULESET_GEOIP_CN, RULESET_GEOSITE_ADS]);
+        let avail = geo_availability(&dir);
+        assert!(avail.geosite_ads);
+        let v = generate_singbox(&anytls_node(), &Setting::default(), &Ports::default(), &dir, &Rules::default(), &[]).unwrap();
+        let sets = v["route"]["rule_set"].as_array().unwrap();
+        assert!(sets.iter().any(|r| r["tag"] == "geosite-category-ads-all"), "{sets:?}");
+        let rules = v["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["rule_set"] == "geosite-category-ads-all" && r["outbound"] == "block"), "{rules:?}");
+        // 文件缺失时不声明、不引用（不生成 sing-box 拒收的配置）
+        let dir2 = rules_dir_tagged("ads-missing", &[RULESET_GEOSITE_CN]);
+        assert!(!geo_availability(&dir2).geosite_ads);
+        let v2 = generate_singbox(&anytls_node(), &Setting::default(), &Ports::default(), &dir2, &Rules::default(), &[]).unwrap();
+        assert!(v2["route"]["rule_set"].as_array().unwrap().iter().all(|r| r["tag"] != "geosite-category-ads-all"));
+        assert!(v2["route"]["rules"].as_array().unwrap().iter().all(|r| r["rule_set"] != "geosite-category-ads-all"));
+    }
+
+    #[test]
+    fn geosite_support_and_gateway_dns() {
+        let all = GeoAvailability { geosite_cn: true, geosite_gfw: true, geoip_cn: true, geosite_ads: true };
+        let none = GeoAvailability::default();
+        assert_eq!(geosite_category_support("cn", &all), GeositeSupport::Mapped);
+        assert_eq!(geosite_category_support("cn", &none), GeositeSupport::MissingFile);
+        assert_eq!(geosite_category_support("gfw", &all), GeositeSupport::Mapped);
+        assert_eq!(geosite_category_support("geolocation-!cn", &none), GeositeSupport::MissingFile);
+        assert_eq!(geosite_category_support("category-ads-all", &all), GeositeSupport::Mapped);
+        assert_eq!(geosite_category_support("category-ads-all", &none), GeositeSupport::MissingFile);
+        // private 用 ip_is_private 原生表达，不依赖文件
+        assert_eq!(geosite_category_support("private", &none), GeositeSupport::Mapped);
+        assert_eq!(geosite_category_support("netflix", &all), GeositeSupport::Unknown);
+        assert_eq!(geosite_category_support("", &all), GeositeSupport::Unknown);
+        // 网关 DNS 上游：显式设置优先（无端口补 53、IPv6 带方括号）
+        let mut s = Setting::default();
+        assert_eq!(gateway_dns_upstream_addr(&s), "223.5.5.5:53");
+        s.gateway_dns_upstream = "1.1.1.1".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "1.1.1.1:53");
+        s.gateway_dns_upstream = "1.1.1.1:5353".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "1.1.1.1:5353");
+        s.gateway_dns_upstream = "2001:db8::1".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "[2001:db8::1]:53");
+        s.gateway_dns_upstream = "[2001:db8::1]:5353".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "[2001:db8::1]:5353");
+        // 显式设置不可解析：回退 dns_servers 首个纯 IP 条目（跳过 DoH URL）
+        s.gateway_dns_upstream = "not-an-ip".into();
+        s.dns_servers = "https://dns.google/dns-query, 119.29.29.29, 223.5.5.5".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "119.29.29.29:53");
+        // 无纯 IP 条目：回退默认
+        s.dns_servers = "https://dns.google/dns-query".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "223.5.5.5:53");
+        // dns_servers 里的 IPv6 条目同样带方括号
+        s.gateway_dns_upstream = String::new();
+        s.dns_servers = "2400:3200::1".into();
+        assert_eq!(gateway_dns_upstream_addr(&s), "[2400:3200::1]:53");
+    }
+
+    #[test]
+    fn provider_dns_follows_setting() {
+        // provider 的 DNS 与主配置同源：custom 模式用自定义服务器，final 指其返回 tag
+        let mut a = hy2_named("主", "a.example.com");
+        a.dialer = "auto:sub:1".into();
+        let mut st = crate::state::State::default();
+        st.servers = vec![a];
+        st.subscriptions.push(crate::state::Subscription {
+            address: "https://example.com/sub".into(),
+            servers: vec![Node { name: "候选1".into(), protocol: Protocol::Vless, address: "c1.example.com".into(), port: 443, credential: "u1".into(), tls: true, sni: "c1.example.com".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        let ctx = sb_chain_ctx(&st, "server:1");
+        let s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29".into(), ..Default::default() };
+        let v = build_singbox_provider(&ctx, "auto:sub:1", 21001, &s).unwrap();
+        assert_eq!(v["dns"]["servers"][0]["server"], "119.29.29.29");
+        assert_eq!(v["dns"]["final"], "dns-local");
+        assert_eq!(v["route"]["final"], "proxy");
+        assert_eq!(v["route"]["default_domain_resolver"], "dns-local");
+        // remote 模式：final 为 dns-remote（与 sb_dns_servers 返回一致）
+        let s2 = Setting { dns_mode: "remote".into(), ..Default::default() };
+        let v2 = build_singbox_provider(&ctx, "auto:sub:1", 21001, &s2).unwrap();
+        assert_eq!(v2["dns"]["final"], "dns-remote");
+        assert!(v2["dns"]["servers"].as_array().unwrap().iter().any(|x| x["tag"] == "dns-local"));
     }
 
     #[test]

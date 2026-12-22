@@ -11,6 +11,80 @@ use crate::node::{normalize_network, Node, Protocol};
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
+/// 解析期节点上限（3.0.5）：恶意/异常订阅塞入海量行时截断，防内存爆涨。
+pub const MAX_PARSE_NODES: usize = 10_000;
+/// 跳过明细保留上限（3.0.5）：超过只计数，末尾汇总一条。
+pub const MAX_SKIPPED_KEPT: usize = 50;
+
+/// 跳过明细收集器：保留前 MAX_SKIPPED_KEPT 条，超出计数；
+/// finish 时按需追加「另有 N 条跳过未逐条列出」与节点截断汇总。
+#[derive(Default)]
+struct SkippedCollector {
+    kept: Vec<String>,
+    overflow: usize,
+}
+
+impl SkippedCollector {
+    fn push(&mut self, s: String) {
+        if self.kept.len() < MAX_SKIPPED_KEPT {
+            self.kept.push(s);
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn finish(mut self, truncated: bool) -> Vec<String> {
+        if self.overflow > 0 {
+            self.kept.push(format!("另有 {} 条跳过未逐条列出", self.overflow));
+        }
+        if truncated {
+            self.kept.push(format!("解析已达上限 {MAX_PARSE_NODES} 个节点，后续行已截断"));
+        }
+        self.kept
+    }
+}
+
+/// 跳过条目真实总数（3.0.5）：明细保留上限外只计数，finish 把溢出数
+/// 写进「另有 N 条跳过未逐条列出」汇总条；本函数还原真实总数
+/// （普通条目数 + 溢出数），节点截断汇总条不计入跳过数。
+pub fn skipped_total(skipped: &[String]) -> usize {
+    let mut total = 0usize;
+    for s in skipped {
+        if let Some(rest) = s.strip_prefix("另有 ") {
+            if let Some(n) = rest.split(' ').next().and_then(|x| x.parse::<usize>().ok()) {
+                total += n;
+            }
+        } else if s.starts_with("解析已达上限") {
+            // 节点截断汇总不是跳过条目
+        } else {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// 合并诊断与跳过明细（3.0.5）：去重保序，仍受 MAX_SKIPPED_KEPT 上限约束。
+fn merge_skipped(diag: Vec<String>, skipped: Vec<String>) -> Vec<String> {
+    let mut c = SkippedCollector::default();
+    let mut seen = std::collections::HashSet::new();
+    for s in diag.into_iter().chain(skipped) {
+        if seen.insert(s.clone()) {
+            c.push(s);
+        }
+    }
+    c.finish(false)
+}
+
+/// 端口校验（3.0.5）：as_u64 后须在 1..=65535，不再 as u16 截断；
+/// 缺失/0/越界返回带原因的 Err 文案（调用方记入 skipped）。
+fn checked_port(raw: Option<u64>, name: &str) -> std::result::Result<u16, String> {
+    match raw {
+        Some(v) if (1..=65535).contains(&v) => Ok(v as u16),
+        Some(v) => Err(format!("{name}: 端口 {v} 不合法（须在 1–65535 之间）")),
+        None => Err(format!("{name}: 端口缺失或不合法")),
+    }
+}
+
 pub fn parse_subscription_text(text: &str, group: &str) -> Vec<Node> {
     parse_subscription_report(text, group).0
 }
@@ -93,21 +167,45 @@ pub fn parse_subscription_report(text: &str, group: &str) -> (Vec<Node>, Vec<Str
             }
         }
     }
-    // 再试 Clash YAML / sing-box JSON
+    // 再试 Clash YAML / sing-box JSON。结构化尝试的失败原因与跳过明细
+    // 先记入 diag：最终 0 节点时与链接行跳过明细合并返回，诊断不丢（3.0.5）。
+    let looks_structured = trimmed.starts_with('{') || trimmed.contains("proxies:");
+    let mut diag: Vec<String> = Vec::new();
     if trimmed.starts_with('{') {
-        if let Ok((nodes, skipped)) = parse_singbox_json_report(trimmed, group) {
-            if !nodes.is_empty() {
-                return (nodes, skipped);
+        match parse_singbox_json_report(trimmed, group) {
+            Ok((nodes, skipped)) => {
+                if !nodes.is_empty() {
+                    return (nodes, skipped);
+                }
+                diag.extend(skipped);
+            }
+            Err(e) => {
+                if looks_structured {
+                    diag.push(format!("sing-box JSON 解析失败: {e}"));
+                }
             }
         }
     }
-    if let Ok((nodes, skipped)) = parse_clash_yaml_report(trimmed, group) {
-        if !nodes.is_empty() {
-            return (nodes, skipped);
+    match parse_clash_yaml_report(trimmed, group) {
+        Ok((nodes, skipped)) => {
+            if !nodes.is_empty() {
+                return (nodes, skipped);
+            }
+            diag.extend(skipped);
+        }
+        Err(e) => {
+            if looks_structured {
+                diag.push(format!("Clash YAML 解析失败: {e}"));
+            }
         }
     }
-    // 最后当作明文链接列表
-    parse_link_lines_report(trimmed, group)
+    // 最后当作明文链接列表；0 节点时把结构化诊断一并带出
+    let (nodes, skipped) = parse_link_lines_report(trimmed, group);
+    if nodes.is_empty() && !diag.is_empty() {
+        (nodes, merge_skipped(diag, skipped))
+    } else {
+        (nodes, skipped)
+    }
 }
 
 fn is_wg_conf(text: &str) -> bool {
@@ -164,15 +262,22 @@ fn parse_wg_conf(text: &str) -> Result<Node> {
     if public_key.is_empty() {
         return Err(anyhow::anyhow!("[Peer] 缺少 PublicKey"));
     }
-    // Endpoint 形如 host:port，IPv6 为 [addr]:port
+    // Endpoint 形如 host:port，IPv6 为 [addr]:port。端口解析失败或为 0
+    // 直接报错（3.0.5），不再静默默认 51820——错端口的节点连不上还难排查。
+    let parse_endpoint_port = |p: &str| -> Result<u16> {
+        match p.trim().parse::<u16>() {
+            Ok(v) if v > 0 => Ok(v),
+            _ => Err(anyhow::anyhow!("[Peer] Endpoint 端口不合法: {endpoint}")),
+        }
+    };
     let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
         match rest.split_once("]:") {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(51820)),
-            None => return Err(anyhow::anyhow!("[Peer] Endpoint 格式不正确: {endpoint}")),
+            Some((h, p)) if !h.is_empty() => (h.to_string(), parse_endpoint_port(p)?),
+            _ => return Err(anyhow::anyhow!("[Peer] Endpoint 格式不正确: {endpoint}")),
         }
     } else {
         match endpoint.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() => (h.to_string(), p.parse::<u16>().unwrap_or(51820)),
+            Some((h, p)) if !h.is_empty() => (h.to_string(), parse_endpoint_port(p)?),
             _ => return Err(anyhow::anyhow!("[Peer] 缺少或 Endpoint 格式不正确: {endpoint}")),
         }
     };
@@ -193,25 +298,41 @@ fn parse_wg_conf(text: &str) -> Result<Node> {
 }
 
 fn parse_link_lines_report(text: &str, group: &str) -> (Vec<Node>, Vec<String>) {
-    let mut nodes = Vec::new();
-    let mut skipped = Vec::new();
-    for l in text.lines() {
-        let l = l.trim();
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut skipped = SkippedCollector::default();
+    let mut truncated = false;
+    for (i, raw) in text.lines().enumerate() {
+        let l = raw.trim();
         if l.is_empty() {
             continue;
         }
+        // 节点达上限即停（3.0.5）：后续行不再解析，防海量行爆内存
+        if nodes.len() >= MAX_PARSE_NODES {
+            truncated = true;
+            break;
+        }
+        let ln = i + 1;
         match parse_link(l) {
             Ok(mut n) => {
+                // 产出节点再校验（3.0.5）：端口 0 或地址空的节点不可用，跳过记原因
+                if n.port == 0 {
+                    skipped.push(format!("第 {ln} 行：{} 节点端口为 0，已跳过", n.name));
+                    continue;
+                }
+                if n.address.trim().is_empty() {
+                    skipped.push(format!("第 {ln} 行：{} 节点服务器地址为空，已跳过", n.name));
+                    continue;
+                }
                 n.group = group.to_string();
                 nodes.push(n);
             }
             Err(e) => {
                 let scheme = l.split("://").next().unwrap_or("?").chars().take(16).collect::<String>();
-                skipped.push(format!("{scheme} 链接跳过: {e}"));
+                skipped.push(format!("第 {ln} 行：{scheme} 链接跳过: {e}"));
             }
         }
     }
-    (nodes, skipped)
+    (nodes, skipped.finish(truncated))
 }
 
 fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<String>)> {
@@ -221,11 +342,16 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
         .and_then(|p| p.as_sequence())
         .cloned()
         .unwrap_or_default();
-    let mut out = Vec::new();
-    let mut skipped = Vec::new();
+    let mut out: Vec<Node> = Vec::new();
+    let mut skipped = SkippedCollector::default();
+    let mut truncated = false;
     for p in proxies {
+        // 节点达上限即停（3.0.5），与链接行解析同口径
+        if out.len() >= MAX_PARSE_NODES {
+            truncated = true;
+            break;
+        }
         let get = |k: &str| p.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let port: u16 = p.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
         let proto = match get("type").as_str() {
             "vmess" => Protocol::Vmess,
             "vless" => Protocol::Vless,
@@ -244,6 +370,19 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
             skipped.push(format!("{}: 不支持的协议 {}", get("name"), get("type")));
             continue;
         }
+        // 字段校验（3.0.5）：服务器地址为空、端口缺失/0/越界一律跳过记原因，
+        // 端口不再 as u16 截断（70000 会被截成 4464 悄悄连错端口）
+        if get("server").trim().is_empty() {
+            skipped.push(format!("{}: 服务器地址为空", get("name")));
+            continue;
+        }
+        let port = match checked_port(p.get("port").and_then(|x| x.as_u64()), &get("name")) {
+            Ok(v) => v,
+            Err(e) => {
+                skipped.push(e);
+                continue;
+            }
+        };
         // Clash Meta 的 ws-opts / grpc-opts / h2-opts 嵌套结构与旧版平铺字段都要认
         let nested_str = |opts: &str, key: &str| -> String {
             p.get(opts).and_then(|o| o.get(key)).and_then(|x| x.as_str()).unwrap_or("").to_string()
@@ -361,7 +500,7 @@ fn parse_clash_yaml_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<St
             ..Default::default()
         });
     }
-    Ok((out, skipped))
+    Ok((out, skipped.finish(truncated)))
 }
 
 fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<String>)> {
@@ -371,8 +510,15 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
         .and_then(|o| o.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut out = Vec::new();
+    let mut out: Vec<Node> = Vec::new();
+    let mut skipped = SkippedCollector::default();
+    let mut truncated = false;
     for o in outbounds {
+        // 节点达上限即停（3.0.5），与链接行解析同口径
+        if out.len() >= MAX_PARSE_NODES {
+            truncated = true;
+            break;
+        }
         let ty = o.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let proto = match ty {
             "vmess" => Protocol::Vmess,
@@ -388,11 +534,24 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
             "wireguard" => Protocol::Wireguard,
             _ => continue, // selector / urltest / direct / block 等不是节点，跳过
         };
+        // 字段校验（3.0.5）：与 Clash 同口径，地址为空/端口不合法跳过记原因
+        let tag = o.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if o.get("server").and_then(|x| x.as_str()).unwrap_or("").trim().is_empty() {
+            skipped.push(format!("{tag}: 服务器地址为空"));
+            continue;
+        }
+        let port = match checked_port(o.get("server_port").and_then(|x| x.as_u64()), &tag) {
+            Ok(v) => v,
+            Err(e) => {
+                skipped.push(e);
+                continue;
+            }
+        };
         out.push(Node {
-            name: o.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            name: tag,
             protocol: proto,
             address: o.get("server").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            port: o.get("server_port").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+            port,
             // tuic/juicity 的 uuid 存 username、password 存 credential；其余协议 uuid/password 二选一进 credential
             credential: if matches!(proto, Protocol::Tuic | Protocol::Juicity) {
                 o.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string()
@@ -458,6 +617,10 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
         .cloned()
         .unwrap_or_default();
     for e in endpoints {
+        if out.len() >= MAX_PARSE_NODES {
+            truncated = true;
+            break;
+        }
         if e.get("type").and_then(|x| x.as_str()) != Some("wireguard") {
             continue;
         }
@@ -465,11 +628,24 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
         let Some(peer) = e.get("peers").and_then(|p| p.as_array()).and_then(|a| a.first()) else {
             continue;
         };
+        // 字段校验（3.0.5）：peer 地址为空/端口不合法跳过记原因，不再默认 51820
+        let tag = e.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if peer.get("address").and_then(|x| x.as_str()).unwrap_or("").trim().is_empty() {
+            skipped.push(format!("{tag}: 服务器地址为空"));
+            continue;
+        }
+        let port = match checked_port(peer.get("port").and_then(|x| x.as_u64()), &tag) {
+            Ok(v) => v,
+            Err(err) => {
+                skipped.push(err);
+                continue;
+            }
+        };
         out.push(Node {
-            name: e.get("tag").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            name: tag,
             protocol: Protocol::Wireguard,
             address: peer.get("address").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            port: peer.get("port").and_then(|x| x.as_u64()).unwrap_or(51820) as u16,
+            port,
             network: "udp".into(),
             group: group.to_string(),
             wg_private_key: e.get("private_key").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -481,7 +657,7 @@ fn parse_singbox_json_report(text: &str, group: &str) -> Result<(Vec<Node>, Vec<
             ..Default::default()
         });
     }
-    Ok((out, Vec::new()))
+    Ok((out, skipped.finish(truncated)))
 }
 
 /// sing-box JSON 的地址字段可能是字符串或字符串数组，统一成逗号分隔串
@@ -717,6 +893,86 @@ mod tests {
         let (nodes, skipped) = parse_subscription_report(links, "t");
         assert_eq!(nodes.len(), 1);
         assert_eq!(skipped.len(), 2, "{skipped:?}");
+        // 跳过明细带行号（3.0.5）
+        assert!(skipped[0].contains("第 2 行"), "{skipped:?}");
+        assert!(skipped[1].contains("第 3 行"), "{skipped:?}");
+    }
+
+    #[test]
+    fn parse_limits_truncate_huge_input() {
+        // 200k 行极小链接：节点截断在上限且有截断汇总，不爆内存
+        let mut text = String::new();
+        for i in 0..200_000 {
+            text.push_str(&format!("vless://u@example.com:443#n{i}\n"));
+        }
+        let (nodes, skipped) = parse_link_lines_report(&text, "t");
+        assert_eq!(nodes.len(), MAX_PARSE_NODES);
+        assert!(skipped.iter().any(|s| s.contains("解析已达上限 10000")), "{skipped:?}");
+        // 跳过明细超上限只保留前 50 条 + 汇总
+        let mut bad = String::new();
+        for i in 0..200 {
+            bad.push_str(&format!("foo{i}://bar\n"));
+        }
+        let (nodes2, skipped2) = parse_link_lines_report(&bad, "t");
+        assert!(nodes2.is_empty());
+        assert_eq!(skipped2.len(), MAX_SKIPPED_KEPT + 1, "{skipped2:?}");
+        assert!(skipped2[0].contains("第 1 行"), "{skipped2:?}");
+        assert!(skipped2.last().unwrap().contains("另有 150 条跳过未逐条列出"), "{skipped2:?}");
+        // skipped_total 还原真实总数（50 明细 + 150 溢出 = 200）
+        assert_eq!(skipped_total(&skipped2), 200);
+        assert_eq!(skipped_total(&skipped), 0, "截断汇总不计入跳过数");
+        // 恰好等于上限且无后续行：不误报截断
+        let mut exact = String::new();
+        for i in 0..MAX_PARSE_NODES {
+            exact.push_str(&format!("vless://u@example.com:443#n{i}\n"));
+        }
+        let (nodes3, skipped3) = parse_link_lines_report(&exact, "t");
+        assert_eq!(nodes3.len(), MAX_PARSE_NODES);
+        assert!(!skipped3.iter().any(|s| s.contains("截断")), "{skipped3:?}");
+    }
+
+    #[test]
+    fn clash_and_singbox_port_and_server_validation() {
+        // Clash 端口 70000 不再截断成 4464，跳过并记原因；空 server 同样跳过
+        let yaml = "proxies:\n  - {name: BAD-PORT, type: vless, server: example.com, port: 70000, uuid: u1}\n  - {name: NO-SERVER, type: vless, server: '', port: 443, uuid: u1}\n  - {name: ZERO-PORT, type: vless, server: example.com, port: 0, uuid: u1}\n  - {name: OK-01, type: vless, server: example.com, port: 443, uuid: u1}\n";
+        let (nodes, skipped) = parse_clash_yaml_report(yaml, "t").unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "OK-01");
+        assert_eq!(skipped.len(), 3, "{skipped:?}");
+        assert!(skipped.iter().any(|s| s.contains("70000")), "{skipped:?}");
+        assert!(skipped.iter().any(|s| s.contains("服务器地址为空")), "{skipped:?}");
+        // 经订阅入口同样能看到端口诊断（0 节点时结构化诊断保留）
+        let yaml_bad_only = "proxies:\n  - {name: BAD-PORT, type: vless, server: example.com, port: 70000, uuid: u1}\n";
+        let (nodes2, skipped2) = parse_subscription_report(yaml_bad_only, "t");
+        assert!(nodes2.is_empty());
+        assert!(skipped2.iter().any(|s| s.contains("70000")), "{skipped2:?}");
+        // sing-box JSON 同口径
+        let json = r#"{"outbounds":[{"type":"vless","tag":"BAD","server":"example.com","server_port":70000,"uuid":"u1"},{"type":"vless","tag":"OK","server":"example.com","server_port":443,"uuid":"u1"}]}"#;
+        let (nodes3, skipped3) = parse_singbox_json_report(json, "t").unwrap();
+        assert_eq!(nodes3.len(), 1);
+        assert!(skipped3.iter().any(|s| s.contains("70000")), "{skipped3:?}");
+        // 结构化文本解析失败时诊断保留（坏 JSON 以 { 开头）
+        let (nodes4, skipped4) = parse_subscription_report("{not json", "t");
+        assert!(nodes4.is_empty());
+        assert!(skipped4.iter().any(|s| s.contains("sing-box JSON 解析失败")), "{skipped4:?}");
+    }
+
+    #[test]
+    fn wg_conf_bad_endpoint_port_errors() {
+        let conf = "[Interface]\nPrivateKey = BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\nAddress = 172.16.0.2/32\n\n[Peer]\nPublicKey = CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=\nEndpoint = engage.cloudflareclient.com:2408\n";
+        assert!(parse_wg_conf(conf).is_ok());
+        // 端口非数字 / 0 / 越界：Err，不再默认 51820
+        for bad_port in ["abc", "0", "70000", ""] {
+            let bad = conf.replace(":2408", &format!(":{bad_port}"));
+            let e = parse_wg_conf(&bad).unwrap_err().to_string();
+            assert!(e.contains("Endpoint"), "{bad_port}: {e}");
+            let (nodes, skipped) = parse_subscription_report(&bad, "t");
+            assert!(nodes.is_empty());
+            assert!(skipped[0].contains("Endpoint"), "{skipped:?}");
+        }
+        // IPv6 endpoint 坏端口同样 Err
+        let bad6 = conf.replace("engage.cloudflareclient.com:2408", "[2606:4700:d0::a29f:c001]:xyz");
+        assert!(parse_wg_conf(&bad6).is_err());
     }
 
     #[test]
