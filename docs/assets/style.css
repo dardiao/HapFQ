@@ -38,6 +38,13 @@ nav{position:sticky;top:0;z-index:50;background:color-mix(in srgb,var(--bg) 88%,
 .btn-ghost{border:1px solid var(--line);color:var(--text);background:var(--card)}
 .btn-ghost:hover{text-decoration:none;border-color:var(--accent)}
 .hero-note{color:var(--muted);font-size:13px}
+/* 纯浏览器版最终版（v2.6.17）hero 卡 */
+.legacy{max-width:760px;margin:26px auto 0;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;text-align:left}
+.legacy .tagline{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.legacy .tagline b{font-size:16px}
+.legacy .final{font-size:12px;border-radius:999px;padding:2px 10px;border:1px solid var(--line);color:var(--muted)}
+.legacy p{color:var(--muted);font-size:14px;margin:10px 0 14px}
+.legacy .btn{padding:9px 20px;font-size:14px}
 /* mock window */
 .mock{max-width:880px;margin:38px auto 0;background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;text-align:left;box-shadow:0 24px 60px rgba(0,0,0,.35)}
 .mock-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--card2);border-bottom:1px solid var(--line)}
