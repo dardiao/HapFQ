@@ -1,6 +1,9 @@
 # 更新日志
 
 HapFQ 各版本变更记录（新版本在前）。
+- 3.0.18：说明文字统一专用类 .desc（用户决定）：carddesc、段落 span.muted、div.muted 三种说明写法合一，样式只定义一处（11.5px、#94a3b8、行高 1.6）；.muted 只留行内功能灰字（状态/时间/提示槽）。视觉与 3.0.17 一致。
+- 3.0.17：说明文字样式补漏（用户真机截图）：设置页 TUN/网关等 div.muted 说明段落此前未被 3.0.16 的选择器覆盖，现与全站说明统一 11.5px、#94a3b8。
+- 3.0.16：说明文字与正文拉开层次（用户红框标注）：卡片说明与段落说明字号 12.5/12px → 11.5px、颜色 #64748b → #94a3b8；行内功能性 muted 文案（状态、时间等）不变。3.0.15 补丁包有缺陷（版本号未升、误带回 3.0.13 的 hapfq.iss）已作废、未打 tag，本版在 3.0.14 基线上重出。
 - 3.0.14：修 Windows 安装器 PrepareToInstall 核心残留复查的 PowerShell 引号：CoreProcessPipeline 的 $dirs 路径原用双引号，嵌在 -Command "..." 里会被命令行解析剥掉，路径（含空格的 Program Files）裸露致脚本解析失败、退出码 1 被误判为「1 个核心残留」，安装必中止。改单引号（与 $names 同口径）并加结构回归测试。v3.0.13 若已打 tag 未发布/已发布均以本版为准，本版合并其全部内容（以下 3.0.13 条目）。
 - 3.0.13：修 CI Inno 编译失败第二处：紧急恢复快捷方式 Parameters 里的 PowerShell 脚本块花括号被 Inno 当常量解析（Unknown constant），开括号改 {{ 转义（[Code] 段字符串不展开常量，不受影响）。v3.0.12 tag 已推但 CI 红、未发布，本版合并其全部内容（以下 3.0.12 条目）。
 - 3.0.12：修 CI Inno 编译失败：ArchitecturesAllowed/InstallIn64BitMode 的 x64 值在 Inno Setup 6.7.1 已被移除（6.5 起改名 x64compatible），ISCC 解析 [Setup] 即报错。改回 x64compatible（与 3.0.4 同值；ARM64 Windows 可经模拟安装 x64 包）。v3.0.11 tag 已推但 CI 红、未发布，本版合并其全部内容（以下 3.0.11 条目）。
