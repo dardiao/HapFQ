@@ -1176,7 +1176,7 @@ async function loadNet(){try{const d=await api('net');
  const mi=$('mirrorInput');if(mi&&document.activeElement!==mi)mi.value=(d.mirrors&&d.mirrors.length)?d.mirrors.map(m=>m.mirror).join('\n'):(d.githubMirror||'');
  applyRouteModeUi(d.downloadRouteMode||'auto');
  renderRouteTest(d);
-  syncAppProxyVis();syncCselLabels();}
+  syncCselLabels();
  const au=$('autoUpdSel');if(au&&document.activeElement!==au){au.value=d.autoUpdateDownload?'true':'false';syncCselLabels();}
 }catch(e){}}
 async function saveMirror(){const t=toast('正在保存加速镜像…','info',undefined,{key:'mirror-save'});try{const d=await api('net/mirror',{method:'PUT',body:JSON.stringify({mirror:$('mirrorInput').value})});
