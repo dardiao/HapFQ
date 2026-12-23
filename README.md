@@ -7,7 +7,7 @@ HapFQ 是运行在 macOS 与 Windows 上的代理客户端管理程序：以守�
 本项目不自研代理协议握手，真正跑流量的是外部核心子进程（官方 Xray / sing-box）。
 HapFQ 只做管理面：节点与订阅管理、配置生成、进程与系统代理 / TUN 编排。
 
-当前版本：3.0.28。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：3.0.29。各版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 核心功能
 

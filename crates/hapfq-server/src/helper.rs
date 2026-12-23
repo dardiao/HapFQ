@@ -218,6 +218,18 @@ fn pkg_uid_allowed(uid: u32, console: Option<u32>) -> bool {
     uid == 0 || console == Some(uid)
 }
 
+/// Windows 更新属主判定：setup 与更新请求文件属主各自须为数据目录属主
+/// （交互用户）、Administrators 组（S-1-5-32-544）或 SYSTEM（S-1-5-18）。
+/// 全新安装后守护由安装器以管理员令牌拉起，下载的 setup 与写的请求文件
+/// 属主落成 Administrators 组（真机 3.0.27→3.0.28 误拒），与 macOS 侧
+/// root 可信同口径：能以管理员/SYSTEM 身份写文件者本就能装任何东西，
+/// 放行不扩大攻击面；其他本地普通用户（非数据目录属主）塞包仍拒绝。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win_update_owners_allowed(setup_sid: &str, request_sid: &str, data_sid: &str) -> bool {
+    let trusted = |sid: &str| sid == data_sid || sid == "S-1-5-32-544" || sid == "S-1-5-18";
+    trusted(setup_sid) && trusted(request_sid)
+}
+
 /// 对端 uid 放行判定（fail-closed）：root 或控制台用户放行；
 /// 控制台 uid 取不到时仅 root 放行；对端 uid 取不到一律拒绝。
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -2075,15 +2087,16 @@ fn win_owner_sid_string(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Windows M3 属主校验：setup 文件、更新请求文件、数据目录（setup 祖父 .hapfq）
-/// 三者属主 SID 必须一致（包与请求都由守护以同一用户身份落盘，不一致即有人塞包）。
+/// Windows M3 属主校验：setup 与更新请求文件属主各自须为数据目录（setup 祖父
+/// .hapfq）属主、Administrators 组或 SYSTEM（判定见 win_update_owners_allowed；
+/// 全新安装后守护带管理员令牌时两者属主为 Administrators 组，旧三方全等口径误拒）。
 #[cfg(target_os = "windows")]
 fn win_check_setup_owner(canon: &Path) -> Result<(), String> {
     let setup_sid = win_owner_sid_string(canon)?;
     let request_sid = win_owner_sid_string(&win_update_request_path())?;
     let data_dir = canon.parent().and_then(|p| p.parent()).ok_or("安装包路径无数据目录")?;
     let data_sid = win_owner_sid_string(data_dir)?;
-    if setup_sid == request_sid && setup_sid == data_sid {
+    if win_update_owners_allowed(&setup_sid, &request_sid, &data_sid) {
         Ok(())
     } else {
         Err(format!(
@@ -2706,6 +2719,20 @@ mod tests {
         assert!(pkg_uid_allowed(501, Some(501)));
         assert!(!pkg_uid_allowed(502, Some(501)));
         assert!(!pkg_uid_allowed(501, None));
+        // Windows 更新属主判定矩阵：数据目录属主/Administrators/SYSTEM 可信，
+        // 其他普通用户任一处出现即拒绝（真机全新安装后 setup+请求属主为
+        // Administrators 组、数据目录为交互用户，须放行）
+        let user = "S-1-5-21-1423704039-2183796036-389393880-1001";
+        let other = "S-1-5-21-1423704039-2183796036-389393880-1002";
+        assert!(win_update_owners_allowed(user, user, user));
+        assert!(win_update_owners_allowed("S-1-5-32-544", "S-1-5-32-544", user));
+        assert!(win_update_owners_allowed("S-1-5-18", "S-1-5-18", user));
+        assert!(win_update_owners_allowed("S-1-5-32-544", user, user));
+        assert!(win_update_owners_allowed(user, "S-1-5-18", user));
+        assert!(!win_update_owners_allowed(other, other, user));
+        assert!(!win_update_owners_allowed(other, user, user));
+        assert!(!win_update_owners_allowed(user, other, user));
+        assert!(!win_update_owners_allowed("S-1-5-32-545", user, user));
         // 上游解析：IP 补 53、IP:端口原样、不合法报错、空走回退
         assert_eq!(resolve_dns_upstream("1.1.1.1").unwrap(), SocketAddr::from(([1, 1, 1, 1], 53)));
         assert_eq!(resolve_dns_upstream("1.1.1.1:5353").unwrap(), SocketAddr::from(([1, 1, 1, 1], 5353)));
