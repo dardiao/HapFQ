@@ -9,7 +9,8 @@ body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin
 ::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:99px;border:2px solid transparent;background-clip:content-box}
 ::-webkit-scrollbar-thumb:hover{background:#94a3b8;border:2px solid transparent;background-clip:content-box}
 ::-webkit-scrollbar-track{background:transparent}
-header{display:flex;align-items:center;gap:12px;padding:10px 20px;background:#fff;border-bottom:1px solid var(--border);flex-wrap:wrap}
+header{display:flex;align-items:center;gap:12px;padding:4px 16px;background:#fff;border-bottom:1px solid var(--border);flex-wrap:nowrap;min-width:0}
+header .pill{white-space:nowrap;flex:none}
 .logo{font-size:20px;font-weight:700}.logo span{color:var(--accent)}
 .pill{font-size:12px;padding:3px 10px;border-radius:999px;background:#f1f5f9;color:var(--muted)}
 .pill.on{background:#dcfce7;color:var(--ok);font-weight:600}
@@ -87,8 +88,11 @@ button.dlg-danger-solid{background:var(--bad);border-color:var(--bad);color:#fff
 button.dlg-danger-solid:hover{background:#b91c1c;border-color:#b91c1c}
 .hidden{display:none}
 .topbar{position:sticky;top:0;z-index:20;background:#fff}
-#tabNav{display:flex;gap:4px;padding:0 16px;background:#fff;border-bottom:1px solid var(--border);flex-wrap:wrap}
-#tabNav button{background:none;color:#334155;border:0;border-bottom:2px solid transparent;border-radius:0;padding:9px 14px;font-size:14px;height:auto}
+#tabNav{display:flex;gap:2px;padding:0;background:none;border-bottom:0;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;min-width:0;margin-left:auto}
+#tabNav::-webkit-scrollbar{display:none}
+#tabNav button{background:none;color:#334155;border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px 12px;font-size:14px;height:auto;white-space:nowrap;flex:none}
+@media(max-width:980px){header{gap:8px;padding:4px 10px}#tabNav button{padding:10px 8px;font-size:13px}}
+@media(max-width:760px){#corePill{display:none}}
 #tabNav button:hover{background:none;color:var(--accent)}
 #tabNav button.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:700}
 .page{margin-top:4px}
@@ -249,14 +253,14 @@ input,textarea{max-width:100%}
 <p class="row"><button onclick="withBusy(this,login)">登录</button> <button class="ghost" onclick="withBusy(this,register)">首次注册</button> <span class="muted" id="loginMsg"></span></p></div>
 <div id="app" class="hidden">
 <div class="topbar"><header><div class="logo">Hap<span>FQ</span></div><span class="pill" id="verPill">…</span><a class="pill hidden" id="updBadge" target="_blank" rel="noopener" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;text-decoration:none;font-weight:600"></a><span class="pill" id="corePill">核心未运行</span><span class="pill hidden" id="rsWarnPill" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;font-weight:600;cursor:pointer" onclick="switchTab('rules')"></span><span class="pill hidden" id="trayPill" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;font-weight:600;cursor:pointer" title="托盘图标已关闭（退出托盘或设置关闭）。点此重新打开托盘" onclick="restoreTray()">托盘已关闭 · 点击恢复</span><label class="coreswitch" title="启动 / 停止核心"><input type="checkbox" id="coreSwitch" onchange="coreToggle(this)"><span class="track"><span class="knob"></span></span></label><button id="helpBtn" class="helpbtn" title="使用帮助" onclick="startTour()">?</button>
-<span style="flex:1"></span><div class="avatarwrap"><button class="avatar" onclick="toggleAvatarMenu(event)" title="账号"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button><div class="avatarmenu" id="avatarMenu"><div class="amhead">已登录</div><button onclick="openSessions()">管理会话</button><button onclick="logout()">退出登录</button></div></div></header>
 <nav id="tabNav">
 <button data-tab="nodes" class="active" onclick="switchTab('nodes')">节点</button>
 <button data-tab="rules" onclick="switchTab('rules')">分流规则</button>
 <button data-tab="traffic" onclick="switchTab('traffic')">连接与流量</button>
 <button data-tab="settings" onclick="switchTab('settings')">设置</button>
 <button data-tab="update" onclick="switchTab('update')">更新与备份</button>
-</nav></div>
+</nav><div class="avatarwrap"><button class="avatar" onclick="toggleAvatarMenu(event)" title="账号"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg></button><div class="avatarmenu" id="avatarMenu"><div class="amhead">已登录</div><button onclick="openSessions()">管理会话</button><button onclick="logout()">退出登录</button></div></div></header>
+</div>
 <main>
 <section id="page-nodes" class="page">
 <div class="card importcard"><div class="cardhead"><h3>导入</h3><span style="flex:1"></span><button class="chevbtn" id="importToggle" onclick="toggleImport()" title="折叠/展开"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button></div><div id="importBody">
