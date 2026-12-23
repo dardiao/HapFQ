@@ -187,13 +187,6 @@ body{padding-bottom:46px;overflow-x:hidden}
 .sb .cselmenu button{color:#1e293b}
 .sb .cselmenu button:hover{background:#eef4ff}
 .sb .cselmenu button.on{color:#93c5fd}
-.autostrip{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
-#autoStrip .autostrip{margin:8px 0 10px}
-#autoStrip .autostrip button{max-width:100%;white-space:normal;text-align:left;line-height:1.35;height:auto;min-height:28px;padding-top:4px;padding-bottom:4px}
-.autostrip button{display:inline-flex;align-items:center;gap:6px;background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3;border-radius:999px;padding:0 12px;height:28px;font-size:12.5px;cursor:pointer}
-.autostrip button:hover{background:#e0e7ff}
-.autostrip button.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.autostrip svg{width:12px;height:12px;flex:none}
 .presetBtn.on{font-weight:700;border-color:var(--accent);color:var(--accent);background:var(--accent-bg)}
 #page-settings .card,#page-rules .card,#page-update .card{padding:16px 18px}
 #page-settings .row{margin:9px 0}
@@ -282,7 +275,6 @@ input,textarea{max-width:100%}
 <button onclick="withBusy(this,()=>pingAll('http'))">全部真测速</button> <button onclick="withBusy(this,()=>pingAll('tcp'))">全部 TCPing</button> <button class="ghost" onclick="withBusy(this,cleanupTimeout)" title="删除真测速为 timeout 的订阅节点（当前连接与自动组出口受保护）">清理超时节点</button>
 <span class="muted" id="pingMsg"></span></div>
 <div class="subtools" id="subTools"></div>
-<div id="autoStrip"></div>
 <div id="groups"><div class="card"><div class="empty">正在读取节点…</div></div></div>
 <div id="logPanel"><div class="row"><strong style="font-size:13.5px">日志</strong>
 <input id="logFilter" placeholder="过滤（关键字）" style="width:200px" oninput="debounceLoadLogs()">
@@ -740,7 +732,7 @@ function autoExitText(){const cs=connInfo();if(!cs||!(cs.locator||'').startsWith
 let curTab='all';let latDesc=false;let importOpen=true;
 const TOUR=[
  {sel:'.importcard',title:'一、导入节点',text:'把机场订阅链接或节点链接粘贴到这里，点「导入」。也可以用二维码图片导入。'},
- {sel:'#autoStrip .autostrip button',fallback:'.tablewrap',title:'二、选自动选最快',text:'点这一行「自动选最快」，程序会实时探测候选节点、自动用当前最快的出口。也可以点任意单个节点固定使用。'},
+ {sel:'#subTabs',fallback:'.tablewrap',title:'二、选择节点',text:'点任意节点即可固定使用该节点；切到某个分组标签页，点「自动选最快」可让程序实时探测候选节点、自动用当前最快的出口。'},
  {sel:'.coreswitch',title:'三、打开核心开关',text:'打开顶部的核心开关，代理核心开始运行。关掉它会一步关掉核心、TUN 和系统代理。'},
  {sel:'#sbTunBtn',selEnd:'#sbRuleMode',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'在底部状态栏二选一：开 TUN 让全机流量走代理，或开系统代理（规则/全局）。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
 let tourIdx=0;
@@ -807,19 +799,6 @@ function nodeRow(n,conn,subName){const sel=conn===n.locator;
  <td>${esc(subName)}</td>
  <td>${latCell(n)}</td>
  <td><div class="opsmenu"><button class="ghost" data-loc="${esc(n.locator)}" onclick="event.stopPropagation();toggleOpsMenu(this)">操作 ${CARET_SVG}</button></div></td></tr>`;}
-// 自动组选择器（表格上方独立一行，表格内只留节点行）：chip 点击连接自动组，
-// 已连接时显示当前出口与延迟。all 标签显示全部分组 chips，单组标签只显示本组。
-function autoChip(seg,conn){const isAuto=conn===seg.autoLoc;
- const cand=isAuto&&stateData.connectedServer&&stateData.connectedServer[0]?(stateData.connectedServer[0].autoCandidates||''):seg.nodes.length;
- const exitTxt=isAuto?autoExitText():null;
- const delay=isAuto&&connInfo()&&connInfo().autoCurrent&&connInfo().autoCurrent.delayMs!=null?(' · '+connInfo().autoCurrent.delayMs+'ms'):'';
- const tail=isAuto?(' · 已连接'+(exitTxt?(' · '+exitTxt):'')+delay):'';
- const ad=autoDialerOf(seg.autoLoc);
- const adMark=ad?(ad.dialerMissing?'<span class="chainmark bad" title="前置节点已不存在">前置已不存在</span>':`<span class="chainmark" title="${esc(ad.chain||'')}">⇢经 ${esc(ad.dialerName||'')}</span>`):'';
- return `<span style="display:inline-flex;gap:4px;align-items:center"><button class="${isAuto?'on':''}" onclick="connect('${escJs(seg.autoLoc)}')" title="连接该组的自动选最快">${BOLT_SVG} ${esc(seg.title)} · 自动选最快（${cand} 个候选）${esc(tail)}</button>${adMark}<button class="ghost sm" onclick="openDialerPicker('${escJs(seg.autoLoc)}')" title="为该自动组设置前置节点（链式代理）">前置</button></span>`;}
-function renderAutoStrip(segs,conn){const box=$('autoStrip');if(!box)return;
- const list=curTab==='all'?segs:segs.filter(x=>x.key===curTab);
- box.innerHTML=list.length?('<div class="autostrip">'+list.map(sg=>autoChip(sg,conn)).join('')+'</div>'):'';}
 async function groupOp(body,okMsg){return busyGuard('group',async()=>{try{await api('groups',{method:'POST',body:JSON.stringify(body)});if(okMsg)toast(okMsg,'ok');refresh();}catch(e){toast('分组操作失败：'+e.message,'err');}});}
 async function createGroup(){const name=await inputDialog({key:'group-create',title:'新建分组',message:'输入新分组名',confirmText:'创建'});if(!name)return;await groupOp({action:'create',name},'分组已创建');}
 async function renameGroup(idx){const cur=idx===0?(stateData.manualGroupName||'手动节点'):(stateData.manualGroups||[])[idx-1];const name=await inputDialog({key:'group-rename:'+idx,title:'分组改名',message:'输入新的分组名',value:cur||'',confirmText:'保存'});if(!name)return;await groupOp({action:'rename',index:idx,name},'分组已改名');}
@@ -846,6 +825,7 @@ function renderSubTabs(segs){const total=segs.reduce((a,x)=>a+x.nodes.length,0);
  let tools='';
  if(seg&&seg.sub){const s=seg.sub;tools=`<span class="muted">${subUsageHtml(s)}${s.updatedAt?' · 更新于 '+new Date(s.updatedAt*1000).toLocaleString():''}</span>
  <button onclick="connect('${escJs(seg.autoLoc)}')">自动选最快</button>
+ <button class="ghost" onclick="openDialerPicker('${escJs(seg.autoLoc)}')" title="为该自动组设置前置节点（链式代理）">前置</button>
  <button onclick="pingGroup(${seg.idx})">本组真测速</button>
  <button onclick="updateSubIdx(${seg.idx})">更新订阅</button>
  <button class="ghost" onclick="dedupeSub(${seg.idx})">去重</button>
@@ -853,6 +833,7 @@ function renderSubTabs(segs){const total=segs.reduce((a,x)=>a+x.nodes.length,0);
  <button class="ghost" onclick="renameSub(${seg.idx})">改名</button>
  <button class="danger" onclick="delNode('sub:${seg.idx}')">删除订阅</button>`;}
  else if(seg&&seg.grp!=null){tools=`<button onclick="connect('${escJs(seg.autoLoc)}')">自动选最快</button>
+ <button class="ghost" onclick="openDialerPicker('${escJs(seg.autoLoc)}')" title="为该自动组设置前置节点（链式代理）">前置</button>
  <button onclick="pingManualGroup(${seg.grp})">本组真测速</button>
  <button class="ghost" onclick="renameGroup(${seg.grp})">分组改名</button>
  ${seg.grp>0?`<button class="danger" onclick="deleteGroup(${seg.grp})">删除分组</button>`:''}`;}
@@ -864,7 +845,6 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  const segs=segments();
  if(curTab!=='all'&&!segs.some(x=>x.key===curTab))curTab='all';
  renderSubTabs(segs);
- renderAutoStrip(segs,conn);
  let rows='';
  if(curTab==='all'){const all=[];segs.forEach(sg=>sg.nodes.forEach(n=>all.push([n,sg.title])));
   const titleByNode=new Map(all);const shownPairs=sortNodes(filterNodes(all.map(x=>x[0]))).map(n=>[n,titleByNode.get(n)]);
@@ -1199,7 +1179,6 @@ async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',
  const cd=r.headers.get('Content-Disposition')||'';const m=/filename="?([^";]+)"?/.exec(cd);const fname=m?m[1]:'hapfq-diagnostics.md';
  const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);if(window.ipc)hapfqDownloadBegin();else toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
 const CARET_SVG='<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
-const BOLT_SVG='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>';
 function syncCselLabels(){document.querySelectorAll('select[data-csel]').forEach(sel=>{if(sel._cselSync)sel._cselSync();});}
 function closeCselMenus(){document.querySelectorAll('.cselmenu.open').forEach(m=>m.classList.remove('open'));}
 function closeAllMenus(){closeOpsMenus();closeCselMenus();}
