@@ -23,8 +23,8 @@ pub fn run() {
 /// 手动运行 `hapfq tray` 时 host 取 HAPFQ_ADDR 的 host 部分
 /// （3.0.5：守护以非回环地址监听时托盘连得上；通配地址
 /// 0.0.0.0/:: 不是可连接目标，回退 127.0.0.1），端口读存档
-/// 页面口（3.0.3：用户改过页面口也连得上；旧存档回退
-/// 2017、无存档 1949）。
+/// 页面口（3.0.3：用户改过页面口也连得上；读不到存档
+/// 回退默认 1949）。
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 fn daemon_base() -> String {
     match std::env::var("HAPFQ_TRAY_ADDR") {

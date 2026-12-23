@@ -20,7 +20,7 @@ function Write-LaunchLog($msg) {
 }
 
 function Get-ProbePorts {
-  # 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+  # 探活顺序 [设置口,1949] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
   $ports = @()
   $candidates = @((Join-Path $env:USERPROFILE '.hapfq\ui-port.txt'))
   # SYSTEM 身份时 USERPROFILE 指向系统账户 profile，设置口文件不在那里：
@@ -44,13 +44,13 @@ function Get-ProbePorts {
       }
     }
   }
-  foreach ($p in @(1949, 2017)) { if ($ports -notcontains $p) { $ports += $p } }
+  foreach ($p in @(1949)) { if ($ports -notcontains $p) { $ports += $p } }
   return $ports
 }
 
 function Get-DaemonVersion {
   # curl.exe 优先并绕系统代理（安装期系统代理可能指向死端口）；无 curl 回退 Invoke-WebRequest
-  # 页面口按探活顺序逐个试（设置口优先，新装 1949、旧安装 2017 兜底）
+  # 页面口按探活顺序逐个试（设置口优先，默认 1949 兜底）
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
   foreach ($port in (Get-ProbePorts)) {
     if ($curl) {

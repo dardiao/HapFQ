@@ -6,7 +6,7 @@ $logFile = Join-Path (Join-Path $env:ProgramData 'HapFQ') 'install-launch.log'
 $expected = ''
 try { $expected = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim() } catch {}
 $up = $false
-# 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+# 探活顺序 [设置口,1949] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
 $probePorts = @()
 $uiPortFile = Join-Path $env:USERPROFILE '.hapfq\ui-port.txt'
 if (Test-Path $uiPortFile) {
@@ -16,7 +16,7 @@ if (Test-Path $uiPortFile) {
     if ($setPort -ge 1 -and $setPort -le 65535) { $probePorts += $setPort }
   }
 }
-foreach ($p in @(1949, 2017)) { if ($probePorts -notcontains $p) { $probePorts += $p } }
+foreach ($p in @(1949)) { if ($probePorts -notcontains $p) { $probePorts += $p } }
 $port = $probePorts[0]
 for ($i = 0; $i -lt 60; $i++) {
   $resp = $null

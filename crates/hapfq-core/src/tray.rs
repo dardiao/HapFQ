@@ -1078,12 +1078,13 @@ pub enum TitlebarIconStrategy {
     HideIconStyle,
 }
 
-/// 应用窗口标题栏配置（纯函数，rc.8 建、rc.9 改图标策略）：
-/// Windows 标题栏清文字与图标（页面内已有 HapFQ 品牌头，
-/// 标题栏左上角的图标+「HapFQ」与之重复，真机红框要求
-/// 去除）；macOS 标题栏居中显示标题且无小图标概念，保持
-/// 「HapFQ」。任务栏/Alt-Tab 显示空标题可接受，任务栏按钮
-/// 图标由 ICON_BIG 显式设 FQ 图标保留。
+/// 应用窗口标题栏配置（纯函数，rc.8 建、rc.9 改图标策略、
+/// 3.0.25 恢复 Windows 标题文字）：Windows 标题恢复「HapFQ」
+/// ——空标题时任务栏按钮只有图标没文字、按钮还被拉得很长
+/// （2026-12-23 真机截图），标题栏左上角随之显示图标+「HapFQ」，
+/// 属 Windows 机制、用户已接受；macOS 标题栏居中显示标题且
+/// 无小图标概念，保持「HapFQ」不变。任务栏/Alt-Tab 图标由
+/// 实现侧显式 WM_SETICON ICON_BIG 设 exe 资源 FQ 图标保证。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowTitlebar {
     pub title: &'static str,
@@ -1092,7 +1093,7 @@ pub struct WindowTitlebar {
 
 pub fn window_titlebar_config(is_windows: bool) -> WindowTitlebar {
     if is_windows {
-        WindowTitlebar { title: "", icon_strategy: TitlebarIconStrategy::HideIconStyle }
+        WindowTitlebar { title: "HapFQ", icon_strategy: TitlebarIconStrategy::HideIconStyle }
     } else {
         WindowTitlebar { title: "HapFQ", icon_strategy: TitlebarIconStrategy::Default }
     }
@@ -1733,13 +1734,13 @@ mod tests {
 
     #[test]
     fn webview_nav_allows_only_daemon_origin() {
-        assert_eq!(webview_nav_decision("http://127.0.0.1:2017/", "http://127.0.0.1:2017"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("http://localhost:2017/nodes", "http://127.0.0.1:2017"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("about:blank", "http://127.0.0.1:2017"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("https://github.com/dardiao/HapFQ", "http://127.0.0.1:2017"), NavDecision::External);
-        assert_eq!(webview_nav_decision("http://127.0.0.1:20170/", "http://127.0.0.1:2017"), NavDecision::External);
-        assert_eq!(webview_nav_decision("http://127.0.0.1:2017.evil.example/", "http://127.0.0.1:2017"), NavDecision::External);
-        assert_eq!(webview_nav_decision("mailto:a@b.example", "http://127.0.0.1:2017"), NavDecision::External);
+        assert_eq!(webview_nav_decision("http://127.0.0.1:1949/", "http://127.0.0.1:1949"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("http://localhost:1949/nodes", "http://127.0.0.1:1949"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("about:blank", "http://127.0.0.1:1949"), NavDecision::Allow);
+        assert_eq!(webview_nav_decision("https://github.com/dardiao/HapFQ", "http://127.0.0.1:1949"), NavDecision::External);
+        assert_eq!(webview_nav_decision("http://127.0.0.1:19490/", "http://127.0.0.1:1949"), NavDecision::External);
+        assert_eq!(webview_nav_decision("http://127.0.0.1:1949.evil.example/", "http://127.0.0.1:1949"), NavDecision::External);
+        assert_eq!(webview_nav_decision("mailto:a@b.example", "http://127.0.0.1:1949"), NavDecision::External);
     }
 
     #[test]
@@ -2324,12 +2325,12 @@ mod tests {
     }
 
     #[test]
-    fn window_titlebar_config_clears_windows_titlebar() {
-        // Windows：标题空 + 样式法隐藏图标（标题栏左上角无
-        // 图标无文字，页面内品牌头不重复；rc.8 透明图标渲染
-        // 黑块作废）；任务栏图标由实现侧 ICON_BIG 显式设 FQ
+    fn window_titlebar_config_windows_title_for_taskbar() {
+        // Windows：标题 HapFQ（任务栏按钮显示图标+文字、不再
+        // 空标题长按钮；3.0.25）+ 样式法图标策略不变；任务栏
+        // 图标由实现侧 ICON_BIG 显式设 FQ
         let win = window_titlebar_config(true);
-        assert_eq!(win.title, "");
+        assert_eq!(win.title, "HapFQ");
         assert_eq!(win.icon_strategy, TitlebarIconStrategy::HideIconStyle);
         // macOS：保持居中标题 HapFQ、图标默认（无此概念）
         let mac = window_titlebar_config(false);

@@ -153,7 +153,7 @@ begin
   // 读不到回退默认三端口），别家本地代理不动
   if RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Internet Settings', 'ProxyServer', ProxyServer) then
   begin
-    IsHapFqProxy := ProxyPointsToPort(ProxyServer, '19490') or ProxyPointsToPort(ProxyServer, '19491') or ProxyPointsToPort(ProxyServer, '19492') or ProxyPointsToPort(ProxyServer, '20170') or ProxyPointsToPort(ProxyServer, '20171') or ProxyPointsToPort(ProxyServer, '20172');
+    IsHapFqProxy := ProxyPointsToPort(ProxyServer, '19490') or ProxyPointsToPort(ProxyServer, '19491') or ProxyPointsToPort(ProxyServer, '19492');
     if LoadStringsFromFile(ExpandConstant('{%USERPROFILE}\.hapfq\ports.txt'), PortLines) then
       for I := 0 to GetArrayLength(PortLines) - 1 do
         if Trim(PortLines[I]) <> '' then

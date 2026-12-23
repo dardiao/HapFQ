@@ -66,7 +66,7 @@ else
 fi
 
 echo "===== 4. 核心监听端口 ====="
-lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E "1949|19490|19491|19492|2017|20170|20171|20172|xray" || echo "(lsof 无结果)"
+lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E "1949|19490|19491|19492|xray" || echo "(lsof 无结果)"
 
 echo "===== 5. 代理连通性测试 ====="
 echo "--- socks 19490 -> google ---"

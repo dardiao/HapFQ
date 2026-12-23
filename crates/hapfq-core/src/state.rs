@@ -138,6 +138,11 @@ pub struct State {
     /// （编码同 Node.dialer）。节点前置存 Node.dialer 本身，随订阅更新按身份续上。
     #[serde(default)]
     pub auto_dialers: HashMap<String, String>,
+    /// 3.0.25 一次性端口强制重置已完成标记：守护首次以 3.0.25 启动时
+    /// 把存档四口无条件重置为 1949 系（自定义也覆盖）后置 true 并落盘；
+    /// 之后用户改口照常保存、不再覆盖。新口被占时不置位，下次启动重试。
+    #[serde(default)]
+    pub ports_reset_3025: bool,
 }
 
 fn default_manual_group_name() -> String {
@@ -1049,9 +1054,8 @@ pub fn read_page_open_mode() -> String {
 }
 
 /// 只读页面端口（3.0.3）：托盘手动运行、rescue、更新探活等守护
-/// 之外的入口据此连对端口——读存档 ui_port（旧存档无字段时 serde
-/// 回退 2017），读不到用新装默认 1949。与 read_page_open_mode
-/// 同口径：只读不迁移。
+/// 之外的入口据此连对端口——读存档 ui_port，读不到用默认 1949。
+/// 与 read_page_open_mode 同口径：只读不迁移。
 pub fn read_ui_port() -> u16 {
     read_ui_port_from(&data_dir())
 }
@@ -1080,13 +1084,7 @@ fn read_ui_port_from(dir: &std::path::Path) -> u16 {
             }
         }
     }
-    // 旧安装（有状态文件但读不出端口）回退旧默认 2017，已有安装端口不变；
-    // 全新目录（无任何状态文件）用新装默认 1949
-    if dir.join("hapfq.db").exists() || dir.join("state.json").exists() {
-        crate::setting::LEGACY_UI_PORT
-    } else {
-        crate::setting::DEFAULT_UI_PORT
-    }
+    crate::setting::DEFAULT_UI_PORT
 }
 
 fn read_page_open_mode_from(dir: &std::path::Path) -> String {
@@ -1361,27 +1359,27 @@ mod tests {
         // 库损坏（不可读）但 ui-port.txt 在：回退读文件
         std::fs::write(dir.join("hapfq.db"), b"not sqlite garbage................").unwrap();
         assert_eq!(read_ui_port_from(&dir), 21017);
-        // ui-port.txt 内容非法（0 / 非数字）：旧安装回退 2017
+        // ui-port.txt 内容非法（0 / 非数字）：回退默认 1949
         std::fs::write(dir.join("ui-port.txt"), "0\n").unwrap();
-        assert_eq!(read_ui_port_from(&dir), crate::setting::LEGACY_UI_PORT);
+        assert_eq!(read_ui_port_from(&dir), crate::setting::DEFAULT_UI_PORT);
         std::fs::write(dir.join("ui-port.txt"), "abc\n").unwrap();
-        assert_eq!(read_ui_port_from(&dir), crate::setting::LEGACY_UI_PORT);
+        assert_eq!(read_ui_port_from(&dir), crate::setting::DEFAULT_UI_PORT);
         // 无库无 state.json 但有合法 ui-port.txt：读文件值
         let dir2 = std::env::temp_dir().join(format!("hapfq-uiport-test-{}-{}b", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&dir2);
         std::fs::create_dir_all(&dir2).unwrap();
         write_ui_port_file(&dir2, 1949);
         assert_eq!(read_ui_port_from(&dir2), 1949);
-        // 只有损坏的 state.json（旧安装）：回退 2017
+        // 只有损坏的 state.json：回退默认 1949
         std::fs::remove_file(dir2.join("ui-port.txt")).unwrap();
         std::fs::write(dir2.join("state.json"), "not json").unwrap();
-        assert_eq!(read_ui_port_from(&dir2), crate::setting::LEGACY_UI_PORT);
+        assert_eq!(read_ui_port_from(&dir2), crate::setting::DEFAULT_UI_PORT);
         // state.json 可读时读存档端口（优先于 ui-port.txt）
         let mut st2 = State::new();
-        st2.ports.ui_port = 2017;
+        st2.ports.ui_port = 8899;
         std::fs::write(dir2.join("state.json"), serde_json::to_string(&st2).unwrap()).unwrap();
         write_ui_port_file(&dir2, 9999);
-        assert_eq!(read_ui_port_from(&dir2), 2017);
+        assert_eq!(read_ui_port_from(&dir2), 8899);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }

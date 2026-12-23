@@ -30,7 +30,7 @@ if [ -f "$HOME/.hapfq/ports.txt" ]; then
   HAP_PORTS=$(sed -n '/^[0-9][0-9]*$/p' "$HOME/.hapfq/ports.txt" | tr '\n' ' ')
 fi
 case "$HAP_PORTS" in
-  *[!0-9\ ]*|'') HAP_PORTS="19490 19491 19492 20170 20171 20172" ;;
+  *[!0-9\ ]*|'') HAP_PORTS="19490 19491 19492" ;;
 esac
 # 判定单类代理是否指向 HapFQ：输出含 "Server: 127.0.0.1" 且 "Port: <三口之一>"
 proxy_is_hapfq() {

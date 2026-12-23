@@ -2373,7 +2373,7 @@ mod tests {
         let dir = std::path::Path::new("/nonexistent-rules");
         let rules = Rules::default();
         // 链式 TUN（Xray 家族）
-        let chain = generate_singbox_tun_chain(&Setting::default(), 20170, &["203.0.113.7/32".into()], &["node.example.com".into()], &[("node.example.com".into(), vec!["203.0.113.7".into()])], dir, &rules, &[]);
+        let chain = generate_singbox_tun_chain(&Setting::default(), 19490, &["203.0.113.7/32".into()], &["node.example.com".into()], &[("node.example.com".into(), vec!["203.0.113.7".into()])], dir, &rules, &[]);
         assert!(validate_config(&chain).is_ok(), "链式 TUN 配置被误拒: {:?}", validate_config(&chain));
         // 原生 TUN（sing-box 家族单节点 + TUN 入站）
         let node = hapfq_core::parse_link("anytls://pass123@1.2.3.4:443?sni=example.com#T").unwrap();
@@ -2401,7 +2401,7 @@ mod tests {
             warning: String::new(),
         }];
         let ctx = GenCtx { rulesets: &rs, chain: None };
-        let chain2 = generate_singbox_tun_chain_ctx(&Setting::default(), 20170, &[], &[], &[], dir, &prules, &[], &ctx);
+        let chain2 = generate_singbox_tun_chain_ctx(&Setting::default(), 19490, &[], &[], &[], dir, &prules, &[], &ctx);
         assert!(validate_config(&chain2).is_ok(), "文本规则集 TUN 配置被误拒: {:?}", validate_config(&chain2));
         // .srs 二进制规则集同样放行
         let rs2 = vec![ResolvedRuleset {
@@ -2416,7 +2416,7 @@ mod tests {
             warning: String::new(),
         }];
         let ctx2 = GenCtx { rulesets: &rs2, chain: None };
-        let chain3 = generate_singbox_tun_chain_ctx(&Setting::default(), 20170, &[], &[], &[], dir, &prules, &[], &ctx2);
+        let chain3 = generate_singbox_tun_chain_ctx(&Setting::default(), 19490, &[], &[], &[], dir, &prules, &[], &ctx2);
         assert!(validate_config(&chain3).is_ok(), ".srs 规则集 TUN 配置被误拒: {:?}", validate_config(&chain3));
     }
 
@@ -2449,7 +2449,7 @@ mod tests {
         bad["outbounds"] = json!([{"type": "ssh", "tag": "x", "server": "1.2.3.4"}]);
         assert!(validate_config(&bad).is_err(), "未知 outbound 必须被拒");
         let mut bad = base.clone();
-        bad["inbounds"][0]["platform"] = json!({"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 20171}});
+        bad["inbounds"][0]["platform"] = json!({"http_proxy": {"enabled": true, "server": "127.0.0.1", "server_port": 19491}});
         assert!(validate_config(&bad).is_err(), "tun.platform 必须被拒");
         let mut bad = base.clone();
         bad["inbounds"].as_array_mut().unwrap().push(json!({"type": "socks", "tag": "s", "listen": "192.168.1.5", "listen_port": 1080}));

@@ -135,8 +135,8 @@ cat > /Library/LaunchAgents/com.hapfq.plist <<PLIST
 <key>StandardErrorPath</key><string>/tmp/hapfq-daemon.log</string>
 </dict></plist>
 PLIST
-# 控制台用户与设置页面口：探活顺序 [设置口,1949,2017] 去重
-# （ui-port.txt 由守护落盘，存在且为纯数字才认；无设置口时新装 1949、旧安装 2017）
+# 控制台用户与设置页面口：探活顺序 [设置口,1949] 去重
+# （ui-port.txt 由守护落盘，存在且为纯数字才认；无设置口时用默认 1949）
 CONSOLE_USER=$(stat -f %Su /dev/console)
 USER_HOME=""
 UID_NUM=""
@@ -153,7 +153,7 @@ if [ -n "$USER_HOME" ] && [ -f "$USER_HOME/.hapfq/ui-port.txt" ]; then
   esac
 fi
 PROBE_PORTS=""
-for _p in $SET_PORT 1949 2017; do
+for _p in $SET_PORT 1949; do
   case " $PROBE_PORTS " in
     *" $_p "*) ;;
     *) PROBE_PORTS="$PROBE_PORTS $_p" ;;
@@ -237,7 +237,7 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
       echo "旧守护 pid $_pid 已退出（等了 ${_i}s）"
     fi
   done
-  # 等页面口释放（设置口与 1949/2017 逐个查；
+  # 等页面口释放（设置口与 1949 逐个查；
   # job 拆除后端口应随即释放，此处兜底确认）
   port_listening() {
     for _pp in $PROBE_PORTS; do

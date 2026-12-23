@@ -13,13 +13,14 @@ pub struct Ports {
     /// 核心 stats API 端口；0 = 自动
     pub api: u16,
     /// 页面（守护 HTTP 服务）端口（3.0.3 起可设置）：旧存档无此字段时
-    /// 按 legacy_ui_port 回退 2017（已有安装端口不变），新装默认 1949。
-    #[serde(default = "legacy_ui_port")]
+    /// 按 default_ui_port 回退 1949（存档四口在守护首次启动时
+    /// 被一次性强制重置为 1949 系，见 ports_reset_3025）。
+    #[serde(default = "default_ui_port")]
     pub ui_port: u16,
 }
 
-fn legacy_ui_port() -> u16 {
-    LEGACY_UI_PORT
+fn default_ui_port() -> u16 {
+    DEFAULT_UI_PORT
 }
 
 impl Default for Ports {
@@ -29,13 +30,12 @@ impl Default for Ports {
 }
 
 /// 出厂默认端口（3.0.3 起：UI 1949 / SOCKS 19490 / HTTP 19491 / 规则 19492）。
-/// 仅新装种子用；已有安装读存档值，不迁移不覆盖。
+/// 新装种子用；3.0.25 起已有安装在守护首次启动时也被一次性强制
+/// 重置为这组（自定义值同样覆盖，见 state.ports_reset_3025）。
 pub const DEFAULT_UI_PORT: u16 = 1949;
 pub const DEFAULT_SOCKS_PORT: u16 = 19490;
 pub const DEFAULT_HTTP_PORT: u16 = 19491;
 pub const DEFAULT_RULES_PORT: u16 = 19492;
-/// 3.0.2 及以前的页面端口：旧存档缺 ui_port 字段时的回退值。
-pub const LEGACY_UI_PORT: u16 = 2017;
 /// 核心内部 API 固定端口：Xray StatsService（api=0 时）与 sing-box clash_api
 pub const XRAY_API_PORT: u16 = 20173;
 pub const CLASH_API_PORT_FIXED: u16 = 20174;
@@ -77,6 +77,33 @@ impl Ports {
             }
         }
         Ok(())
+    }
+
+    /// 四口是否已是出厂默认 1949 系（api 不论）。
+    pub fn is_factory_defaults(&self) -> bool {
+        self.ui_port == DEFAULT_UI_PORT
+            && self.socks5 == DEFAULT_SOCKS_PORT
+            && self.http == DEFAULT_HTTP_PORT
+            && self.http_with_pac == DEFAULT_RULES_PORT
+    }
+
+    /// 3.0.25 一次性强制重置的目标端口（纯函数）：四口无条件回
+    /// 1949 系，自定义值同样覆盖；api 保留，但与新四口撞上时清 0
+    /// （自动），免得重置后 validate 不过。env_override 时页面口
+    /// 监听以环境为准，保留存档页面口不动、只重置三口。
+    pub fn force_reset_3025(&self, env_override: bool) -> Ports {
+        let api = if [DEFAULT_UI_PORT, DEFAULT_SOCKS_PORT, DEFAULT_HTTP_PORT, DEFAULT_RULES_PORT].contains(&self.api) {
+            0
+        } else {
+            self.api
+        };
+        Ports {
+            socks5: DEFAULT_SOCKS_PORT,
+            http: DEFAULT_HTTP_PORT,
+            http_with_pac: DEFAULT_RULES_PORT,
+            api,
+            ui_port: if env_override { self.ui_port } else { DEFAULT_UI_PORT },
+        }
     }
 }
 
@@ -527,17 +554,43 @@ mod tests {
     }
 
     #[test]
-    fn default_ports_are_1949_series_and_legacy_archive_keeps_2017() {
+    fn default_ports_are_1949_series_and_missing_ui_port_falls_back_1949() {
         // 新装种子（3.0.3 起）
         let p = Ports::default();
         assert_eq!((p.ui_port, p.socks5, p.http, p.http_with_pac), (1949, 19490, 19491, 19492));
-        // 旧存档 JSON 无 uiPort 字段：页面口回退 2017、用户端口读存档值，不被新默认覆盖
+        assert!(p.is_factory_defaults());
+        // 旧存档 JSON 无 uiPort 字段：页面口回退 1949，三口读存档值，
+        // 随后由守护启动的一次性强制重置统一（旧值字面量为迁移判定用）
         let old: Ports = serde_json::from_str(r#"{"socks5":20170,"http":20171,"httpWithPac":20172,"api":0}"#).unwrap();
-        assert_eq!((old.ui_port, old.socks5, old.http, old.http_with_pac), (2017, 20170, 20171, 20172));
+        assert_eq!((old.ui_port, old.socks5, old.http, old.http_with_pac), (1949, 20170, 20171, 20172));
         assert!(old.validate().is_ok());
+        assert!(!old.is_factory_defaults());
         // 新存档带 uiPort 时读存档值
         let cur: Ports = serde_json::from_str(r#"{"socks5":19490,"http":19491,"httpWithPac":19492,"api":0,"uiPort":1949}"#).unwrap();
         assert_eq!(cur.ui_port, 1949);
+    }
+
+    #[test]
+    fn force_reset_3025_overwrites_custom_ports() {
+        // 旧默认四口与自定义四口都无条件回 1949 系（旧值字面量为一次性迁移判定用）
+        for old in [
+            Ports { socks5: 20170, http: 20171, http_with_pac: 20172, api: 0, ui_port: 2017 },
+            Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 21073, ui_port: 8899 },
+        ] {
+            let r = old.force_reset_3025(false);
+            assert!(r.is_factory_defaults(), "{r:?}");
+            assert!(r.validate().is_ok(), "{r:?}");
+        }
+        // api 自定义保留；api 撞新四口时清 0
+        let keep = Ports { api: 21073, ..Ports::default() }.force_reset_3025(false);
+        assert_eq!(keep.api, 21073);
+        let clash = Ports { api: DEFAULT_SOCKS_PORT, ..Ports::default() }.force_reset_3025(false);
+        assert_eq!(clash.api, 0);
+        assert!(clash.validate().is_ok());
+        // env_override：页面口保留存档值，只重置三口
+        let env = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0, ui_port: 8899 }.force_reset_3025(true);
+        assert_eq!((env.ui_port, env.socks5, env.http, env.http_with_pac), (8899, 19490, 19491, 19492));
+        assert!(env.validate().is_ok());
     }
 
     #[test]

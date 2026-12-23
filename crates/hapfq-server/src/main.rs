@@ -59,7 +59,7 @@ const APP_RELEASE_URL: &str = "https://github.com/dardiao/HapFQ/releases/latest"
 
 /// 解析守护监听地址：返回 (地址, 是否由 HAPFQ_ADDR 决定, HAPFQ_ADDR 不合法时的错误说明)。
 /// HAPFQ_ADDR 必须能解析为 SocketAddr 且端口非 0；不合法时回退
-/// 127.0.0.1:{ui_port}（存档页面口，新装 1949、旧安装 2017）
+/// 127.0.0.1:{ui_port}（存档页面口，默认 1949）
 /// 并带回错误说明（调用方记守护日志），绝不 panic、绝不按坏地址硬绑。
 fn resolve_bind_addr(env_addr: Option<&str>, allow_lan_ui: bool, ui_port: u16) -> (String, bool, Option<String>) {
     match env_addr.map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -7036,7 +7036,7 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
             log(&app, format!("页面端口已保存为 {}，但 HAPFQ_ADDR 环境覆盖中，监听口仍以环境为准", p.ui_port)).await;
             return ok(json!({"uiPort": p.ui_port, "uiPortRestarting": false, "uiPortEnvOverride": true}));
         }
-        if !write_port_migrate_marker(bind_port, p.ui_port) {
+        if !write_port_migrate_marker(bind_port, p.ui_port, false) {
             log(&app, "warning: 页面口迁移标记落盘失败，新口若被占将无法自动回退旧口".into()).await;
         }
         log(&app, format!("页面端口 {} -> {}，重启守护迁移监听口", bind_port, p.ui_port)).await;
@@ -7495,8 +7495,11 @@ async fn stop_taken_core_confirmed(old: &mut CoreManager) -> bool {
 /// 页面口迁移标记（3.0.5 M6）：改页面口重启守护前写
 /// {from,to,at}；新守护 bind to 失败时回退 from 并回滚存储口，
 /// bind 成功删标记。from=当前实际监听口，to=新存储口。
-fn write_port_migrate_marker(from: u16, to: u16) -> bool {
-    write_meta("port-migrate.json", &json!({ "from": from, "to": to, "at": now_secs() }))
+/// reset3025=true 表示标记由 3.0.25 一次性端口强制重置写入：
+/// bind 回退时还要清掉重置完成标记，下次启动重试整组重置，
+/// 不留「三口已重置、页面口回旧值」的半迁移态。
+fn write_port_migrate_marker(from: u16, to: u16, reset3025: bool) -> bool {
+    write_meta("port-migrate.json", &json!({ "from": from, "to": to, "at": now_secs(), "reset3025": reset3025 }))
 }
 
 fn read_port_migrate_marker() -> Option<(u16, u16)> {
@@ -7507,6 +7510,10 @@ fn read_port_migrate_marker() -> Option<(u16, u16)> {
         return None;
     }
     Some((from, to))
+}
+
+fn read_port_migrate_marker_reset3025() -> bool {
+    read_meta("port-migrate.json").get("reset3025").and_then(|x| x.as_bool()).unwrap_or(false)
 }
 
 fn clear_port_migrate_marker() {
@@ -7526,6 +7533,92 @@ fn port_bind_fallback(marker: Option<(u16, u16)>, bind_port: u16) -> Option<u16>
 /// 局域网模式下 0.0.0.0 被占而 127.0.0.1 空闲时不再误放行
 fn port_free_on(ip: &str, port: u16) -> bool {
     std::net::TcpListener::bind((ip, port)).is_ok()
+}
+
+/// 3.0.25 一次性端口强制重置判定（纯函数）：已完成→Done；
+/// 四口已是目标值→AlreadyDefaults（只补完成标记）；目标新口
+/// 任一被占→Blocked（不重置、不写标记，下次启动重试）；
+/// 其余→Reset(目标端口)。与现存档值相同的目标口不预检
+/// （可能是自家旧核心占着，值不变无风险）。
+#[derive(Debug, PartialEq)]
+enum PortsReset3025 {
+    Done,
+    AlreadyDefaults,
+    Reset(Ports),
+    Blocked(u16),
+}
+
+fn ports_reset_3025_decision(done: bool, ports: &Ports, env_override: bool, free: impl Fn(u16) -> bool) -> PortsReset3025 {
+    if done {
+        return PortsReset3025::Done;
+    }
+    let target = ports.force_reset_3025(env_override);
+    if target == *ports {
+        return PortsReset3025::AlreadyDefaults;
+    }
+    let current = [ports.ui_port, ports.socks5, ports.http, ports.http_with_pac];
+    for p in [target.ui_port, target.socks5, target.http, target.http_with_pac] {
+        if current.contains(&p) {
+            continue;
+        }
+        if !free(p) {
+            return PortsReset3025::Blocked(p);
+        }
+    }
+    PortsReset3025::Reset(target)
+}
+
+/// 守护启动 bind 之前执行 3.0.25 一次性端口强制重置：存档四口
+/// 无条件回 1949 系（自定义也覆盖），只做一次（ports_reset_3025
+/// 落盘标记），之后用户改口照常保存。新口被占或落盘失败则整组
+/// 不重置、按原存档口正常启动，绝不因重置起不来。
+fn maybe_force_reset_ports_3025(st: &mut State, env_override: bool) {
+    let bind_ip = if st.setting.allow_lan_ui { "0.0.0.0" } else { "127.0.0.1" };
+    let decision = ports_reset_3025_decision(st.ports_reset_3025, &st.ports, env_override, |p| {
+        if p == hapfq_core::setting::DEFAULT_UI_PORT && !env_override {
+            port_free_on(bind_ip, p)
+        } else {
+            port_free(p)
+        }
+    });
+    match decision {
+        PortsReset3025::Done => {}
+        PortsReset3025::AlreadyDefaults => {
+            st.ports_reset_3025 = true;
+            if let Err(e) = save_state(st) {
+                st.ports_reset_3025 = false;
+                append_daemon_log(&format!("[{}] hapfq 3.0.25 端口重置标记落盘失败: {e}（端口已是 1949 系，下次启动再补标记）", chrono_like()));
+            }
+        }
+        PortsReset3025::Blocked(p) => {
+            eprintln!("hapfq 3.0.25 端口强制重置跳过：新端口 {p} 已被其他程序占用，本次按原存档端口启动，下次启动重试");
+            append_daemon_log(&format!("[{}] hapfq 3.0.25 端口强制重置跳过：新端口 {p} 被占用，未重置未写标记，下次启动重试", chrono_like()));
+        }
+        PortsReset3025::Reset(target) => {
+            let old = st.ports.clone();
+            let ui_changed = target.ui_port != old.ui_port;
+            if ui_changed {
+                // 先写迁移标记：新页面口 bind 时被抢占可回退旧口并清重置标记重试
+                write_port_migrate_marker(old.ui_port, target.ui_port, true);
+            }
+            st.ports = target.clone();
+            st.ports_reset_3025 = true;
+            if let Err(e) = save_state(st) {
+                st.ports = old;
+                st.ports_reset_3025 = false;
+                if ui_changed {
+                    clear_port_migrate_marker();
+                }
+                eprintln!("hapfq 3.0.25 端口强制重置落盘失败: {e}，本次按原存档端口启动，下次启动重试");
+                append_daemon_log(&format!("[{}] hapfq 3.0.25 端口强制重置落盘失败: {e}，已回滚，下次启动重试", chrono_like()));
+                return;
+            }
+            append_daemon_log(&format!(
+                "[{}] hapfq 3.0.25 端口强制重置完成：页面 {}->{}, SOCKS {}->{}, HTTP {}->{}, 规则 {}->{}（一次性，之后改口照常保存）",
+                chrono_like(), old.ui_port, target.ui_port, old.socks5, target.socks5, old.http, target.http, old.http_with_pac, target.http_with_pac
+            ));
+        }
+    }
 }
 
 /// 下载路线测速缓存（10 分钟有效；key 含镜像串+核心状态+代理配置，
@@ -15227,7 +15320,20 @@ async fn daemon_main() {
         return;
     }
     let mut initial_state = load_state();
-    let (mut addr, env_override, bind_err) = resolve_bind_addr(std::env::var("HAPFQ_ADDR").ok().as_deref(), initial_state.setting.allow_lan_ui, initial_state.ports.ui_port);
+    // 3.0.25 一次性端口强制重置（bind 之前）：存档四口无条件回
+    // 1949 系，只做一次；新口被占则跳过、按原口启动下次重试。
+    // env_override 判定与 resolve_bind_addr 同口径（合法 SocketAddr
+    // 且端口非 0），覆盖时页面口保留存档值、只重置三口。
+    let env_addr = std::env::var("HAPFQ_ADDR").ok();
+    let env_override_pre = env_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|a| a.parse::<SocketAddr>().ok())
+        .map(|sa| sa.port() != 0)
+        .unwrap_or(false);
+    maybe_force_reset_ports_3025(&mut initial_state, env_override_pre);
+    let (mut addr, env_override, bind_err) = resolve_bind_addr(env_addr.as_deref(), initial_state.setting.allow_lan_ui, initial_state.ports.ui_port);
     // 先 bind 成功再做任何有副作用的事（启动对账会停残留 TUN/杀孤儿核心/关系统代理）：
     // bind 失败（端口被占等）直接退出，不误伤正在运行的另一守护实例与其核心
     let mut port_fallback_note: Option<String> = None;
@@ -15256,6 +15362,11 @@ async fn daemon_main() {
                 }).unwrap_or_else(|_| format!("127.0.0.1:{from}"));
                 if let Ok(l) = tokio::net::TcpListener::bind(&fb_addr).await {
                     initial_state.ports.ui_port = from;
+                    // 标记来自 3.0.25 强制重置时清完成标记：下次启动
+                    // 整组重试，不留半迁移态
+                    if read_port_migrate_marker_reset3025() {
+                        initial_state.ports_reset_3025 = false;
+                    }
                     let _ = save_state(&initial_state);
                     clear_port_migrate_marker();
                     port_fallback_note = Some(format!("新页面端口 {bind_port} 被其他程序占用，已回退到原端口 {from} 并恢复原设置；请换一个空闲端口再改"));
@@ -15922,11 +16033,41 @@ mod tests {
     /// 的正是新口」才回退旧口，其余一律不回退（不擅自换口）
     #[test]
     fn port_bind_fallback_only_on_migrate_target() {
-        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 1949), Some(2017));
-        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 2017), None);
-        assert_eq!(super::port_bind_fallback(Some((2017, 1949)), 8080), None);
+        assert_eq!(super::port_bind_fallback(Some((8899, 1949)), 1949), Some(8899));
+        assert_eq!(super::port_bind_fallback(Some((8899, 1949)), 8899), None);
+        assert_eq!(super::port_bind_fallback(Some((8899, 1949)), 8080), None);
         assert_eq!(super::port_bind_fallback(None, 1949), None);
         assert_eq!(super::port_bind_fallback(Some((1949, 1949)), 1949), None);
+    }
+
+    #[test]
+    fn ports_reset_3025_decision_covers_done_defaults_blocked_and_reset() {
+        use super::{ports_reset_3025_decision, PortsReset3025};
+        use hapfq_core::setting::Ports;
+        let custom = Ports { socks5: 11080, http: 11081, http_with_pac: 11082, api: 0, ui_port: 8899 };
+        // 已完成：永不再重置（用户之后改口不被覆盖）
+        assert_eq!(ports_reset_3025_decision(true, &custom, false, |_| true), PortsReset3025::Done);
+        // 已是 1949 系：只补标记，不预检（自家核心占着也不挡）
+        assert_eq!(ports_reset_3025_decision(false, &Ports::default(), false, |_| false), PortsReset3025::AlreadyDefaults);
+        // 新口全空闲：整组重置，自定义也覆盖
+        match ports_reset_3025_decision(false, &custom, false, |_| true) {
+            PortsReset3025::Reset(t) => assert!(t.is_factory_defaults()),
+            other => panic!("应为 Reset，实际 {other:?}"),
+        }
+        // 任一新口被占：整组不重置（下次启动重试）
+        assert_eq!(ports_reset_3025_decision(false, &custom, false, |p| p != 19490), PortsReset3025::Blocked(19490));
+        assert_eq!(ports_reset_3025_decision(false, &custom, false, |p| p != 1949), PortsReset3025::Blocked(1949));
+        // 目标口与现存档值相同不预检：只剩页面口要换时三口被占也不挡
+        let three_done = Ports { ui_port: 8899, ..Ports::default() };
+        match ports_reset_3025_decision(false, &three_done, false, |p| p == 1949) {
+            PortsReset3025::Reset(t) => assert!(t.is_factory_defaults()),
+            other => panic!("应为 Reset，实际 {other:?}"),
+        }
+        // env_override：页面口保留，只重置三口；页面口被占不挡
+        match ports_reset_3025_decision(false, &custom, true, |p| p != 1949) {
+            PortsReset3025::Reset(t) => assert_eq!((t.ui_port, t.socks5), (8899, 19490)),
+            other => panic!("应为 Reset，实际 {other:?}"),
+        }
     }
 
     /// 3.0.5：常量时间比较与订阅重定向私网判定
@@ -15949,7 +16090,7 @@ mod tests {
     fn routes_for_url_maps_ids_to_executable_routes() {
         let url = "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box.tar.gz";
         let ranked = vec![ROUTE_PROXY_ID.to_string(), "https://m1.com/".to_string(), ROUTE_DIRECT_ID.to_string()];
-        let proxy_args = curl_proxy_args(Some("socks5h://127.0.0.1:20170"));
+        let proxy_args = curl_proxy_args(Some("socks5h://127.0.0.1:19490"));
         let routes = routes_for_url(url, &ranked, Some(&proxy_args), true);
         assert_eq!(routes.len(), 3);
         // 代理路线：官方 URL + 代理参数，展示名固定
@@ -16401,10 +16542,10 @@ mod tests {
         // Start-Process -ArgumentList 不给带空格参数加引号：run-hidden.vbs 路径
         // 必须显式加引号，否则 wscript 只收到 C:\Program 并弹「没有文件扩展名」
         // （2026-12-20 真机：托盘守护重启后守护回不来）。
-        let s = crate::win_restarter_script(2017, None, "C:\\Program Files\\HapFQ", "C:\\Program Files\\HapFQ\\hapfq.exe");
+        let s = crate::win_restarter_script(1949, None, "C:\\Program Files\\HapFQ", "C:\\Program Files\\HapFQ\\hapfq.exe");
         assert!(s.contains("-ArgumentList ('\"' + $vbs + '\"')"), "vbs 路径须加引号: {s}");
         assert!(!s.contains("-ArgumentList $vbs"), "不许未加引号的 -ArgumentList $vbs: {s}");
-        assert!(s.contains("$ports=@(2017)") && s.contains("127.0.0.1:$p/api/version"), "探活须按实际端口");
+        assert!(s.contains("$ports=@(1949)") && s.contains("127.0.0.1:$p/api/version"), "探活须按实际端口");
         // 双口探活（M6 回退口）：两口都在探活列表
         let s2 = crate::win_restarter_script(1950, Some(1949), "C:\\HapFQ", "C:\\HapFQ\\hapfq.exe");
         assert!(s2.contains("$ports=@(1950,1949)"), "回退口须进探活列表: {s2}");
@@ -16563,7 +16704,7 @@ mod tests {
         let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
         // 3.0.3：「打开 HapFQ 页面」快捷方式也改走 open-hidden.vbs（页面口可设置，URL 快捷方式会指错口）
         assert_eq!(iss.matches("open-hidden.vbs").count(), 4, "open-hidden.vbs 须在 [Files] 1 处 + [Icons] 3 处");
-        assert!(!iss.contains("http://127.0.0.1:2017"), "iss 不得再写死旧页面口 URL");
+        assert!(!iss.contains("http://127.0.0.1:1949"), "iss 不得再写死旧页面口 URL");
         assert!(iss.contains("run-hidden.vbs"), "登录自启仍须保留 run-hidden.vbs");
         // CI 须把新 vbs 拷进 ISCC 目录与便携包 stage，漏拷则 ISCC 报缺文件
         let yml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -16668,20 +16809,20 @@ mod tests {
             v.iter().map(|(l, _)| l.as_str()).collect()
         }
         // proxy 模式 + 核心运行中：HapFQ SOCKS 第一，直连兜底
-        let a = super::subscription_attempts("proxy", true, 20170, sys.clone(), env.clone());
+        let a = super::subscription_attempts("proxy", true, 19490, sys.clone(), env.clone());
         assert_eq!(labels(&a), ["HapFQ SOCKS", "系统代理", "环境代理", "直连"]);
-        assert_eq!(a[0].1.as_deref(), Some("socks5h://127.0.0.1:20170"));
+        assert_eq!(a[0].1.as_deref(), Some("socks5h://127.0.0.1:19490"));
         assert_eq!(a[3].1, None);
         // proxy 模式 + 核心未运行：没有 SOCKS 可走
-        let a = super::subscription_attempts("proxy", false, 20170, sys.clone(), env.clone());
+        let a = super::subscription_attempts("proxy", false, 19490, sys.clone(), env.clone());
         assert_eq!(labels(&a), ["系统代理", "环境代理", "直连"]);
         // direct 模式：直连第一，且核心运行中也不走 HapFQ SOCKS
-        let a = super::subscription_attempts("direct", true, 20170, sys.clone(), env.clone());
+        let a = super::subscription_attempts("direct", true, 19490, sys.clone(), env.clone());
         assert_eq!(labels(&a), ["直连", "系统代理", "环境代理"]);
         assert_eq!(a[0].1, None);
-        assert!(a.iter().all(|(_, u)| u.as_deref() != Some("socks5h://127.0.0.1:20170")));
+        assert!(a.iter().all(|(_, u)| u.as_deref() != Some("socks5h://127.0.0.1:19490")));
         // 系统代理与环境代理同址时去重
-        let a = super::subscription_attempts("proxy", false, 20170, sys.clone(), sys.clone());
+        let a = super::subscription_attempts("proxy", false, 19490, sys.clone(), sys.clone());
         assert_eq!(labels(&a), ["系统代理", "直连"]);
     }
 
@@ -17111,26 +17252,26 @@ mod tests {
         assert_eq!(super::resolve_bind_addr(None, false, 1949).0, "127.0.0.1:1949");
         assert_eq!(super::resolve_bind_addr(None, true, 1949).0, "0.0.0.0:1949");
         assert_eq!(super::resolve_bind_addr(Some("127.0.0.1:9999"), true, 1949).0, "127.0.0.1:9999");
-        assert_eq!(super::resolve_bind_addr(Some("  "), false, 2017).0, "127.0.0.1:2017");
+        assert_eq!(super::resolve_bind_addr(Some("  "), false, 1949).0, "127.0.0.1:1949");
         // HAPFQ_ADDR 不合法（无法解析/端口 0）：回退存档页面口并报错误，不 panic
-        let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true, 2017);
-        assert_eq!(a, "127.0.0.1:2017");
+        let (a, ov, err) = super::resolve_bind_addr(Some("not-an-addr"), true, 1949);
+        assert_eq!(a, "127.0.0.1:1949");
         assert!(!ov);
         assert!(err.is_some());
-        let (a, ov, err) = super::resolve_bind_addr(Some("127.0.0.1:0"), false, 2017);
-        assert_eq!(a, "127.0.0.1:2017");
+        let (a, ov, err) = super::resolve_bind_addr(Some("127.0.0.1:0"), false, 1949);
+        assert_eq!(a, "127.0.0.1:1949");
         assert!(!ov);
         assert!(err.is_some());
         let (a, ov, err) = super::resolve_bind_addr(Some("0.0.0.0:9999"), false, 1949);
         assert_eq!(a, "0.0.0.0:9999");
         assert!(ov);
         assert!(err.is_none());
-        let (a, ov, _) = super::resolve_bind_addr(None, true, 2017);
-        assert_eq!(a, "0.0.0.0:2017");
+        let (a, ov, _) = super::resolve_bind_addr(None, true, 1949);
+        assert_eq!(a, "0.0.0.0:1949");
         assert!(!ov);
-        assert!(!super::bind_is_lan("127.0.0.1:2017"));
-        assert!(super::bind_is_lan("0.0.0.0:2017"));
-        assert!(super::bind_is_lan("192.168.1.5:2017"));
+        assert!(!super::bind_is_lan("127.0.0.1:1949"));
+        assert!(super::bind_is_lan("0.0.0.0:1949"));
+        assert!(super::bind_is_lan("192.168.1.5:1949"));
     }
 
     #[test]
@@ -17257,14 +17398,14 @@ mod tests {
             m.insert(header::HOST, HeaderValue::from_str(h).unwrap());
             m
         };
-        assert!(super::host_allowed(&mk("127.0.0.1:2017"), "127.0.0.1:2017"));
-        assert!(super::host_allowed(&mk("localhost:2017"), "127.0.0.1:2017"));
-        assert!(super::host_allowed(&mk("[::1]:2017"), "127.0.0.1:2017"));
-        assert!(super::host_allowed(&mk("192.168.1.5:2017"), "0.0.0.0:2017"));
-        assert!(!super::host_allowed(&mk("192.168.1.5:2017"), "127.0.0.1:2017"));
-        assert!(super::host_allowed(&mk("192.168.1.5:2017"), "192.168.1.5:2017"));
-        assert!(!super::host_allowed(&mk("evil.example.com:2017"), "127.0.0.1:2017"));
-        assert!(!super::host_allowed(&mk("evil.example.com"), "127.0.0.1:2017"));
+        assert!(super::host_allowed(&mk("127.0.0.1:1949"), "127.0.0.1:1949"));
+        assert!(super::host_allowed(&mk("localhost:1949"), "127.0.0.1:1949"));
+        assert!(super::host_allowed(&mk("[::1]:1949"), "127.0.0.1:1949"));
+        assert!(super::host_allowed(&mk("192.168.1.5:1949"), "0.0.0.0:1949"));
+        assert!(!super::host_allowed(&mk("192.168.1.5:1949"), "127.0.0.1:1949"));
+        assert!(super::host_allowed(&mk("192.168.1.5:1949"), "192.168.1.5:1949"));
+        assert!(!super::host_allowed(&mk("evil.example.com:1949"), "127.0.0.1:1949"));
+        assert!(!super::host_allowed(&mk("evil.example.com"), "127.0.0.1:1949"));
     }
 
     #[test]
@@ -17297,9 +17438,9 @@ mod tests {
         assert!(!tokens.contains_key("tok0"), "应淘汰最旧的 tok0");
         // Origin/Host 一致性
         let mut h = axum::http::HeaderMap::new();
-        h.insert(axum::http::header::HOST, "127.0.0.1:2017".parse().unwrap());
+        h.insert(axum::http::header::HOST, "127.0.0.1:1949".parse().unwrap());
         assert!(super::origin_host_ok(&h)); // 无 Origin 放行
-        h.insert(axum::http::header::ORIGIN, "http://127.0.0.1:2017".parse().unwrap());
+        h.insert(axum::http::header::ORIGIN, "http://127.0.0.1:1949".parse().unwrap());
         assert!(super::origin_host_ok(&h));
         h.insert(axum::http::header::ORIGIN, "http://evil.example.com".parse().unwrap());
         assert!(!super::origin_host_ok(&h));

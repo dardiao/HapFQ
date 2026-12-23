@@ -329,9 +329,9 @@ impl AppWindow {
         // 建窗先隐藏（alpha.3 D1）：tao 默认 visible+focused 会在应用
         // 仍是 Accessory 时就 orderFront，首次打开可能不置前；显示
         // 由 show_app_window 先切 Regular 再 show() 统一处理
-        // 标题栏（rc.8）：Windows 清标题文字（页面内已有品牌头，
-        // 标题栏左上角图标+文字重复，真机红框要求去除），
-        // macOS 保持居中标题；判定见核心纯函数
+        // 标题栏：Windows/macOS 标题均为「HapFQ」（3.0.25 恢复
+        // Windows 标题文字，空标题使任务栏按钮只有图标没文字
+        // 且被拉长）；判定见核心纯函数
         let titlebar = hapfq_core::tray::window_titlebar_config(cfg!(target_os = "windows"));
         let window = WindowBuilder::new()
             .with_title(titlebar.title)

@@ -1322,7 +1322,7 @@ mod tests {
         assert_eq!(v["dns"]["rules"][0]["server"], "dns-hosts");
         // TUN 链式：用户 hosts 并入 dns-node，节点快照同域名优先
         let v = generate_singbox_tun_chain(
-            &s, 20170, &[], &[],
+            &s, 19490, &[], &[],
             &[("example.com".into(), vec!["203.0.113.7".into()])],
             &dir, &Rules::default(), &[],
         );
@@ -1379,7 +1379,7 @@ mod tests {
         assert!(v["route"]["rules"].as_array().unwrap().iter().any(|r| r["rule_set"] == "geosite-gfw" && r["outbound"] == "proxy"));
         // TUN 链式 custom：dns-local 用首选服务器；hijack 关时 DNS 直连不劫持
         let s = Setting { dns_mode: "custom".into(), dns_servers: "119.29.29.29, 223.5.5.5".into(), dns_hijack: "no".into(), ..Default::default() };
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], &dir, &Rules::default(), &[]);
         let local = v["dns"]["servers"].as_array().unwrap().iter().find(|x| x["tag"] == "dns-local").unwrap();
         assert_eq!(local["server"], "119.29.29.29");
         let rules = v["route"]["rules"].as_array().unwrap();
@@ -1405,7 +1405,7 @@ mod tests {
         assert_eq!(pn["outbound"], "direct");
         // TUN 链式 remote：dns-remote 为 DoH
         let s = Setting { dns_mode: "remote".into(), ..Default::default() };
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], &dir, &Rules::default(), &[]);
         let remote = v["dns"]["servers"].as_array().unwrap().iter().find(|x| x["tag"] == "dns-remote").unwrap();
         assert_eq!(remote["type"], "https");
         assert_eq!(v["dns"]["final"], "dns-remote");
@@ -1464,7 +1464,7 @@ mod tests {
         assert!(rules.iter().any(|r| r["domain_suffix"][0] == "example-gfw.com" && r["outbound"] == "proxy" && r["inbound"][0] == "rule-http"), "{rules:?}");
         assert_eq!(v["route"]["final"], "direct");
         // TUN chain 同样带清单域名
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &downloaded, &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], &dir, &downloaded, &[]);
         let rules = v["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["domain_suffix"][0] == "example-gfw.com" && r["outbound"] == "proxy"), "{rules:?}");
         assert_eq!(v["route"]["final"], "direct");
@@ -1494,7 +1494,7 @@ mod tests {
         // 清单里的 suffix 规则仍在（降级只补 cn 直连 + 改 final）
         assert!(rules.iter().any(|r| r["domain_suffix"][0] == "example-gfw.com"));
         // TUN chain 同样降级
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &text, &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], &dir, &text, &[]);
         assert_eq!(v["route"]["final"], "proxy");
         assert!(v["route"]["rules"].as_array().unwrap().iter().any(|r| r["rule_set"] == "geosite-cn" && r["outbound"] == "direct"));
         // 规则集可用时不降级：geosite-gfw → proxy，final 保持文本的 direct
@@ -1508,12 +1508,12 @@ mod tests {
     fn tun_chain_excludes_node_and_hijacks_dns() {
         let setting = Setting::default();
         let dir = std::path::Path::new("/nonexistent-rules");
-        let v = generate_singbox_tun_chain(&setting, 20170, &["203.0.113.7/32".into()], &["node.example.com".into()], &[("node.example.com".into(), vec!["203.0.113.7".into()])], dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&setting, 19490, &["203.0.113.7/32".into()], &["node.example.com".into()], &[("node.example.com".into(), vec!["203.0.113.7".into()])], dir, &Rules::default(), &[]);
         assert_eq!(v["inbounds"][0]["type"], "tun");
         assert_eq!(v["inbounds"][0]["auto_route"], true);
         assert_eq!(v["inbounds"][0]["route_exclude_address"][0], "203.0.113.7/32");
         assert_eq!(v["outbounds"][0]["type"], "socks");
-        assert_eq!(v["outbounds"][0]["server_port"], 20170);
+        assert_eq!(v["outbounds"][0]["server_port"], 19490);
         assert!(v["dns"]["servers"].as_array().unwrap().iter().any(|x| x["tag"] == "dns-remote" && x["type"] == "tcp"));
         let rules = v["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[0]["action"], "sniff");
@@ -1544,7 +1544,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join(RULESET_GEOSITE_CN), b"partial-download").unwrap();
         assert!(!srs_file_valid(&dir.join(RULESET_GEOSITE_CN)));
-        let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&Setting::default(), 19490, &[], &[], &[], &dir, &Rules::default(), &[]);
         assert_eq!(v["route"]["rule_set"].as_array().unwrap().len(), 0);
         assert!(v["route"]["rules"].as_array().unwrap().iter().all(|r| r["rule_set"] != "geosite-cn"));
     }
@@ -1747,7 +1747,7 @@ mod tests {
         assert_eq!(v["log"]["level"], "info");
         // TUN 链式同规则
         s.log_level = "error".into();
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], &dir, &Rules::default(), &[]);
         assert_eq!(v["log"]["level"], "error");
     }
 
@@ -1760,7 +1760,7 @@ mod tests {
         assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
         // TUN 链式带 clash_api：连接页取 TUN 层逐连接字节与 Xray access 事件合并；
         // 流量历史仍走 Xray StatsService 采样，不双计
-        let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], &dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&Setting::default(), 19490, &[], &[], &[], &dir, &Rules::default(), &[]);
         assert_eq!(v["experimental"]["clash_api"]["external_controller"], "127.0.0.1:20174");
         // hysteria2/tuic（QUIC）不得带 utls：sing-box 拨号时以 unsupported usage for uTLS 拒绝
         let hy2 = Node { protocol: Protocol::Hysteria2, address: "1.2.3.4".into(), port: 443, credential: "pw".into(), sni: "example.com".into(), ..Default::default() };
@@ -1832,13 +1832,13 @@ mod tests {
     fn tun_chain_exclude_processes_appended() {
         let dir = std::path::Path::new("/nonexistent-rules");
         let s = Setting { tun_exclude_processes: "WeChat, QQ,,WeChat, xray ".into(), ..Default::default() };
-        let v = generate_singbox_tun_chain(&s, 20170, &[], &[], &[], dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&s, 19490, &[], &[], &[], dir, &Rules::default(), &[]);
         let rules = v["route"]["rules"].as_array().unwrap();
         let pnames: Vec<&str> = rules[2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         // xray 恒在首位，用户进程去空、去空格、去重追加
         assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe", "WeChat", "QQ"]);
         // 默认空串：xray + juicity-client 防环路名单
-        let v = generate_singbox_tun_chain(&Setting::default(), 20170, &[], &[], &[], dir, &Rules::default(), &[]);
+        let v = generate_singbox_tun_chain(&Setting::default(), 19490, &[], &[], &[], dir, &Rules::default(), &[]);
         let pnames: Vec<&str> = v["route"]["rules"][2]["process_name"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(pnames, vec!["xray", "xray.exe", "sing-box", "sing-box.exe", "hapfq-sing-box", "hapfq-sing-box.exe", "juicity-client", "juicity-client.exe"]);
     }
@@ -1955,7 +1955,7 @@ mod tests {
         let rules = crate::rules::parse_rules("suffix:example.com -> proxy\nprocess:WeChat -> direct\ndefault -> proxy\n").unwrap();
         let dir = std::path::Path::new("/nonexistent-rules");
         // 链式 TUN
-        let v = generate_singbox_tun_chain_ctx(&setting, 20170, &[], &[], &[], dir, &rules, &[], &GenCtx::default());
+        let v = generate_singbox_tun_chain_ctx(&setting, 19490, &[], &[], &[], dir, &rules, &[], &GenCtx::default());
         let rs = v["route"]["rules"].as_array().unwrap();
         let idx_core = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "xray")).unwrap_or(false)).unwrap();
         let idx_user = rs.iter().position(|r| r["process_name"].as_array().map(|a| a.iter().any(|x| x == "WeChat")).unwrap_or(false)).unwrap();

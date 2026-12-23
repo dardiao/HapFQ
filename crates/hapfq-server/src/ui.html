@@ -384,10 +384,10 @@ input,textarea{max-width:100%}
 <p class="row"><span class="flabel">本地端口</span>SOCKS <input id="portSocks" type="number" min="1024" max="65535" style="width:90px" oninput="markPortsDirty()">
 HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px" oninput="markPortsDirty()">
 规则口 <input id="portRule" type="number" min="1024" max="65535" style="width:90px" oninput="markPortsDirty()">
-页面口 <input id="portUi" type="number" min="1024" max="65535" style="width:90px" oninput="markPortsDirty()">
-<button onclick="withBusy(this,savePorts)">保存端口</button> <span class="muted" id="portsMsg"></span></p>
-<p class="desc">端口范围 1024–65535，四者不能相同，也不能用核心内部端口 20173/20174；改 SOCKS/HTTP/规则口后核心自动重启、系统代理自动改指新端口（原模式不变）；改页面口后守护自动重启并迁移到新页面口，页面会跳到新地址。定时测速与订阅更新路线在「高级设置」点保存并生效</p>
-<p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="advMsg2"></span></p></div>
+<button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="advMsg2"></span></p>
+<p class="desc">端口范围 1024–65535，四者不能相同，也不能用核心内部端口 20173/20174；改 SOCKS/HTTP/规则口后核心自动重启、系统代理自动改指新端口（原模式不变）；改页面端口后守护自动重启并迁移到新页面端口，页面会跳到新地址。定时测速与订阅更新路线在「高级设置」点保存并生效</p>
+<p class="row"><span class="flabel">页面端口</span><input id="portUi" type="number" min="1024" max="65535" style="width:90px" oninput="markPortsDirty()">
+<button onclick="withBusy(this,savePorts)">保存端口</button> <span class="muted" id="portsMsg"></span></p></div>
 </div>
 <div class="subpage hidden" data-subpage="system">
 <div class="card"><h3>局域网访问管理页面</h3>
@@ -965,8 +965,8 @@ async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp'
  let oldBoot=lastBootId;try{const v0=await fetchVersionTimeout(2500);oldBoot=v0.bootId||oldBoot;}catch(e){}
  const cur=await api('ports');const oldPort=cur.uiPort||(+location.port||0);const r=await api('ports',{method:'PUT',body:JSON.stringify({socks5,http,httpWithPac,api:cur.api||0,uiPort})});
  portsDirty=false;
- if(r&&r.uiPortRestarting){t.update('页面口已改为 '+r.uiPort+'，守护重启中，页面即将跳到新地址…','ok');$('portsMsg').textContent='守护重启中…';pollUiPortMigration(r.uiPort,oldPort,oldBoot,t);return;}
- if(r&&r.uiPortEnvOverride){$('portsMsg').textContent='页面口已保存，但 HAPFQ_ADDR 环境覆盖中，监听口以环境为准';t.update('端口已保存（页面口被环境覆盖，未生效）','ok');}
+ if(r&&r.uiPortRestarting){t.update('页面端口已改为 '+r.uiPort+'，守护重启中，页面即将跳到新地址…','ok');$('portsMsg').textContent='守护重启中…';pollUiPortMigration(r.uiPort,oldPort,oldBoot,t);return;}
+ if(r&&r.uiPortEnvOverride){$('portsMsg').textContent='页面端口已保存，但 HAPFQ_ADDR 环境覆盖中，监听口以环境为准';t.update('端口已保存（页面端口被环境覆盖，未生效）','ok');}
  else{$('portsMsg').textContent='已保存';t.update('端口已保存并生效','ok');}}catch(e){$('portsMsg').textContent=e.message;t.update('端口保存失败：'+e.message,'err')}loadPorts();loadSysProxy();refresh();}
 // 页面口迁移判定（3.0.5 M6）：新守护 bind 新口失败会回退旧口并
 // 回滚存储口，盲跳新口会落死口。每 1 秒轮询同源 /api/version

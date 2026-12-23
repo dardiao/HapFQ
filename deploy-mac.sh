@@ -109,7 +109,7 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 
 echo "== 6/6 健康检查 =="
 sleep 2
-# 探活顺序 [设置口,1949,2017] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
+# 探活顺序 [设置口,1949] 去重：设置口读守护落盘的 ui-port.txt（纯数字才认）
 PORT=""
 SET_PORT=""
 if [ -f "$DATA/ui-port.txt" ]; then
@@ -120,7 +120,7 @@ if [ -f "$DATA/ui-port.txt" ]; then
   esac
 fi
 PROBE_PORTS=""
-for _p in $SET_PORT 1949 2017; do
+for _p in $SET_PORT 1949; do
   case " $PROBE_PORTS " in
     *" $_p "*) ;;
     *) PROBE_PORTS="$PROBE_PORTS $_p" ;;

@@ -568,24 +568,24 @@ mod tests {
         }
 
         // auto 下载路线：核心 -> 系统 -> 环境 -> 直连
-        let a = route_attempts("auto", None, true, 20170, sys.clone(), env.clone(), false);
+        let a = route_attempts("auto", None, true, 19490, sys.clone(), env.clone(), false);
         assert_eq!(labels(&a), vec!["HapFQ SOCKS", "系统代理", "环境代理", "直连"]);
-        assert_eq!(a[0].1.as_deref(), Some("socks5h://127.0.0.1:20170"));
+        assert_eq!(a[0].1.as_deref(), Some("socks5h://127.0.0.1:19490"));
         assert_eq!(a[3].1, None);
         // auto 核心没跑：无 SOCKS 路线
-        let a = route_attempts("auto", None, false, 20170, None, None, false);
+        let a = route_attempts("auto", None, false, 19490, None, None, false);
         assert_eq!(labels(&a), vec!["直连"]);
         // auto 订阅直连优先：直连 -> 系统 -> 环境（不走核心）
-        let a = route_attempts("auto", None, true, 20170, sys.clone(), env.clone(), true);
+        let a = route_attempts("auto", None, true, 19490, sys.clone(), env.clone(), true);
         assert_eq!(labels(&a), vec!["直连", "系统代理", "环境代理"]);
         // 同 URL 去重
-        let a = route_attempts("auto", None, false, 20170, sys.clone(), sys.clone(), false);
+        let a = route_attempts("auto", None, false, 19490, sys.clone(), sys.clone(), false);
         assert_eq!(labels(&a), vec!["系统代理", "直连"]);
         // manual：手动优先 + 直连兜底；系统/环境代理不掺入
-        let a = route_attempts("manual", Some("socks5h://127.0.0.1:1080".into()), true, 20170, sys.clone(), env.clone(), false);
+        let a = route_attempts("manual", Some("socks5h://127.0.0.1:1080".into()), true, 19490, sys.clone(), env.clone(), false);
         assert_eq!(labels(&a), vec!["手动代理", "直连"]);
         // none：始终直连
-        let a = route_attempts("none", None, true, 20170, sys, env, false);
+        let a = route_attempts("none", None, true, 19490, sys, env, false);
         assert_eq!(labels(&a), vec!["直连"]);
         assert_eq!(a[0].1, None);
     }
