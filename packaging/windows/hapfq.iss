@@ -85,7 +85,11 @@ var
 begin
   InnerFile := ExpandConstant('{tmp}\hapfq-prep-inner.ps1');
   SaveStringToFile(InnerFile, ScriptBody, False);
-  Wrapper := '$p=Start-Process powershell.exe -ArgumentList ''-NoProfile'',''-NonInteractive'',''-ExecutionPolicy'',''Bypass'',''-File'',''' + InnerFile + ''' -PassThru -WindowStyle Hidden; if($p.WaitForExit(' + IntToStr(TimeoutMs) + ')){exit $p.ExitCode}else{try{$p.Kill()}catch{}; exit 124}';
+  // InnerFile 路径双引号包裹（[char]34 拼，避免字面双引号被 -Command 外层剥掉）：
+  // {tmp} 含空格（用户名带空格）时 Start-Process -ArgumentList 不自动加引号会断路径。
+  // $null=$p.Handle 预缓存句柄：PS 5.1 不缓存则进程退出后 ExitCode 为 $null，
+  // exit $null 按 0 处理会把内层失败误报成功（与 tun-setup.ps1 同坑，3.0.28）。
+  Wrapper := '$p=Start-Process powershell.exe -ArgumentList ''-NoProfile'',''-NonInteractive'',''-ExecutionPolicy'',''Bypass'',''-File'',([char]34+''' + InnerFile + '''+[char]34) -PassThru -WindowStyle Hidden; $null=$p.Handle; if($p.WaitForExit(' + IntToStr(TimeoutMs) + ')){exit $p.ExitCode}else{try{$p.Kill()}catch{}; exit 124}';
   if Exec('powershell.exe', '-NoProfile -NonInteractive -Command "' + Wrapper + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := ResultCode
   else

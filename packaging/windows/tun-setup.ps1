@@ -17,6 +17,10 @@ function Invoke-NativeTimeout {
   $outFile = Join-Path $env:TEMP ("hapfq-native-" + [guid]::NewGuid().ToString('N') + '.log')
   try {
     $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
+    # PS 5.1 坑（3.0.28 真机）：带重定向的 Start-Process 不预缓存 Handle，
+    # 进程退出后 $p.ExitCode 为 $null，$null -ne 0 误判失败（icacls 明明
+    # 成功却报 icacls failed: 空）。立即读 Handle 钉住句柄后 ExitCode 可靠。
+    $null = $p.Handle
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
       try { $p.Kill() } catch {}
       throw "$File timed out after ${TimeoutSec}s"

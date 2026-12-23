@@ -12922,8 +12922,11 @@ async fn install_helper_win(app: &Shared) -> Result<(), String> {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend(build_install_script_win(&exe, &singbox, &wintun).as_bytes());
     std::fs::write(&script_path, bytes).map_err(|e| e.to_string())?;
+    // Start-Process 后立即缓存 Handle：PS 5.1 不缓存则进程退出后 ExitCode
+    // 为 $null，$null -ne 0 误判失败（与 tun-setup.ps1 同坑，3.0.28 真机）；
+    // 脚本路径双引号包裹（用户名含空格时 -ArgumentList 不自动加引号）。
     let ps = format!(
-        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'; if ($p.ExitCode -ne 0) {{ throw \"elevated script exit $($p.ExitCode)\" }}",
+        "$p = Start-Process powershell -Verb RunAs -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"'; $null = $p.Handle; $p.WaitForExit(); if ($p.ExitCode -ne 0) {{ throw \"elevated script exit $($p.ExitCode)\" }}",
         script_path.display()
     );
     run_cmd_timeout(&["powershell".into(), "-NoProfile".into(), "-Command".into(), ps], Duration::from_secs(180))
@@ -16580,6 +16583,19 @@ mod tests {
             "iss 不得有裸 MsgBox，须全部 SuppressibleMsgBox"
         );
         assert!(iss.contains("function ExecPsTimeout"), "PowerShell 调用须包超时");
+        // PS 5.1：Start-Process -PassThru 不预缓存 Handle，进程退出后 ExitCode
+        // 为 $null——tun-setup 误判 icacls 失败（3.0.28 真机）、iss wrapper 会把
+        // 内层失败误报成功。两处都必须 $null=$p.Handle 钉住句柄。
+        assert!(iss.contains("$null=$p.Handle"), "ExecPsTimeout 须预缓存进程 Handle");
+        let tun_setup = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packaging/windows/tun-setup.ps1"),
+        )
+        .expect("须能读 tun-setup.ps1");
+        assert!(
+            tun_setup.contains("$null = $p.Handle"),
+            "Invoke-NativeTimeout 须预缓存进程 Handle，否则 ExitCode 为空误判失败"
+        );
         assert!(iss.contains("HKEY_USERS"), "系统代理须按交互用户 SID 读 HKU");
         assert!(iss.contains("GetOwnerSid"), "交互用户须取 explorer 属主 SID");
         // 核心更新卡不得再有手动「检查更新」按钮（进页自动查，用户确认多余）
