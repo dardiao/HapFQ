@@ -468,7 +468,7 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <p class="desc">Xray 与 sing-box 两个协议核心，从 GitHub 下载最新版并校验（Xray 官方 SHA-256）；核心运行中更新会先停核、换完自动重启。</p>
 <p class="row"><span class="flabel">Xray</span><span id="xrayVer">读取中…</span> <button onclick="withBusy(this,()=>updateCore('xray'))">更新 Xray</button></p>
 <p class="row"><span class="flabel">sing-box</span><span id="sbVer">读取中…</span> <button onclick="withBusy(this,()=>updateCore('sing-box'))">更新 sing-box</button>
-<button onclick="withBusy(this,()=>loadCoreUpdates(true))">检查更新</button> <span class="muted" id="coreMsg"></span></p>
+<span class="muted" id="coreMsg"></span></p>
 <p class="row hidden" id="tunSbRow"><span class="muted" id="tunSbVer"></span></p></div>
 <div class="card"><h3>数据更新</h3>
 <p class="desc">Geo 数据是分流用的 IP/域名规则库（geoip/geosite 数据 + sing-box 规则集，5 个文件并行下载）；GFWList 是被墙域名清单，可在这里单独更新（只刷新清单缓存，不切换当前分流模式；切到 GFWList 模式时自动用最新清单）。</p>

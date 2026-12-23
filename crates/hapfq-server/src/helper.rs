@@ -139,6 +139,57 @@ fn probe_host_from_env(env_addr: Option<&str>) -> String {
     }
 }
 
+/// tasklist CSV 输出里是否有指定镜像名进程（首字段精确比对、大小写不敏感）。
+/// update-run 跑 setup 前查同名安装程序占用：前一 setup 若挂死（会话 0 弹框
+/// 无人点）占着 Inno AppId 互斥锁，新 setup 只会初始化失败退出码 1，
+/// 须在跑之前明示「已有安装程序在运行」而不是让用户看裸退出码（3.0.27）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn tasklist_image_running(output: &str, image: &str) -> bool {
+    output.lines().any(|line| {
+        let first = line.trim().trim_start_matches('"');
+        match first.split('"').next() {
+            Some(name) => name.eq_ignore_ascii_case(image),
+            None => false,
+        }
+    })
+}
+
+/// 安装日志尾部摘录（setup 失败时并入更新状态 error，用户在页面就能看到
+/// Inno 失败原因，不必去翻 %ProgramData% 日志）：取最后 max_lines 行非空行，
+/// 总长超 max_chars 时从头截断并加省略号。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn log_tail(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let joined = lines[start..].join("\n");
+    if joined.chars().count() > max_chars {
+        let skip = joined.chars().count() - max_chars;
+        format!("…{}", joined.chars().skip(skip).collect::<String>())
+    } else {
+        joined
+    }
+}
+
+/// 更新探活候选口（顺序去重）：请求 uiPort → 默认 1949 → ui-port.txt 现读值
+/// → 存档现读值。3.0.26 起守护首启强制重置页面口到 1949，更新请求带的还是
+/// 旧口，只探旧口会把装成功误报失败（3.0.27 多口探活）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn probe_candidates(ui_port: u16, file_port: Option<u16>, stored_port: u16) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in [Some(ui_port), Some(1949), file_port, Some(stored_port)].into_iter().flatten() {
+        if p > 0 && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// ui-port.txt 内容解析：纯数字且在 1–65535 才认，其余 None。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_ui_port_text(text: &str) -> Option<u16> {
+    text.trim().parse::<u16>().ok().filter(|p| *p > 0)
+}
+
 /// 进程镜像路径相等判定（Windows TUN PID 复用防护的纯判定）：
 /// 大小写不敏感、/ 与 \ 等价、忽略 \\?\ 前缀；期望为裸文件名时按文件名比对。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -2097,18 +2148,90 @@ fn daemon_ready(port: u16) -> bool {
     body.contains(&format!("\"version\":\"{want}\"")) || body.contains(&format!("\"version\": \"{want}\""))
 }
 
-/// 等守护以新版本就绪（探活口由更新请求的 uiPort 决定）
+/// 交互用户 profile 下的 ui-port.txt 路径（update-run 以 SYSTEM 运行，
+/// USERPROFILE 指向系统账户 profile，设置口文件不在那里）：按 explorer
+/// 属主 SID 查 ProfileList 解析，与 launch-daemon.ps1 同口径。解析本身
+/// 带 10 秒超时，PowerShell 卡死不拖住探活。
 #[cfg(target_os = "windows")]
-fn wait_daemon_ready(secs: u64, port: u16) -> bool {
+fn interactive_ui_port_file() -> Option<PathBuf> {
+    let script = "$exp=Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1; \
+        if($exp){$sid=(Invoke-CimMethod -InputObject $exp -MethodName GetOwnerSid).Sid; \
+        if($sid){(Get-ItemProperty -Path \"HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\$sid\" -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath}}";
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hapfq_core::no_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut out);
+    }
+    let profile = out.trim();
+    if profile.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(profile).join(".hapfq").join("ui-port.txt"))
+}
+
+/// 等守护以新版本就绪：多口探活（请求 uiPort / 1949 / ui-port.txt 现读 /
+/// 存档现读），任一口以新版本应答即就绪。端口强制重置（3.0.26）后新守护
+/// 在 1949、请求带旧口，只探旧口会误报安装失败（3.0.27）。
+#[cfg(target_os = "windows")]
+fn wait_daemon_ready(secs: u64, ui_port: u16) -> bool {
+    let port_file = interactive_ui_port_file();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
-        if daemon_ready(port) {
-            return true;
+        let file_port = port_file
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| parse_ui_port_text(&s));
+        for port in probe_candidates(ui_port, file_port, hapfq_core::state::read_ui_port()) {
+            if daemon_ready(port) {
+                return true;
+            }
         }
         if std::time::Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// 同名 setup 进程是否已在运行（tasklist 按镜像名查）：前一安装程序挂死
+/// 占 Inno AppId 互斥锁时新 setup 只会退出码 1，跑之前先明示占用（3.0.27）。
+/// tasklist 本身失败时不拦截（宁可让 setup 自己报，也不误拦正常更新）。
+#[cfg(target_os = "windows")]
+fn setup_already_running(image: &str) -> bool {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hapfq_core::no_window(&mut cmd);
+    match cmd.output() {
+        Ok(out) => tasklist_image_running(&String::from_utf8_lossy(&out.stdout), image),
+        Err(_) => false,
+    }
+}
+
+/// 安装日志尾部（setup 失败/超时并入 error 状态）：读不到或为空返回空串。
+#[cfg(target_os = "windows")]
+fn install_log_tail(log_path: &Path) -> String {
+    match std::fs::read(log_path) {
+        Ok(bytes) => log_tail(&String::from_utf8_lossy(&bytes), 15, 2000),
+        Err(_) => String::new(),
     }
 }
 
@@ -2200,6 +2323,17 @@ pub fn run_update_run() -> anyhow::Result<()> {
         write_update_state("failed", None, &e, nonce);
         return Err(anyhow::anyhow!(e));
     }
+    // 同名安装程序占用预检（3.0.27）：前一 setup 若挂死（[Code] MsgBox 在
+    // SYSTEM 会话 0 弹出无人点，3.0.27 已改 SuppressibleMsgBox）占着 Inno
+    // AppId 互斥锁，新 setup 初始化即失败退出码 1 且无从判定。跑之前查到
+    // 占用就明示原因；此时 setup 未运行、守护仍在，不拉守护。
+    let setup_image = canon.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if !setup_image.is_empty() && setup_already_running(&setup_image) {
+        let msg = format!("已有安装程序在运行（{setup_image}）：前一次安装可能挂死并占用安装锁，请等它结束，或在任务管理器结束该进程后重新更新");
+        append_helper_log(&msg);
+        write_update_state("failed", None, &msg, nonce);
+        return Err(anyhow::anyhow!(msg));
+    }
     let log_path = helper_dir().join("update-install.log");
     // 上一轮安装日志留底：新一轮 setup 的 /LOG 会覆盖，先改名 .prev 保住失败证据链
     if log_path.exists() {
@@ -2235,9 +2369,45 @@ pub fn run_update_run() -> anyhow::Result<()> {
             }
         })
     };
-    let status = child.wait();
+    // setup 总超时 10 分钟（3.0.27）：安装器挂死（弹框无人点、脚本卡住）时
+    // 不能无限等——超时杀进程树并报 distinct 错误，守护补拉回来，用户能重试。
+    // 正常静默安装一分钟内完成，10 分钟是宽松上限不误杀慢盘机器。
+    let setup_deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) => {
+                if std::time::Instant::now() >= setup_deadline {
+                    timed_out = true;
+                    // 杀进程树（setup 的 PowerShell 子进程一并结束），失败再 kill 本体
+                    let mut kill = Command::new("taskkill");
+                    kill.args(["/PID", &child.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+                    hapfq_core::no_window(&mut kill);
+                    let _ = kill.status();
+                    let _ = child.kill();
+                    break child.wait();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => break Err(e),
+        }
+    };
     heartbeat_stop.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
+    if timed_out {
+        // 守护可能已被 PrepareToInstall 杀掉：补拉回来，不让用户停在连不上状态
+        relaunch_daemon();
+        let tail = install_log_tail(&log_path);
+        let e = if tail.is_empty() {
+            "setup.exe 运行超过 10 分钟未结束，已强制结束安装程序；旧守护已尝试拉回，请重新更新".to_string()
+        } else {
+            format!("setup.exe 运行超过 10 分钟未结束，已强制结束安装程序；旧守护已尝试拉回，请重新更新。安装日志尾部：\n{tail}")
+        };
+        append_helper_log(&e);
+        write_update_state("failed", None, &e, nonce);
+        return Err(anyhow::anyhow!(e));
+    }
     match status {
         Ok(s) if s.success() => {
             // 装完必须确认新守护真的在监听：安装器 [Code] 拉起守护若失败，
@@ -2253,7 +2423,7 @@ pub fn run_update_run() -> anyhow::Result<()> {
                 return Ok(());
             }
             let probe_host = probe_host_from_env(std::env::var("HAPFQ_ADDR").ok().as_deref());
-            let e = format!("setup.exe 已完成但新守护未在 90 秒内以新版本应答探活地址 {probe_host}:{ui_port}：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue");
+            let e = format!("setup.exe 已完成但新守护未在 90 秒内以新版本应答探活（请求口 {probe_host}:{ui_port} 与 1949/ui-port.txt 现读口均试过）：请从开始菜单打开「HapFQ 紧急恢复」，或在 PowerShell 执行 & \"C:\\Program Files\\HapFQ\\hapfq.exe\" rescue");
             write_update_state("failed", s.code(), &e, nonce);
             Err(anyhow::anyhow!(e))
         }
@@ -2261,7 +2431,14 @@ pub fn run_update_run() -> anyhow::Result<()> {
             // setup 失败时守护可能已被 PrepareToInstall 杀掉：尝试把（旧）守护拉回来，
             // 不让用户停在页面连不上的状态
             relaunch_daemon();
-            let e = format!("setup.exe 退出码 {:?}", s.code());
+            // 退出码之外把安装日志尾部并入 error（3.0.27）：页面直接能看到
+            // Inno 失败原因（如互斥锁占用、文件占用），不必翻 ProgramData 日志
+            let tail = install_log_tail(&log_path);
+            let e = if tail.is_empty() {
+                format!("setup.exe 退出码 {:?}", s.code())
+            } else {
+                format!("setup.exe 退出码 {:?}。安装日志尾部：\n{tail}", s.code())
+            };
             write_update_state("failed", s.code(), &e, nonce);
             Err(anyhow::anyhow!(e))
         }
@@ -2541,6 +2718,34 @@ mod tests {
         assert_eq!(probe_host_from_env(Some("[::1]:1949")), "::1");
         assert_eq!(probe_host_from_env(None), "127.0.0.1");
         assert_eq!(probe_host_from_env(Some("garbage")), "127.0.0.1");
+    }
+
+    #[test]
+    fn update_run_guards_pure() {
+        // tasklist CSV：同名 setup 在跑才算占用，前缀相近不误判，无任务提示行不误判
+        let csv = "\"HapFQ-3.0.26-windows-x86_64-setup.exe\",\"1234\",\"Services\",\"0\",\"12,345 K\"\r\n";
+        assert!(tasklist_image_running(csv, "HapFQ-3.0.26-windows-x86_64-setup.exe"));
+        assert!(tasklist_image_running(csv, "hapfq-3.0.26-windows-x86_64-setup.exe"));
+        assert!(!tasklist_image_running(csv, "HapFQ-3.0.27-windows-x86_64-setup.exe"));
+        assert!(!tasklist_image_running("INFO: No tasks are running which match the specified criteria.\r\n", "setup.exe"));
+        assert!(!tasklist_image_running("", "setup.exe"));
+        // 日志尾：取最后 N 非空行；超长从头截断带省略号
+        assert_eq!(log_tail("a\n\nb\nc\nd\n", 2, 100), "c\nd");
+        assert_eq!(log_tail("", 15, 2000), "");
+        let long = log_tail(&"x".repeat(50), 15, 10);
+        assert_eq!(long.chars().count(), 11);
+        assert!(long.starts_with('…'));
+        // 探活候选：请求口→1949→文件口→存档口，去重保序，0 口剔除
+        assert_eq!(probe_candidates(2017, Some(1949), 2017), vec![2017, 1949]);
+        assert_eq!(probe_candidates(1950, Some(1951), 1952), vec![1950, 1949, 1951, 1952]);
+        assert_eq!(probe_candidates(1949, None, 1949), vec![1949]);
+        assert_eq!(probe_candidates(0, Some(0), 0), vec![1949]);
+        // ui-port.txt 解析
+        assert_eq!(parse_ui_port_text("1949\n"), Some(1949));
+        assert_eq!(parse_ui_port_text(" 1950 "), Some(1950));
+        assert_eq!(parse_ui_port_text("0"), None);
+        assert_eq!(parse_ui_port_text("abc"), None);
+        assert_eq!(parse_ui_port_text(""), None);
     }
 
     #[test]

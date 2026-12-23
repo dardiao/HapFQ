@@ -16565,6 +16565,29 @@ mod tests {
     }
 
     #[test]
+    fn iss_no_bare_msgbox_and_ps_timeouts() {
+        // [Code] 段 MsgBox 不受 /SUPPRESSMSGBOXES 抑制：在线更新 setup 以
+        // SYSTEM 在会话 0 运行，弹框无人点挂死占 AppId 互斥锁，后续更新
+        // 全部退出码 1（2026-12-23 真机）。提示必须 SuppressibleMsgBox；
+        // PrepareToInstall/CurStepChanged 的 PowerShell 调用必须包超时；
+        // ports.txt/系统代理须按交互用户 SID 解析（SYSTEM 下 USERPROFILE/HKCU 错位）。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        assert_eq!(
+            iss.matches("MsgBox(").count(),
+            iss.matches("SuppressibleMsgBox(").count(),
+            "iss 不得有裸 MsgBox，须全部 SuppressibleMsgBox"
+        );
+        assert!(iss.contains("function ExecPsTimeout"), "PowerShell 调用须包超时");
+        assert!(iss.contains("HKEY_USERS"), "系统代理须按交互用户 SID 读 HKU");
+        assert!(iss.contains("GetOwnerSid"), "交互用户须取 explorer 属主 SID");
+        // 核心更新卡不得再有手动「检查更新」按钮（进页自动查，用户确认多余）
+        assert!(!super::UI.contains("loadCoreUpdates(true)"), "核心更新手动检查按钮须删除");
+        assert!(super::UI.contains("loadCoreUpdates()"), "核心更新自动检查路径须保留");
+    }
+
+    #[test]
     fn iss_core_pipeline_dirs_single_quoted() {
         // CoreProcessPipeline 嵌在 powershell -Command "..." 里执行：$dirs 路径若用
         // 双引号会被命令行解析剥掉，含空格路径裸露致解析失败、退出码 1 被误判为
