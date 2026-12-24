@@ -1,5 +1,7 @@
-﻿# HapFQ 安装后打开页面：先等守护按 VERSION 应答（启动对账要几秒），
-# 直接开 URL 会撞上连接被拒绝；等不到也照开（页面自愈探活），但结果写日志留证。
+﻿# HapFQ 安装后打开应用窗口：先等守护按 VERSION 应答（启动对账要几秒），
+# 再走 hapfq.exe open 显示应用窗口（页面只在应用窗口打开，浏览器直开
+# 地址只见提示页；窗口创建失败时 hapfq open 内回退浏览器）。等不到也
+# 照开（open 自带拉守护与等待），结果写日志留证。
 $ErrorActionPreference = 'SilentlyContinue'
 $app = Split-Path -Parent $MyInvocation.MyCommand.Path
 $logFile = Join-Path (Join-Path $env:ProgramData 'HapFQ') 'install-launch.log'
@@ -38,4 +40,4 @@ for ($i = 0; $i -lt 60; $i++) {
 try {
   Add-Content -Path $logFile -Value ("{0} open-page: daemon up={1} expected={2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $up, $expected) -Encoding UTF8
 } catch {}
-Start-Process "http://127.0.0.1:$port"
+Start-Process -FilePath (Join-Path $app 'hapfq.exe') -ArgumentList 'open' -WindowStyle Hidden

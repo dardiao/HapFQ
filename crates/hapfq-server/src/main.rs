@@ -623,7 +623,7 @@ struct App {
     /// /api/tray/window-visibility 上报并落盘 window-visible.json；
     /// 写恢复意图时快照进意图，接管后据此恢复显示窗口
     window_visible: std::sync::atomic::AtomicBool,
-    /// 应用窗口回退状态（3.0.3 严格互斥）：窗口创建失败已回退
+    /// 应用窗口回退状态（3.0.3）：窗口创建失败已回退
     /// 浏览器时为 true，期间浏览器页面放行（不锁死）；窗口成功
     /// 显示后清除。托盘经 window-ack / window-visibility 上报驱动。
     window_fallback: std::sync::atomic::AtomicBool,
@@ -639,16 +639,12 @@ struct App {
     /// TUN sing-box 副本落后缓存（3.0.5）：(观测时刻 epoch, 是否落后)，
     /// 60 秒内复用，免 get_tun 每轮 spawn 两个 sing-box version
     tun_singbox_cache: Mutex<Option<(i64, bool)>>,
-    /// 隐藏应用窗口待办（3.0.0-rc.4）：打开方式切到浏览器/桌面
-    /// 入口浏览器路径置位，GET /api/tray/status 取走，托盘隐藏
-    /// 窗口（落盘几何+上报显隐）；浏览器模式下窗口不得与浏览器
-    /// 页面双开。置位时同步清恢复待办并把显隐证据写为不可见，
-    /// 更新接管不得在浏览器模式把窗口复活
+    /// 隐藏应用窗口待办（3.0.0-rc.4）：回退浏览器时置位（桌面
+    /// 入口等窗口确认超时已自开浏览器），GET /api/tray/status
+    /// 取走，托盘隐藏窗口（落盘几何+上报显隐），不与回退浏览
+    /// 器页面双开。置位时同步清恢复待办并把显隐证据写为不可
+    /// 见，更新接管不得把窗口复活
     hide_window_pending: std::sync::atomic::AtomicBool,
-    /// 开浏览器页面待办（3.0.0-rc.4）：设置里从应用窗口切到
-    /// 浏览器模式保存时置位，托盘隐藏窗口并开浏览器标签，让
-    /// 用户落到浏览器页面；GET /api/tray/status 取走
-    open_browser_pending: std::sync::atomic::AtomicBool,
     /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
     shutting_down: std::sync::atomic::AtomicBool,
     /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
@@ -2396,20 +2392,15 @@ fn host_allowed(headers: &axum::http::HeaderMap, bind_addr: &str) -> bool {
         || (!bind_host.is_empty() && hostname.eq_ignore_ascii_case(bind_host))
 }
 
-/// 免登录路径：页面本体、版本/账户/登录接口与网页图标（2.6.6，登录页也要有图标）。
-/// 互斥提示页白名单（3.0.3，3.0.4 双向）：互斥提示页（两个
-/// 方向）仅放行自身流程所需的最小接口——版本/账号状态（只读）、
-/// 登录/首次注册（鉴权本身）、切换打开方式（仍需登录 token，
-/// 见 post_page_mode_browser / post_page_mode_window）、图标。
-/// 其余 /api/* 一律拒绝，不留后门。
+/// 提示页白名单（3.0.32 只留应用模式）：浏览器直接访问页面
+/// 端口只给提示页，提示页仅放行自身轮询所需的版本接口
+/// （只读、凭 windowFallback 自愈刷新）与图标。其余 /api/*
+/// 一律拒绝，不留后门；登录/注册只在应用窗口（或窗口创建
+/// 失败回退浏览器期间）进行。
 fn page_notice_whitelisted(path: &str) -> bool {
     matches!(
         path,
         "/api/version"
-            | "/api/account"
-            | "/api/login"
-            | "/api/page-mode/browser"
-            | "/api/page-mode/window"
             | "/favicon.ico"
             | "/favicon.png"
             | "/apple-touch-icon.png"
@@ -2417,92 +2408,14 @@ fn page_notice_whitelisted(path: &str) -> bool {
     )
 }
 
-/// 互斥提示页（3.0.3，3.0.4 修死路）：独立简单页面，不加载主
-/// UI、不下发业务数据。切换到浏览器模式走正常登录流程（已有
-/// token 直接切，无 token 先登录/首次注册拿 token 再切），不
-/// 绕过鉴权。死路修复：存量 token 若已被注销/淘汰，切换接口
-/// 回 401——此时清掉本地 token 并恢复登录表单（含首次注册
-/// 路径），用户重新登录后再切，不再卡在只有切换按钮的页面。
-const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为应用窗口模式</h1><p>请在 HapFQ 应用窗口中操作（托盘菜单「打开 HapFQ 页面」）。如需改用浏览器页面，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
-const $=id=>document.getElementById(id);
-async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/browser',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
-setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&(j.data.windowFallback||j.data.pageOpenMode==='browser'))location.reload();}catch(e){}},2000);
-function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到浏览器模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
-fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到浏览器模式';}).catch(()=>{});
-$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
-try{let r=await fetch('/api/account');let j=await r.json();
-if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
-r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
-localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
-function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到浏览器模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
-boot();
+/// 浏览器提示页（3.0.32 只留应用模式）：独立简单页面，不加载
+/// 主 UI、不下发业务数据、无切换按钮——页面只能在 HapFQ 应
+/// 用窗口里操作。唯一脚本是轮询版本接口：应用窗口创建失败
+/// 回退浏览器（windowFallback）时自动刷新落到正常页面，不
+/// 把人锁在提示页。
+const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6;margin:0}</style></head><body><div class="card"><h1>请在 HapFQ 应用窗口中操作</h1><p>HapFQ 页面只在应用窗口打开：点托盘菜单「打开 HapFQ 页面」，或双击桌面 /「应用程序」里的 HapFQ 图标。浏览器里打开这个地址只能看到本提示。</p></div><script>
+setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&j.data.windowFallback)location.reload();}catch(e){}},2000);
 </script></body></html>"#;
-
-/// 反向互斥提示页（3.0.4）：浏览器模式下残留应用窗口（带应用
-/// 标记）打开页面时只给此页，文案「当前为浏览器模式」；切换
-/// 回应用窗口模式同样走正常登录鉴权（含 401 清 token 恢复
-/// 登录表单），切后托盘显示窗口。浏览器来源不受影响，用户
-/// 永远能从浏览器进设置切换，不锁死。
-const BROWSER_NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为浏览器模式</h1><p>请在浏览器中操作 HapFQ（托盘菜单「打开 HapFQ 页面」会打开浏览器页面）。如需改回应用窗口，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
-const $=id=>document.getElementById(id);
-async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/window',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
-setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&j.data.pageOpenMode==='window')location.reload();}catch(e){}},2000);
-function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到应用窗口模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
-fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到应用窗口模式';}).catch(()=>{});
-$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
-try{let r=await fetch('/api/account');let j=await r.json();
-if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
-r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
-localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
-function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到应用窗口模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
-boot();
-</script></body></html>"#;
-
-/// 切到浏览器模式（3.0.3 互斥提示页专用）：需登录 token（auth_mw
-/// 正常鉴权）；切后应用窗口收起（与设置页切浏览器同口径）。
-async fn post_page_mode_browser(AxState(app): AxState<Shared>) -> Response {
-    if let Some(r) = installing_gate(&app).await {
-        return r;
-    }
-    {
-        let mut st = app.state.lock().await;
-        let old = st.setting.page_open_mode.clone();
-        st.setting.page_open_mode = "browser".into();
-        if let Err(e) = save_state(&st) {
-            st.setting.page_open_mode = old;
-            return fail(format!("切换打开方式失败：{e}"));
-        }
-    }
-    pend_window_hide(&app, false);
-    log(&app, "打开方式已切到浏览器（互斥提示页切换）：应用窗口将隐藏".into()).await;
-    ok(json!({}))
-}
-
-/// 切回应用窗口模式（3.0.4 反向互斥提示页专用）：需登录 token
-/// （auth_mw 正常鉴权）；切后托盘显示窗口（与设置页切回窗口
-/// 同口径：顺带打开托盘开关、置 show 待办、清隐藏类待办）。
-async fn post_page_mode_window(AxState(app): AxState<Shared>) -> Response {
-    if let Some(r) = installing_gate(&app).await {
-        return r;
-    }
-    {
-        let mut st = app.state.lock().await;
-        let (old_mode, old_tray) = (st.setting.page_open_mode.clone(), st.setting.tray_enabled);
-        st.setting.page_open_mode = "window".into();
-        st.setting.tray_enabled = true;
-        if let Err(e) = save_state(&st) {
-            st.setting.page_open_mode = old_mode;
-            st.setting.tray_enabled = old_tray;
-            return fail(format!("切换打开方式失败：{e}"));
-        }
-    }
-    app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-    app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
-    app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-    log(&app, "打开方式已切回应用窗口（反向互斥提示页切换）：应用窗口将显示".into()).await;
-    ok(json!({}))
-}
 
 fn is_public_path(path: &str) -> bool {
     matches!(
@@ -2538,31 +2451,20 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         }
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "托盘 token 无效"}))).into_response();
     }
-    // 严格互斥（3.0.3）：应用窗口模式下无应用标记的来源（浏览器）
-    // 只给提示页、API 拒绝（白名单见 page_notice_whitelisted）；
-    // 回退状态（窗口创建失败已回退浏览器）期间放行，不锁死。
+    // 只留应用模式（3.0.32）：无应用标记的来源（浏览器直接
+    // 访问）只给提示页、API 拒绝（白名单见
+    // page_notice_whitelisted）；回退状态（窗口创建失败已回退
+    // 浏览器）期间放行，不锁死，窗口成功显示后拦截恢复。
     let has_marker = hapfq_core::tray::has_app_marker(
         req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
         req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()),
     );
-    let access = {
-        let st = app.state.lock().await;
-        hapfq_core::tray::page_access(&st.setting.page_open_mode, has_marker, app.window_fallback.load(std::sync::atomic::Ordering::SeqCst))
-    };
+    let access = hapfq_core::tray::page_access(has_marker, app.window_fallback.load(std::sync::atomic::Ordering::SeqCst));
     if access == hapfq_core::tray::PageAccess::Notice && !page_notice_whitelisted(&path) {
         if path == "/" {
             return ([(header::CACHE_CONTROL, "no-store")], Html(NOTICE_HTML)).into_response();
         }
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为应用窗口模式，请在应用窗口操作", "code": "app-window-mode"}))).into_response();
-    }
-    // 对称互斥（3.0.4）：浏览器模式下带应用标记的来源（残留
-    // 应用窗口）只给反向提示页、API 拒绝（白名单同上）；真
-    // 浏览器来源无标记不受影响，用户永远能从浏览器切回。
-    if access == hapfq_core::tray::PageAccess::BrowserNotice && !page_notice_whitelisted(&path) {
-        if path == "/" {
-            return ([(header::CACHE_CONTROL, "no-store")], Html(BROWSER_NOTICE_HTML)).into_response();
-        }
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为浏览器模式，请在浏览器操作", "code": "browser-mode"}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请在 HapFQ 应用窗口操作", "code": "app-window-only"}))).into_response();
     }
     let public = is_public_path(&path);
     if public {
@@ -2805,9 +2707,9 @@ async fn post_change_password(AxState(app): AxState<Shared>, headers: axum::http
 }
 
 async fn get_version(AxState(app): AxState<Shared>) -> Response {
-    let (allow_lan_ui, stored_ui_port, page_open_mode) = {
+    let (allow_lan_ui, stored_ui_port) = {
         let st = app.state.lock().await;
-        (st.setting.allow_lan_ui, st.ports.ui_port, st.setting.page_open_mode.clone())
+        (st.setting.allow_lan_ui, st.ports.ui_port)
     };
     let running = core_running(&app).await;
     let env_override = app.env_override;
@@ -2823,9 +2725,8 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
         "bootId": app.boot_id, "envOverride": env_override,
         // 3.0.5 M5：restartNeeded 覆盖页面口维度（存储口≠监听口也需重启迁移）
         "restartNeeded": !env_override && (allow_lan_ui != lan_ui || stored_ui_port != bind_port),
-        // 3.0.5 M22：提示页轮询凭这两项自愈（回退/模式变化即刷新）
+        // 3.0.5 M22：提示页轮询凭此项自愈（回退浏览器即刷新）
         "windowFallback": app.window_fallback.load(std::sync::atomic::Ordering::SeqCst),
-        "pageOpenMode": hapfq_core::tray::normalized_page_open_mode(&page_open_mode),
         "latestVersion": upd.latest, "updateAvailable": update_available,
         "localAhead": upd.latest.as_deref().map(|l| version_newer(VERSION, l)).unwrap_or(false),
         "updateReady": su.phase == UpdatePhase::Ready, "updateReadyVersion": su.target_version,
@@ -6790,7 +6691,7 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
 async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
-async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap, Json(mut s): Json<Setting>) -> Response {
+async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>) -> Response {
     if let Some(r) = installing_gate(&app).await {
         return r;
     }
@@ -6816,16 +6717,14 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
         Ok(mirror) => s.github_mirror = mirror,
         Err(e) => return fail(e),
     }
-    // 仅界面类开关变化不重启核心（2.6.0 托盘开关；3.0.0-rc.1 页面
-    // 打开方式同属界面类，与核心配置无关，保存后托盘轮询即跟随）
+    // 仅界面类开关变化不重启核心（2.6.0 托盘开关，与核心配置
+    // 无关，保存后托盘轮询即跟随）
     let (tray_only, gateway_dns_changed) = {
         let st = app.state.lock().await;
         let mut old = st.setting.clone();
         let mut new = s.clone();
         old.tray_enabled = false;
         new.tray_enabled = false;
-        old.page_open_mode = String::new();
-        new.page_open_mode = String::new();
         // 3.0.5：网关 DNS 上游只影响网关 DNS 中继、登录有效期只
         // 影响鉴权，都不进核心配置——同属不重启核心的变更
         let gw_changed = old.gateway_dns_upstream != new.gateway_dns_upstream;
@@ -6838,35 +6737,6 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
         new.download_route_mode = String::new();
         (old == new, gw_changed)
     };
-    // 打开方式切换的窗口显隐动作（3.0.0-rc.4，判定见
-    // hapfq_core::tray::window_visibility_action）：切到浏览器
-    // 隐藏应用窗口（在应用窗口里保存的再开浏览器标签落过去），
-    // 切回应用窗口显示窗口。保存来源由页面凭 window.ipc 带
-    // X-HapFQ-Surface 头标识（浏览器页面无此头）
-    let from_window = headers.get("x-hapfq-surface").and_then(|v| v.to_str().ok()) == Some("window");
-    let (old_mode, new_mode) = {
-        let st = app.state.lock().await;
-        (
-            hapfq_core::tray::normalized_page_open_mode(&st.setting.page_open_mode).to_string(),
-            hapfq_core::tray::normalized_page_open_mode(&s.page_open_mode).to_string(),
-        )
-    };
-    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
-        hapfq_core::tray::WindowPresence::Visible
-    } else {
-        hapfq_core::tray::WindowPresence::Hidden
-    };
-    let window_action = hapfq_core::tray::window_visibility_action(
-        &new_mode,
-        presence,
-        hapfq_core::tray::WindowTrigger::SettingsSaved { from_window, mode_changed: old_mode != new_mode },
-    );
-    if window_action == hapfq_core::tray::WindowAction::Show {
-        // 显示窗口要靠托盘进程：切回应用窗口模式顺带打开托盘
-        // 开关（与 post_tray_show_window 同口径），托盘起来后
-        // 轮询取走 show 待办显示窗口
-        s.tray_enabled = true;
-    }
     let mut st = app.state.lock().await;
     let old_setting = st.setting.clone();
     // 下载路线模式由 /api/net/route-mode 独立维护：设置页保存不带此
@@ -6879,35 +6749,6 @@ async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::Header
         return fail(format!("设置保存失败：{e}"));
     }
     drop(st);
-    // 窗口显隐动作落待办（保存成功后执行，托盘下轮轮询取走）：
-    // 浏览器模式一律置隐藏待办确保窗口收起（显隐证据同步写
-    // 不可见、清恢复待办，更新接管不得在浏览器模式复活窗口）；
-    // 切回窗口模式置 show 待办并清隐藏类待办（最新意图优先）
-    match window_action {
-        hapfq_core::tray::WindowAction::HideAndOpenBrowser => {
-            pend_window_hide(&app, true);
-            log(&app, "打开方式已切到浏览器：应用窗口将隐藏并打开浏览器页面".into()).await;
-        }
-        hapfq_core::tray::WindowAction::HideOnly => {
-            pend_window_hide(&app, false);
-            log(&app, "打开方式为浏览器：应用窗口将隐藏".into()).await;
-        }
-        hapfq_core::tray::WindowAction::Show => {
-            app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-            app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-            app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
-            app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-            log(&app, "打开方式已切回应用窗口：应用窗口将显示".into()).await;
-        }
-        _ => {
-            if new_mode == "browser" {
-                // 判定为无动作但模式是浏览器（如窗口证据为隐藏
-                // 而托盘侧窗口其实开着）：仍置隐藏待办兜底确保
-                // 收起，托盘对已隐藏窗口隐藏是安全空转
-                pend_window_hide(&app, false);
-            }
-        }
-    }
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
     log(&app, "设置已保存".into()).await;
@@ -13877,9 +13718,7 @@ async fn tray_status_value(app: &Shared) -> Value {
         // 待办只由 GET /api/tray/status 取走（见 get_tray_status），
         // 动作接口返回的快照不消费待办
         show_window: false,
-        open_mode: hapfq_core::tray::normalized_page_open_mode(&app.state.lock().await.setting.page_open_mode).to_string(),
         hide_window: false,
-        open_browser: false,
         restore_window: false,
     };
     serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
@@ -13897,23 +13736,9 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
     }
     // 接管恢复待办（3.0.0-rc.1）：无时效（托盘启动时机不定），
     // 取走即显示；与 show 待办同轮只显示一次（托盘侧 show 幂等）。
-    // 交付按当前打开方式判定（rc.4，判定见 RestorePending）：
-    // 浏览器模式下恢复待办只交付隐藏（接管不得复活应用窗口、
-    // 也不无故开浏览器标签），切回应用模式后恢复照常显示
     let restore = app.restore_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
     let hide = app.hide_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
-    let open_browser = app.open_browser_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
-    let open_mode = v.get("openMode").and_then(|x| x.as_str()).unwrap_or("window").to_string();
-    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
-        hapfq_core::tray::WindowPresence::Visible
-    } else {
-        hapfq_core::tray::WindowPresence::Hidden
-    };
-    let mut restore_action = if restore {
-        hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending)
-    } else {
-        hapfq_core::tray::WindowAction::None
-    };
+    let mut restore_show = restore;
     // 3.0.5 UI#5：恢复待办重投——待办被取走后 10 秒内托盘没 ack、
     // 窗口也没可见（托盘取走待办后恰好崩溃/重拉），最多重投 2 次
     {
@@ -13922,36 +13747,28 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
         if app.window_visible.load(SeqCst) {
             app.restore_sent_at_ms.store(0, SeqCst);
             app.restore_redeliveries.store(0, SeqCst);
-        } else if restore_action == hapfq_core::tray::WindowAction::Show {
+        } else if restore_show {
             app.restore_sent_at_ms.store(now_ms(), SeqCst);
         } else if sent_at > 0 {
             let acked = app.window_ack_at.load(SeqCst) >= sent_at;
             let redeliveries = app.restore_redeliveries.load(SeqCst);
             if hapfq_core::tray::restore_redelivery_due(sent_at, now_ms(), acked, redeliveries) {
-                let action = hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending);
-                if action == hapfq_core::tray::WindowAction::Show {
-                    restore_action = action;
-                    app.restore_redeliveries.store(redeliveries + 1, SeqCst);
-                    app.restore_sent_at_ms.store(now_ms(), SeqCst);
-                    log(&app, format!("接管恢复：窗口未确认显示，重投恢复待办（第 {} 次）", redeliveries + 1)).await;
-                } else {
-                    app.restore_sent_at_ms.store(0, SeqCst);
-                }
+                restore_show = true;
+                app.restore_redeliveries.store(redeliveries + 1, SeqCst);
+                app.restore_sent_at_ms.store(now_ms(), SeqCst);
+                log(&app, format!("接管恢复：窗口未确认显示，重投恢复待办（第 {} 次）", redeliveries + 1)).await;
             }
         }
     }
-    if restore_action == hapfq_core::tray::WindowAction::Show {
+    if restore_show {
         log(&app, "接管恢复：重新显示应用窗口".into()).await;
-    } else if restore {
-        log(&app, "接管恢复：打开方式为浏览器，应用窗口保持隐藏".into()).await;
     }
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("showWindow".into(), json!(fresh || restore_action == hapfq_core::tray::WindowAction::Show));
-        obj.insert("hideWindow".into(), json!(hide || restore_action == hapfq_core::tray::WindowAction::HideOnly));
-        obj.insert("openBrowser".into(), json!(open_browser));
+        obj.insert("showWindow".into(), json!(fresh || restore_show));
+        obj.insert("hideWindow".into(), json!(hide));
         // 本轮显示来自接管恢复时标 restoreWindow（3.0.1）：托盘
         // 带前日志来源据此标 restore，与桌面入口/.app 的 app 区分
-        obj.insert("restoreWindow".into(), json!(restore_action == hapfq_core::tray::WindowAction::Show));
+        obj.insert("restoreWindow".into(), json!(restore_show));
     }
     ok(v)
 }
@@ -13972,23 +13789,23 @@ async fn post_tray_show_window(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"requestedAt": at}))
 }
 
-/// 隐藏应用窗口请求（3.0.0-rc.4）：桌面入口浏览器路径置位——
-/// 浏览器模式打开页面、或等窗口确认超时回退浏览器时，应用
-/// 窗口不得与浏览器页面双开。同时清 show 待办并回确认失败
-/// （浏览器已由桌面入口打开，托盘不必再开），托盘下轮轮询
-/// 取走隐藏待办隐藏窗口（落盘几何+上报显隐）。
+/// 隐藏应用窗口请求（3.0.0-rc.4）：桌面入口等窗口确认超时
+/// 回退浏览器时置位——应用窗口不得与回退浏览器页面双开。
+/// 同时清 show 待办并回确认失败（浏览器已由桌面入口打开，
+/// 托盘不必再开），托盘下轮轮询取走隐藏待办隐藏窗口
+/// （落盘几何+上报显隐）。
 async fn post_tray_hide_window(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_shown.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     // 3.0.5 M22：桌面入口已回退浏览器（窗口确认超时）——置回退
     // 状态放行浏览器页面，窗口成功显示后清除；否则浏览器打开
-    // 的正是互斥提示页，用户被锁在提示页与超时之间
+    // 的正是提示页，用户被锁在提示页与超时之间
     set_window_fallback(&app, true);
     app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
     app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
-    pend_window_hide(&app, false);
-    log(&app, "隐藏应用窗口待办已置（桌面入口浏览器路径，浏览器页面已放行）".into()).await;
+    pend_window_hide(&app);
+    log(&app, "隐藏应用窗口待办已置（桌面入口回退浏览器，浏览器页面已放行）".into()).await;
     ok(json!({"hidePending": true}))
 }
 
@@ -14009,7 +13826,7 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
     app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     if b.shown {
-        // 窗口成功显示：回退状态清除，互斥恢复（3.0.3）；恢复待办
+        // 窗口成功显示：回退状态清除，浏览器拦截恢复；恢复待办
         // 重投跟踪一并清（3.0.5 UI#5）
         set_window_fallback(&app, false);
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -14021,18 +13838,14 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
         app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
         write_window_visible_meta(false);
-        if b.reason.trim() == "open-mode=browser" {
-            // 浏览器模式在途待办（rc.2）：托盘已改开浏览器，不是
-            // 创建失败——只留痕，不弹失败通知
-            log(&app, "打开方式为浏览器：显示窗口待办已改开浏览器".into()).await;
-        } else if b.reason.trim() == "loading-page-browser" {
+        if b.reason.trim() == "loading-page-browser" {
             // 3.0.5 M22：窗口加载页上用户主动选浏览器打开——置回退
             // 放行浏览器页面，只留痕不弹失败通知
             set_window_fallback(&app, true);
             log(&app, "应用窗口加载页选择浏览器打开，浏览器页面已放行".into()).await;
         } else {
             let reason = if b.reason.trim().is_empty() { "（托盘未带原因）".to_string() } else { b.reason.clone() };
-            // 回退状态置位：互斥期间浏览器放行，窗口成功显示后清除（3.0.3）
+            // 回退状态置位：期间浏览器放行，窗口成功显示后清除（3.0.3）
             set_window_fallback(&app, true);
             log(&app, format!("应用窗口创建失败，已回退浏览器：{reason}")).await;
             set_core_notice(&app, hapfq_core::tray::window_create_failure_notice(cfg!(target_os = "windows")), "err").await;
@@ -14069,15 +13882,11 @@ fn write_window_visible_meta(visible: bool) {
 
 /// 置隐藏应用窗口待办（3.0.0-rc.4）：托盘下轮状态轮询取走后
 /// 隐藏窗口（落盘几何+上报显隐）。置位同步清恢复待办并把
-/// 显隐证据写为不可见——浏览器模式下更新接管凭证据判定，
+/// 显隐证据写为不可见——回退浏览器期间更新接管凭证据判定，
 /// 证据先落对，接管窗口期内也不会把应用窗口复活；托盘实际
-/// 隐藏后再上报一次不可见刷新证据时刻。open_browser=true
-/// 时托盘隐藏后另开浏览器标签（设置切换落点）。
-fn pend_window_hide(app: &Shared, open_browser: bool) {
+/// 隐藏后再上报一次不可见刷新证据时刻。
+fn pend_window_hide(app: &Shared) {
     app.hide_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-    if open_browser {
-        app.open_browser_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
     app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
     write_window_visible_meta(false);
@@ -14096,12 +13905,9 @@ fn read_window_visible_meta() -> bool {
 /// hapfq_core::tray::window_restore_should_pend；置位后托盘下轮
 /// 状态轮询取走并显示窗口。返回是否置位（供日志）。
 async fn pend_window_restore(app: &Shared, intent_window_visible: bool) -> bool {
-    let (tray_enabled, open_mode) = {
-        let st = app.state.lock().await;
-        (st.setting.tray_enabled, st.setting.page_open_mode.clone())
-    };
+    let tray_enabled = app.state.lock().await.setting.tray_enabled;
     let show_pending = app.show_window_pending.load(std::sync::atomic::Ordering::SeqCst);
-    if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, &open_mode, show_pending) {
+    if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, show_pending) {
         app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
         // 新一轮恢复待办：重投计数清零（3.0.5 UI#5）
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -14122,37 +13928,27 @@ async fn get_tray_window_state(AxState(app): AxState<Shared>) -> Response {
         "windowVisible": app.window_visible.load(std::sync::atomic::Ordering::SeqCst),
         "restorePending": app.restore_window_pending.load(std::sync::atomic::Ordering::SeqCst),
         "hidePending": app.hide_window_pending.load(std::sync::atomic::Ordering::SeqCst),
-        "openBrowserPending": app.open_browser_pending.load(std::sync::atomic::Ordering::SeqCst),
     }))
 }
 
 /// 页面顶栏「托盘已关闭 · 点击恢复」入口（3.0.0-rc.1）：会话鉴权
 /// （托盘接口是 tray-token 双门，页面 token 进不去，故走独立路径）。
-/// 恢复托盘开关；打开方式为应用窗口时顺带置显示窗口待办，托盘
-/// 起来后窗口与图标一起回来；浏览器模式只恢复托盘。
+/// 恢复托盘开关并顺带置显示窗口待办，托盘起来后窗口与图标
+/// 一起回来。
 async fn post_page_restore_tray(AxState(app): AxState<Shared>) -> Response {
-    let open_mode = {
+    {
         let mut st = app.state.lock().await;
         st.setting.tray_enabled = true;
         let _ = save_state(&st);
-        st.setting.page_open_mode.clone()
-    };
-    let uses_window = hapfq_core::tray::open_entry_uses_window(&open_mode);
-    if uses_window {
-        // 无 TTL 恢复待办（rc.2）：托盘 spawn 连续失败退避可达
-        // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
-        // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
-        app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
-        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
-    } else {
-        // 浏览器模式（rc.4）：托盘回来后确保应用窗口隐藏，
-        // 不与当前浏览器页面双开（托盘关闭期间窗口本不存在，
-        // 隐藏待办是兜底确保，证据同步写不可见）
-        pend_window_hide(&app, false);
     }
+    // 无 TTL 恢复待办（rc.2）：托盘 spawn 连续失败退避可达
+    // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
+    // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
+    app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
     log(&app, "托盘已重新打开（页面恢复提示请求）".into()).await;
-    ok(json!({"trayEnabled": true, "openMode": hapfq_core::tray::normalized_page_open_mode(&open_mode)}))
+    ok(json!({"trayEnabled": true}))
 }
 
 #[derive(Deserialize)]
@@ -14333,7 +14129,6 @@ async fn post_tray_restart(AxState(app): AxState<Shared>) -> Response {
 async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
-    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     // 退出托盘即关窗口：恢复待办与可见证据一并清，恢复托盘后不无故弹窗
     app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -14416,8 +14211,6 @@ fn router(app: Shared) -> Router {
         .route("/api/connect", post(post_connect).delete(delete_connect))
         .route("/api/core", post(post_core).delete(delete_core))
         .route("/api/latency", get(get_latency))
-        .route("/api/page-mode/browser", post(post_page_mode_browser))
-        .route("/api/page-mode/window", post(post_page_mode_window))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/rules", get(get_rules).put(put_rules))
@@ -14583,11 +14376,15 @@ fn rescue_win() {
         }
     }
     if ver().contains("\"version\"") {
-        println!("✓ 守护已运行，正在打开页面…");
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.args(["/C", "start", "", &format!("http://127.0.0.1:{ui_port}")]);
-        hapfq_core::no_window(&mut cmd);
-        let _ = cmd.status();
+        println!("✓ 守护已运行，正在打开应用窗口…");
+        // 页面只在应用窗口打开（3.0.32）：走 hapfq open 显示
+        // 应用窗口（创建失败时其内回退浏览器），不直开浏览器 URL
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("open");
+            hapfq_core::no_window(&mut cmd);
+            let _ = cmd.status();
+        }
     } else {
         println!("✗ 守护仍未起来：请双击 HapFQ 快捷方式，或重装安装包");
     }
@@ -14684,7 +14481,7 @@ fn rescue_unix() {
         {
             match name {
                 "pgrep" | "pkill" => format!("/usr/bin/{name}"),
-                "sudo" | "curl" | "open" | "id" => format!("/usr/bin/{name}"),
+                "sudo" | "curl" | "id" => format!("/usr/bin/{name}"),
                 "networksetup" | "scutil" | "netstat" => format!("/usr/sbin/{name}"),
                 "launchctl" => "/bin/launchctl".to_string(),
                 "route" => "/sbin/route".to_string(),
@@ -14865,12 +14662,27 @@ fn rescue_unix() {
     let v = ver();
     match parse_version_field(&v) {
         Some(version) => {
-            println!("✓ 守护已运行（v{version}），正在打开页面…");
+            println!("✓ 守护已运行（v{version}），正在打开应用窗口…");
             #[cfg(target_os = "macos")]
             {
-                let out = run("open", &[&format!("http://127.0.0.1:{ui_port}")]);
-                if !out.status.success() {
-                    println!("· 页面自动打开失败，请手动在浏览器打开 http://127.0.0.1:{ui_port}");
+                // 页面只在应用窗口打开（3.0.32）：走 hapfq open
+                // 显示应用窗口（创建失败时其内回退浏览器），不直
+                // 开浏览器 URL。sudo 运行时经 launchctl asuser
+                // 回到真实用户会话（托盘/窗口属于用户会话）
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "/usr/local/hapfq/hapfq".to_string());
+                let uid = String::from_utf8_lossy(&run("id", &["-u"]).stdout).trim().to_string();
+                let ok = if uid == "0" {
+                    match std::env::var("SUDO_UID") {
+                        Ok(sudo_uid) if !sudo_uid.is_empty() && sudo_uid != "0" => {
+                            run("launchctl", &["asuser", &sudo_uid, &exe, "open"]).status.success()
+                        }
+                        _ => std::process::Command::new(&exe).arg("open").status().map(|st| st.success()).unwrap_or(false),
+                    }
+                } else {
+                    std::process::Command::new(&exe).arg("open").status().map(|st| st.success()).unwrap_or(false)
+                };
+                if !ok {
+                    println!("· 应用窗口自动打开失败，请点托盘菜单「打开 HapFQ 页面」或双击「应用程序」里的 HapFQ");
                 }
             }
         }
@@ -15037,21 +14849,7 @@ fn open_page_cmd() {
             }
         }
     }
-    // 打开方式（3.0.0-rc.1）：浏览器模式回到 2.6.x 行为——恢复托盘
-    // 后直接开浏览器，不置窗口待办（托盘菜单与恢复 pill 同判定）。
-    // rc.4：同时置隐藏窗口待办，原来开着的应用窗口由托盘隐藏
-    // （落盘几何+上报显隐），不与浏览器页面双开
     let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
-    if !hapfq_core::tray::open_entry_uses_window(&state.setting.page_open_mode) {
-        if !token.is_empty() {
-            let _ = local_http(port, "POST", "/api/tray/enable", Some(&token));
-            let _ = local_http(port, "POST", "/api/tray/hide-window", Some(&token));
-        }
-        if open_page_debounce_allows() {
-            open_browser(&format!("http://127.0.0.1:{port}/"));
-        }
-        return;
-    }
     // 显示应用窗口：置待办（接口顺带恢复托盘开关，退出托盘后点图标托盘
     // 与窗口一起回来），等托盘确认；守护仍不可达/接口失败直接回退浏览器
     let mut shown = false;
@@ -15216,7 +15014,6 @@ fn build_app(initial_state: State, local_addr: String, env_override: bool) -> Sh
     restore_redeliveries: std::sync::atomic::AtomicU32::new(0),
     tun_singbox_cache: Mutex::new(None),
     hide_window_pending: std::sync::atomic::AtomicBool::new(false),
-    open_browser_pending: std::sync::atomic::AtomicBool::new(false),
     shutting_down: std::sync::atomic::AtomicBool::new(false),
     core_update_busy: std::sync::atomic::AtomicBool::new(false),
     sub_inflight: Mutex::new(std::collections::HashSet::new()),
@@ -16672,30 +16469,21 @@ mod tests {
 
     #[test]
     fn page_notice_whitelist_and_notice_page() {
-        // 互斥白名单：提示页流程最小接口放行，业务接口拒绝
-        for p in ["/api/version", "/api/account", "/api/login", "/api/page-mode/browser", "/api/page-mode/window", "/favicon.ico"] {
+        // 只留应用模式：提示页仅放行版本轮询与图标，业务与
+        // 登录/注册接口对浏览器一律拒绝（登录只在应用窗口，
+        // 或窗口创建失败回退浏览器期间）
+        for p in ["/api/version", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"] {
             assert!(super::page_notice_whitelisted(p), "{p} 须放行");
         }
-        for p in ["/api/state", "/api/settings", "/api/ports", "/api/core", "/api/tray/status"] {
+        for p in ["/api/state", "/api/settings", "/api/ports", "/api/core", "/api/tray/status", "/api/account", "/api/login"] {
             assert!(!super::page_notice_whitelisted(p), "{p} 不得放行");
         }
-        // 提示页：文案 + 登录后切换（不绕过鉴权：切换接口带 Bearer）
-        assert!(super::NOTICE_HTML.contains("当前为应用窗口模式"));
-        assert!(super::NOTICE_HTML.contains("/api/page-mode/browser"));
-        assert!(super::NOTICE_HTML.contains("Bearer "));
-        assert!(super::NOTICE_HTML.contains("/api/login"));
-        // 死路修复（3.0.4）：切换回 401 须清本地 token 并恢复登录表单
-        // （showLoginForm 重建输入框+按钮并重新绑定登录/注册路径）
-        assert!(super::NOTICE_HTML.contains("r.status===401"), "切换须识别 401");
-        assert!(super::NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"), "401 须清 token");
-        assert!(super::NOTICE_HTML.contains("showLoginForm('登录已失效"), "401 须恢复登录表单并明示失效");
-        assert!(super::NOTICE_HTML.contains("注册并切换到浏览器模式"), "恢复的表单须含首次注册路径");
-        // 反向提示页（3.0.4 对称互斥）：浏览器模式文案 + 切回窗口接口 + 同款 401 恢复
-        assert!(super::BROWSER_NOTICE_HTML.contains("当前为浏览器模式"));
-        assert!(super::BROWSER_NOTICE_HTML.contains("/api/page-mode/window"));
-        assert!(super::BROWSER_NOTICE_HTML.contains("Bearer "));
-        assert!(super::BROWSER_NOTICE_HTML.contains("r.status===401"));
-        assert!(super::BROWSER_NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"));
+        // 提示页：只说明请在应用窗口操作，无切换按钮/登录表单；
+        // 唯一脚本凭 windowFallback 自愈刷新（回退浏览器时落正常页）
+        assert!(super::NOTICE_HTML.contains("请在 HapFQ 应用窗口中操作"));
+        assert!(super::NOTICE_HTML.contains("windowFallback"));
+        assert!(!super::NOTICE_HTML.contains("<button"), "提示页不得有切换按钮");
+        assert!(!super::NOTICE_HTML.contains("<input"), "提示页不得有登录表单");
         // 设置页页面口字段与保存带 uiPort
         assert!(super::UI.contains("id=\"portUi\""));
         assert!(super::UI.contains("uiPort"));

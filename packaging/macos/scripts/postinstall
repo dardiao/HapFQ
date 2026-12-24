@@ -309,11 +309,9 @@ if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ]; then
   fi
   if [ -n "$OK" ]; then
     echo "daemon $EXPECTED up（健康检查 ${_elapsed}s，kickstart ${_kicks} 次）"
-    # 按打开方式设置打开页面（应用窗口或浏览器）；失败兜底开浏览器地址
+    # 打开应用窗口（页面只在应用窗口打开；创建失败时 hapfq open 内回退浏览器）
     if ! launchctl asuser "$UID_NUM" "$APP/hapfq" open; then
-      echo "WARN: hapfq open 失败，兜底用浏览器打开页面"
-      OPEN_PORT=${SET_PORT:-${HIT_PORT:-1949}}
-      launchctl asuser "$UID_NUM" open "http://127.0.0.1:$OPEN_PORT" || true
+      echo "WARN: hapfq open 失败，请点托盘菜单「打开 HapFQ 页面」或双击「应用程序」里的 HapFQ"
     fi
     copy_install_log_durable
     echo "== postinstall done =="

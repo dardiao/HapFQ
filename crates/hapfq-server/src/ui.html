@@ -387,9 +387,9 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 </div>
 <div class="subpage hidden" data-subpage="system">
 <div class="card"><h3>局域网访问管理页面</h3>
-<p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（局域网可打开页面）</option></select>
+<p class="row"><span class="flabel">局域网访问</span><select id="advAllowLanUi" style="width:auto"><option value="false">关（只监听本机）</option><option value="true">开（监听局域网）</option></select>
 <button onclick="withBusy(this,saveAdvSettings)">保存并生效</button> <span class="muted" id="lanUiState"></span></p>
-<p class="desc">默认关：管理页面只监听 127.0.0.1，局域网其他设备打不开；与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</p>
+<p class="desc">默认关：管理页面只监听 127.0.0.1。页面只在 HapFQ 应用窗口打开，局域网设备用浏览器打开只能看到提示页；此开关只决定监听范围（应用窗口创建失败回退浏览器期间，局域网浏览器可打开页面）。与高级设置里的局域网共享代理互不影响。改后点「保存并生效」再「立即重启守护」才生效。首次注册始终只允许本机完成</p>
 <p class="row"><span class="st-warn">局域网访问为明文 HTTP，同网段可嗅探密码与登录凭证，请仅在可信网络开启</span></p>
 <p class="row"><button onclick="withBusy(this,restartDaemon)">立即重启守护（短暂中断代理）</button></p></div>
 <div class="card"><h3>账号安全</h3>
@@ -403,9 +403,7 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <div class="card"><h3>菜单栏/托盘快捷控制</h3>
 <p class="row"><span class="flabel">托盘图标</span><select id="advTrayEnabled" style="width:auto"><option value="true">开（菜单栏/系统托盘常驻）</option><option value="false">关</option></select>
 <span class="muted">Mac 菜单栏 / Windows 系统托盘的 FQ 图标：灰=核心关、蓝=核心开、绿=TUN 开、黄=TUN 恢复中；点开可开关核心/TUN/系统代理、切换节点、重启守护。保存后立即生效，不重启核心</span></p>
-<p class="desc">在托盘菜单点「退出托盘」等于关这里的开关；想恢复图标时回到这里重新打开。守护重启/在线更新后托盘按此开关自动恢复</p>
-<p class="row"><span class="flabel">页面打开方式</span><select id="advPageOpenMode" style="width:auto"><option value="window">应用窗口</option><option value="browser">浏览器</option></select>
-<span class="muted">应用窗口：托盘菜单、桌面图标打开独立 HapFQ 窗口（无地址栏）；浏览器：回到旧行为，点开系统浏览器标签。保存后立即生效，不重启核心</span></p>
+<p class="desc">在托盘菜单点「退出托盘」等于关这里的开关；想恢复时双击桌面 HapFQ 图标（托盘与应用窗口一起回来），或回到这里重新打开。守护重启/在线更新后托盘按此开关自动恢复</p>
 <p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
 <p class="desc" id="rescueIntro">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</p>
@@ -601,7 +599,7 @@ window.__hapfqDownloadEvent=function(kind,text){
   if(d.entry&&!d.entry.dead)toastCore.update(d.entry,msg,k,ms);else d.entry=toastCore.show(msg,k,ms,d.key);
   if(text)d.path=text;d.state='finished';return;}
  if(kind==='stale'){const d=dlToasts.find(x=>x.state==='active');if(d){if(d.timer)clearTimeout(d.timer);d.state='finishedStale';if(d.entry&&!d.entry.dead)toastCore.update(d.entry,'下载状态未知，请到下载目录确认','info',4000);}}};
-// 页面触发下载（导出类）：应用窗口走状态机建提示，浏览器保持原生下载+原提示
+// 页面触发下载（导出类）：应用窗口走状态机建提示，回退浏览器保持原生下载+原提示
 function hapfqDownloadBegin(){if(window.ipc)window.__hapfqDownloadEvent('started','');}
 /*DOWNLOAD-TOAST-END*/
 /*DIALOG-CORE-BEGIN*/
@@ -658,13 +656,13 @@ let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
 async function api(path,opt={}){const{timeoutMs,...rest}=opt;let ctrl=null,timer=null;if(timeoutMs&&window.AbortController){ctrl=new AbortController();timer=setTimeout(()=>ctrl.abort(),timeoutMs);}
  let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(window.ipc?{'X-HapFQ-Surface':'window'}:{})},...rest,...(ctrl?{signal:ctrl.signal}:{})});}catch(e){if(timer)clearTimeout(timer);throw new Error(ctrl&&ctrl.signal.aborted?'守护响应超时，稍后重试':'连不上守护（页面或守护可能正在重启），稍后重试');}if(timer)clearTimeout(timer);let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
- // 页面面互斥自愈（3.0.5）：打开方式被切换后旧页面面（浏览器残留标签/
- // 残留应用窗口）API 被 403 拒绝，刷新页面落到当前模式的提示页/正常页；
- // sessionStorage 记上次重载时刻，3 秒内不重复，防刷新循环
- if(r.status===403&&j&&(j.code==='app-window-mode'||j.code==='browser-mode')){
+ // 浏览器残留标签自愈：回退结束、浏览器拦截恢复后旧标签 API
+ // 被 403 拒绝，刷新落到提示页；sessionStorage 记上次重载
+ // 时刻，3 秒内不重复，防刷新循环
+ if(r.status===403&&j&&j.code==='app-window-only'){
   let last=0;try{last=+sessionStorage.getItem('hapfq_surface_reload_at')||0;}catch(e){}
   if(Date.now()-last>3000){try{sessionStorage.setItem('hapfq_surface_reload_at',String(Date.now()));}catch(e){}location.reload();}
-  throw new Error(j.error||'页面打开方式已切换，正在刷新…');}
+  throw new Error(j.error||'请在 HapFQ 应用窗口操作，正在刷新…');}
  if(r.status===401){if(path==='login'||path==='account')throw new Error(j.error||'登录失败');
   token='';localStorage.removeItem('hapfq_token');$('app').classList.add('hidden');$('loginCard').classList.remove('hidden');throw new Error('登录已失效，请重新登录');}
  if(!j.ok){const err=new Error(j.error||'error');err.code=j.code;err.errors=j.errors;err.status=r.status;throw err;}return j.data;}
@@ -771,7 +769,7 @@ function switchSub(name){document.querySelectorAll('#settingsSubNav button').for
  document.querySelectorAll('#page-settings .subpage').forEach(p=>p.classList.toggle('hidden',p.dataset.subpage!==name));
  // 子标签只切换显隐，输入都留在 DOM 里，切换不丢未保存内容；保存按钮语义不变
  if(name==='proxy'){loadTun();loadSysProxy();loadGateway();}
- if(name==='appproxy')loadNet();}
+}
 function toggleImport(){importOpen=!importOpen;$('importBody').style.display=importOpen?'':'none';$('importToggle').classList.toggle('closed',!importOpen);fitTableSoon();}
 function setTab(k){curTab=k;renderNodes();}
 function findNode(loc){if(!stateData||!loc)return null;for(const n of stateData.servers||[])if(n.locator===loc)return n;for(const s of stateData.subscriptions||[])for(const n of s.servers)if(n.locator===loc)return n;return null;}
@@ -887,7 +885,7 @@ let coreNoticeSeq=0;
 function renderCoreNotice(d){const n=d&&d.coreNotice;if(!n||!n.seq||n.seq===coreNoticeSeq)return;coreNoticeSeq=n.seq;if(n.text)toast(n.text,n.kind==='ok'?'ok':'err',9000,{key:'core-notice'});}
 function renderRulesetWarnings(d){const p=$('rsWarnPill');if(!p)return;const w=(d&&d.rulesetWarnings)||[];if(!w.length){p.classList.add('hidden');return;}p.classList.remove('hidden');p.textContent='规则集部分生效（'+w.length+'）';p.title=w.join('\n')+'\n点此去分流规则页看详情';}
 function renderTrayPill(d){const p=$('trayPill');if(!p)return;if(d&&d.trayEnabled===false)p.classList.remove('hidden');else p.classList.add('hidden');}
-async function restoreTray(){try{const d=await api('page/restore-tray',{method:'POST',body:'{}'});const el=$('advTrayEnabled');if(el)el.value='true';toast(d&&d.openMode==='browser'?'托盘已重新打开，图标马上出现':'托盘已重新打开，窗口马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
+async function restoreTray(){try{const d=await api('page/restore-tray',{method:'POST',body:'{}'});const el=$('advTrayEnabled');if(el)el.value='true';toast('托盘已重新打开，窗口马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
 async function pollStatus(){
  if(!token||pollInFlight)return;pollInFlight=true;
  try{await pollStatusInner();}finally{pollInFlight=false;}}
@@ -1050,7 +1048,7 @@ async function restartDaemon(){
  const host=location.hostname;
  const isLoop=(host==='127.0.0.1'||host==='localhost'||host==='::1'||host==='[::1]');
  let warn='重启守护会短暂中断代理连接（核心/TUN/系统代理会在重启后自动恢复）。';
- if(!isLoop&&serverAllowLanUi===false&&!envOverrideFlag)warn='重启后守护只监听本机（局域网访问已关），本设备将打不开页面，只能在本机打开。'+warn;
+ if(!isLoop&&serverAllowLanUi===false&&!envOverrideFlag)warn='重启后守护只监听本机（局域网访问已关），本设备将打不开页面，只能在本机应用窗口打开。'+warn;
  if(!await confirmDialog({key:'restart-daemon',title:'重启守护',message:warn,confirmText:'重启守护'}))return;
  let oldBoot=lastBootId;
  try{const v0=await fetchVersionTimeout(2500);oldBoot=v0.bootId||oldBoot;}catch(e){}
@@ -1348,7 +1346,6 @@ async function loadAdvSettings(){if(advDirty&&advLoaded)return;try{const s=await
  $('advPortSharing').value=s.portSharing?'true':'false';
  $('advAllowLanUi').value=s.allowLanUi?'true':'false';
  const trayEl=$('advTrayEnabled');if(trayEl&&document.activeElement!==trayEl)trayEl.value=s.trayEnabled===false?'false':'true';
- const omEl=$('advPageOpenMode');if(omEl&&document.activeElement!==omEl)omEl.value=s.pageOpenMode==='browser'?'browser':'window';
  $('advAutoSpeedtest').value=String([1,3,6,12,24].includes(s.autoSpeedtestIntervalHours)?s.autoSpeedtestIntervalHours:0);
  $('advTunExclude').value=s.tunExcludeProcesses||'';
  $('advSubRoute').value=s.proxyModeWhenSubscribe==='direct'?'direct':'proxy';
@@ -1376,19 +1373,15 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.dnsHijack=$('advDnsHijack').value;
  s.autoStrategy=$('advAutoStrategy').value;
  const trayEl=$('advTrayEnabled');if(trayEl)s.trayEnabled=trayEl.value==='true';
- const omEl=$('advPageOpenMode');const prevOpenMode=s.pageOpenMode==='browser'?'browser':'window';if(omEl)s.pageOpenMode=omEl.value==='browser'?'browser':'window';
  const sd=await api('settings',{method:'PUT',body:JSON.stringify(s)});
  advDirty=false;
- // 一次保存只出一条提示：打开方式切换说明并入结尾提示，不再叠两条
- let modeNote='';
- if(window.ipc&&prevOpenMode!=='browser'&&s.pageOpenMode==='browser')modeNote='正在切换到浏览器页面…';
- if(!window.ipc&&prevOpenMode==='browser'&&s.pageOpenMode!=='browser')modeNote='应用窗口正在打开…';
+ // 一次保存只出一条提示
  const v=await loadVersion();
  const setMsg=m=>{['advMsg','advMsg2'].forEach(id=>{const e=$(id);if(e)e.textContent=m;});};
- if(sd&&sd.warning){setMsg('已保存');toast(sd.warning+(modeNote?'；'+modeNote:''),'info',8000);}
- else if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效'+(modeNote?'；'+modeNote:''),'info',8000);}
- else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效'+(modeNote?'；'+modeNote:''),'info',8000);}
- else{setMsg('已保存');toast('设置已保存并生效'+(modeNote?'，'+modeNote:''),'ok',modeNote?6000:undefined);}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});toast('设置保存失败：'+e.message,'err',9000);}}
+ if(sd&&sd.warning){setMsg('已保存');toast(sd.warning,'info',8000);}
+ else if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
+ else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效','info',8000);}
+ else{setMsg('已保存');toast('设置已保存并生效','ok');}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});toast('设置保存失败：'+e.message,'err',9000);}}
 async function shareNode(loc){return busyGuard('share:'+loc,async()=>{try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
  $('shareTitle').textContent='分享节点：'+(d.name||'');
  $('shareQr').innerHTML=d.svg;$('shareLink').value=d.link||'';
@@ -1775,7 +1768,7 @@ if(token){showApp();loadVersion();refresh();try{const t=sessionStorage.getItem('
  document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu();});
  window.addEventListener('scroll',closeMenu,true);
 })();
-// 重复标签守护（3.0.0-rc.6，仅浏览器模式）：localStorage 单键心跳
+// 重复标签守护（3.0.0-rc.6，仅回退浏览器页面）：localStorage 单键心跳
 // {tabId,bootId,at}，持有标签 1.5 秒续约、15 秒过期（3.0.5 放宽，
 // 后台标签定时器被节流时 5 秒易误接管）；持有者 bootId 与本标签
 // 不同（守护重启过）直接接管。判定与核心

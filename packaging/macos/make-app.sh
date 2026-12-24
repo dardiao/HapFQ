@@ -1,7 +1,7 @@
 #!/bin/sh
 # 生成 HapFQ.app 入口壳（3.0.0-rc.1）：/Applications 下的最小启动器，
 # Spotlight/Launchpad 可见；双击 = /usr/local/hapfq/hapfq open
-# （守护未跑先拉起，再按打开方式设置显示应用窗口或浏览器）。
+# （守护未跑先拉起，再显示应用窗口；创建失败时回退浏览器）。
 # .app 只是入口壳，不改变 launchd 守护形态。
 # 用法：sh packaging/macos/make-app.sh <pkgroot> <version>（在仓库根目录执行）
 set -e
@@ -36,7 +36,7 @@ PLIST
 # macOS 显示为黑色「exec」通用图标（rc.1 真机：Dock 出现 exec
 # 图标）；stub 编译为原生二进制后图标走 HapFQ.icns。stub 只做
 # 一件事：execv /usr/local/hapfq/hapfq open（守护未跑先拉起，
-# 再按打开方式设置开窗或开浏览器），exec 后进程即 hapfq open
+# 再显示应用窗口，创建失败时回退浏览器），exec 后进程即 hapfq open
 # 短命进程，LSUIElement 后台型不在 Dock 留图标。cc 不可用或
 # 编译失败回退脚本启动器并警告（功能不变，仅图标退化）
 LAUNCHER="$APPBUNDLE/Contents/MacOS/hapfq-launcher"

@@ -108,7 +108,7 @@ pub struct AppWindow {
     geometry_src: &'static str,
     /// 当前是否可见（3.0.0-rc.4 显隐决策输入）：show/hide 时
     /// 同步维护，不读 tao is_visible（最小化时各平台口径不一，
-    /// 最小化窗口仍算「开着」，浏览器模式下要一并隐藏）
+    /// 最小化窗口仍算「开着」，回退浏览器时要一并隐藏）
     visible: bool,
 }
 
@@ -651,13 +651,13 @@ impl AppWindow {
         self.window.set_visible(false);
         self.visible = false;
         // 隐藏后本轮显示确认作废（3.0.5）：窗口已不在屏上，
-        // 不再补发 ack(true)；浏览器模式切换的 ack(false)
-        // 由托盘侧动作执行路径另行回
+        // 不再补发 ack(true)；回退浏览器的 ack(false) 由托盘
+        // 侧动作执行路径另行回
         self.ack_pending = false;
         self.visible_since = None;
     }
 
-    /// 当前是否可见（3.0.0-rc.4）：托盘显隐决策的窗口状态输入
+    /// 当前是否可见（3.0.0-rc.4）：托盘带前/隐藏决策的窗口状态输入
     pub fn is_visible(&self) -> bool {
         self.visible
     }

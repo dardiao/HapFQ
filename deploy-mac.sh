@@ -135,6 +135,6 @@ done
 PORT=${PORT:-1949}
 curl -s "http://127.0.0.1:$PORT/api/version" || { echo "服务没起来，看日志: $DATA/daemon.log"; exit 1; }
 echo ""
-echo "部署完成。正在打开 HapFQ 页面 http://127.0.0.1:$PORT （数据在 $DATA，升级不丢；已有安装保持原页面口）。"
-open "http://127.0.0.1:$PORT"
+echo "部署完成。正在打开 HapFQ 应用窗口（页面口 $PORT，数据在 $DATA，升级不丢；已有安装保持原页面口）。"
+"$DATA/bin/hapfq" open || true
 echo "停止服务: launchctl bootout gui/$(id -u)/com.hapfq"
