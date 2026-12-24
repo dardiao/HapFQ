@@ -536,6 +536,8 @@ impl ChainContext {
 pub struct GenCtx<'a> {
     pub rulesets: &'a [crate::ruleset::ResolvedRuleset],
     pub chain: Option<&'a ChainContext>,
+    /// 独立进程规则（3.0.32）：所有分流模式下 TUN 层统一注入。
+    pub process_rules: &'a [crate::rules::ProcessRule],
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ function Get-ProbePorts {
   # SYSTEM 身份时 USERPROFILE 指向系统账户 profile，设置口文件不在那里：
   # 再按 explorer 属主 SID 查 ProfileList 找交互用户 profile 兜底
   try {
-    $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+    $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -OperationTimeoutSec 15 | Select-Object -First 1
     if ($exp) {
       $sid = (Invoke-CimMethod -InputObject $exp -MethodName GetOwnerSid).Sid
       if ($sid) {
@@ -66,6 +66,24 @@ function Get-DaemonVersion {
   return $null
 }
 
+# 外部命令带超时（3.0.32，与 tun-setup.ps1 同口径）：schtasks/taskkill 卡死
+# 不挂死卸载/拉起；Start-Process 拉起后立即缓存 Handle（PS 5.1 退出码坑）。
+function Invoke-NativeTimeout {
+  param([string]$File, [string[]]$Arguments, [int]$TimeoutSec = 30)
+  $outFile = Join-Path $env:TEMP ("hapfq-native-" + [guid]::NewGuid().ToString('N') + '.log')
+  try {
+    $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
+    $null = $p.Handle
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+      try { $p.Kill() } catch {}
+      throw "$File timed out after ${TimeoutSec}s"
+    }
+    $p.WaitForExit()
+    return $p.ExitCode
+  } finally {
+    Remove-Item $outFile, "$outFile.err" -Force -ErrorAction SilentlyContinue
+  }
+}
 function Invoke-DaemonTrigger {
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
   $isSystem = ($me.User.Value -eq 'S-1-5-18')
@@ -74,10 +92,9 @@ function Invoke-DaemonTrigger {
     return $true
   }
   # SYSTEM：触发用户会话任务；任务缺失或触发失败时现场建任务再触发
-  schtasks /Run /TN HapFQLaunch | Out-Null
-  if ($LASTEXITCODE -eq 0) { return $true }
+  try { if ((Invoke-NativeTimeout 'schtasks.exe' @('/Run','/TN','HapFQLaunch') 15) -eq 0) { return $true } } catch {}
   $owner = $null
-  $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+  $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -OperationTimeoutSec 15 | Select-Object -First 1
   if ($exp) {
     $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner
     if ($o.User) { $owner = if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { $o.User } }
@@ -100,10 +117,10 @@ function Invoke-DaemonTrigger {
 </Task>
 "@
   Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $xml -Encoding Unicode
-  schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null
-  if ($LASTEXITCODE -ne 0) { return $false }
-  schtasks /Run /TN HapFQLaunch | Out-Null
-  return ($LASTEXITCODE -eq 0)
+  try {
+    if ((Invoke-NativeTimeout 'schtasks.exe' @('/Create','/TN','HapFQLaunch','/XML',('"' + (Join-Path $dir 'launch-task.xml') + '"'),'/F') 15) -ne 0) { return $false }
+    return ((Invoke-NativeTimeout 'schtasks.exe' @('/Run','/TN','HapFQLaunch') 15) -eq 0)
+  } catch { return $false }
 }
 
 $expected = ''

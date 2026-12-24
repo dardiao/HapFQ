@@ -1039,7 +1039,7 @@ mod tests {
         let mut st = crate::state::State::default();
         st.servers = vec![a.clone(), b];
         let (ctx, _) = chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
         // 主出口在 outbounds[0]，dialerProxy 指向前置 tag
@@ -1066,7 +1066,7 @@ mod tests {
             ..Default::default()
         });
         let (ctx, _) = chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
         assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
@@ -1089,7 +1089,7 @@ mod tests {
         let mut st = crate::state::State::default();
         st.servers = vec![a.clone(), b.clone()];
         let (ctx, _) = chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let v = generate_xray_ctx(&a, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
         assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
@@ -1111,7 +1111,7 @@ mod tests {
         let mut st = crate::state::State::default();
         st.servers = vec![wg.clone(), b];
         let (ctx, _) = chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let v = generate_xray_ctx(&wg, &Setting::default(), &Ports::default(), &Rules::default(), &[], &gctx).unwrap();
         let proxy = &v["outbounds"][0];
         assert_eq!(proxy["protocol"], "wireguard");
@@ -1135,7 +1135,7 @@ mod tests {
         }];
         let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let rules = parse_rules("ruleset:myset -> direct\nprocess:WeChat -> direct\ndefault -> proxy\n").unwrap();
-        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let gctx = GenCtx { rulesets: &sets, chain: None, process_rules: &[] };
         let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
         let text = v.to_string();
         assert!(text.contains("domain:example.com"), "规则集应展开进 Xray 规则");
@@ -1144,7 +1144,7 @@ mod tests {
         let mut partial = sets.clone();
         partial[0].unsupported = 25;
         partial[0].warning = crate::ruleset::partial_expand_warning(25);
-        let gctx = GenCtx { rulesets: &partial, chain: None };
+        let gctx = GenCtx { rulesets: &partial, chain: None, process_rules: &[] };
         let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
         assert!(v.to_string().contains("domain:example.com"), "部分展开应照常生成 Xray 配置");
     }
@@ -1179,7 +1179,7 @@ mod tests {
         }];
         let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let rules = parse_rules("ruleset:geosite-cn -> direct\ngeoip:private -> direct\ndefault -> proxy\n").unwrap();
-        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let gctx = GenCtx { rulesets: &sets, chain: None, process_rules: &[] };
         let v = generate_xray_ctx(&sample(), &setting, &Ports::default(), &rules, &[], &gctx).unwrap();
         let text = v.to_string();
         assert!(text.contains("domain:baidu.com") && text.contains("domain:cn") && text.contains("114.114.114.0/24"), "展开条目应在配置内");

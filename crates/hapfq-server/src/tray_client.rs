@@ -89,7 +89,7 @@ fn decode_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if rest.len() < size + 2 {
+        if size.checked_add(2).map(|need| rest.len() < need).unwrap_or(true) {
             return None;
         }
         out.extend_from_slice(&rest[..size]);
@@ -172,7 +172,7 @@ mod imp {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
     }
 
-    /// 回退浏览器打开防抖（3.0.0-rc.6）：上次打开时刻落盘
+    /// 浏览器打开防抖（3.0.0-rc.6）：上次打开时刻落盘
     /// ~/.hapfq/open-page-last.json，托盘与桌面入口
     /// （open_page_cmd）共用同一文件同一判定
     /// （hapfq_core::tray::open_page_debounced），连点不重复
@@ -933,19 +933,32 @@ mod imp {
         }
     }
 
-    /// 执行快照待办的窗口动作（3.0.32 只留应用模式，判定见
-    /// hapfq_core::tray::snapshot_window_action）：Show 显示应
-    /// 用窗口（创建失败在 show_app_window 内回退浏览器）；
-    /// HideOnly 只隐藏（回退浏览器已打开，防双开）。
-    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, source: hapfq_core::tray::WindowRaiseSource) {
+    /// 执行窗口显隐动作（3.0.0-rc.4，判定见
+    /// hapfq_core::tray::window_visibility_action）：浏览器模式
+    /// 下开浏览器前先隐藏应用窗口（隐藏前落盘几何、上报显隐
+    /// 证据），不与浏览器页面双开。ack_shown 为 Some 时动作后
+    /// 回窗口确认（show 待办在途时桌面入口凭确认收尾）；Show
+    /// 的确认由 show_app_window 内部回（创建失败回退浏览器）。
+    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, ack_shown: Option<bool>, source: hapfq_core::tray::WindowRaiseSource) {
         use hapfq_core::tray::WindowAction;
         match action {
             WindowAction::Show => {
                 show_app_window(target, win, cmd_tx, source);
             }
+            WindowAction::HideAndOpenBrowser | WindowAction::OpenBrowser => {
+                log_window(&format!("hide-open-browser action={action:?}"));
+                hide_app_window(target, win, cmd_tx);
+                open_page();
+                if let Some(shown) = ack_shown {
+                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
+                }
+            }
             WindowAction::HideOnly => {
                 log_window("hide-only");
                 hide_app_window(target, win, cmd_tx);
+                if let Some(shown) = ack_shown {
+                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
+                }
             }
             WindowAction::None => {}
         }
@@ -1050,31 +1063,34 @@ mod imp {
             // 窗口 tick：守护探活通了跳真实页面；加载页浏览器按钮隐藏
             // 窗口后开浏览器（rc.4：只开浏览器会与窗口双开，窗口稍后
             // 加载真实页状态打架）；页面外链被拦截后交系统浏览器
-            // 加载页「用浏览器打开」是防锁人回退（守护久未起来）：
-            // 隐藏窗口后开浏览器，不与窗口双开；回 ack(false,
-            // "loading-page-browser") 让桌面入口立即收尾、不等
-            // 8 秒超时，守护凭 reason 置回退放行且不报创建失败
-            if let Some(w) = &mut app_win {
-                match w.tick() {
-                    crate::app_window::WindowTick::OpenBrowser => {
-                        log_window("loading-page open-browser fallback");
-                        hide_app_window(target, &mut app_win, &cmd_tx);
-                        open_page();
-                        let _ = cmd_tx.send(Cmd::WindowAck(false, "loading-page-browser".into()));
-                    }
+            let tick_presence = window_presence(&app_win);
+            let tick_action = match &mut app_win {
+                Some(w) => match w.tick() {
+                    crate::app_window::WindowTick::OpenBrowser => Some(hapfq_core::tray::window_visibility_action("browser", tick_presence, hapfq_core::tray::WindowTrigger::BrowserButton)),
                     crate::app_window::WindowTick::OpenExternal(urls) => {
                         // 外链逐个全部打开（3.0.5），不再只开最后一个
                         for url in &urls {
                             open_url(url);
                         }
+                        None
                     }
                     crate::app_window::WindowTick::AckShown => {
                         // 显示确认到期（3.0.5 M22④）：守护页已加载
                         // 完成或可见满 8 秒兜底，回 ack(true)
                         let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
+                        None
                     }
-                    crate::app_window::WindowTick::None => {}
-                }
+                    crate::app_window::WindowTick::None => None,
+                },
+                None => None,
+            };
+            if let Some(action) = tick_action {
+                execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::App);
+                // 加载页「用浏览器打开」（3.0.5 M22④）：回
+                // ack(false, "loading-page-browser") 让桌面入口
+                // 立即收尾，不等 8 秒超时；reason 与创建失败
+                // 区分，守护不报创建失败通知
+                let _ = cmd_tx.send(Cmd::WindowAck(false, "loading-page-browser".into()));
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -1112,13 +1128,22 @@ mod imp {
                 }
                 let Some(ids) = &ids else { continue };
                 if id == ids.open {
-                    // 只留应用模式（3.0.32）：托盘「打开页面」永远
-                    // 显示应用窗口（守护未起先出加载页），同时置
-                    // 守护待办统一三条入口并回报确认；窗口创建
-                    // 失败在 show_app_window 内回退浏览器（防锁人）
-                    log_window("tray-open show-window");
-                    show_app_window(target, &mut app_win, &cmd_tx, hapfq_core::tray::WindowRaiseSource::Tray);
-                    let _ = cmd_tx.send(Cmd::ShowWindow);
+                    // 打开方式（3.0.0-rc.1）：窗口模式本地立即显示
+                    // （守护未起先出加载页），同时置守护待办统一
+                    // 三条入口并回报确认；浏览器模式开浏览器标签
+                    // 并隐藏应用窗口（rc.4：此前只开浏览器，原来
+                    // 开着的应用窗口还开着，双开状态打架）。窗口
+                    // 创建失败在 show_app_window 内回退浏览器。
+                    // 打开方式读磁盘 setting（rc.4）：设置保存同步
+                    // 落盘，磁盘比轮询快照新，模式刚切换时菜单
+                    // 不按旧快照误开窗口；守护未起时同理（rc.2）
+                    let open_mode = hapfq_core::state::read_page_open_mode();
+                    let action = hapfq_core::tray::window_visibility_action(&open_mode, window_presence(&app_win), hapfq_core::tray::WindowTrigger::TrayOpenPage);
+                    log_window(&format!("tray-open mode={} action={action:?}", hapfq_core::tray::normalized_page_open_mode(&open_mode)));
+                    execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::Tray);
+                    if action == hapfq_core::tray::WindowAction::Show {
+                        let _ = cmd_tx.send(Cmd::ShowWindow);
+                    }
                 } else if id == ids.core {
                     // 方向由 worker 派发前拉新快照计算（3.0.5
                     // 动作新鲜度），主线程不再按菜单打开时的
@@ -1214,19 +1239,25 @@ mod imp {
                     }
                 }
                 // 窗口待办（3.0.0-alpha/rc.4）：守护状态接口取走的
-                // show/hide 待办随快照到达，合并成单个动作执行
-                // （判定见 snapshot_window_action）：show 显示应
-                // 用窗口；只剩 hide 时隐藏窗口（回退浏览器已由
-                // 桌面入口打开，防双开）
+                // show/hide/open_browser 待办随快照到达，合并成
+                // 单个动作执行（判定见 snapshot_window_action）：
+                // 窗口模式显示窗口；浏览器模式隐藏窗口并开浏览器
+                // （rc.4：此前在途 show 待办只开浏览器不隐藏，
+                // 与已开的应用窗口双开）；设置切换的 open_browser
+                // 待办让用户落到浏览器页面；hide 待办只隐藏。
+                // show 待办在途时回确认（桌面入口凭确认收尾，
+                // 浏览器模式回 ack(false) 不再等满约 8 秒超时，
+                // 守护对该 reason 不报创建失败通知）
                 if let Some(st) = last_snap.as_ref().and_then(|s| s.status.as_ref()) {
-                    let (show_p, hide_p) = (st.show_window, st.hide_window);
-                    if show_p || hide_p {
-                        let action = hapfq_core::tray::snapshot_window_action(show_p, hide_p);
-                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} restore={}", st.restore_window));
+                    let (show_p, hide_p, open_p) = (st.show_window, st.hide_window, st.open_browser);
+                    if show_p || hide_p || open_p {
+                        let action = hapfq_core::tray::snapshot_window_action(&st.open_mode, window_presence(&app_win), show_p, hide_p, open_p);
+                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} open_browser={open_p} restore={} mode={}", st.restore_window, hapfq_core::tray::normalized_page_open_mode(&st.open_mode)));
+                        let ack = if show_p && action != hapfq_core::tray::WindowAction::Show { Some(false) } else { None };
                         // 带前来源（3.0.1）：本轮显示来自接管恢复标
                         // restore，桌面入口/.app 的 show 待办标 app
                         let source = if st.restore_window { hapfq_core::tray::WindowRaiseSource::Restore } else { hapfq_core::tray::WindowRaiseSource::App };
-                        execute_window_action(target, &mut app_win, &cmd_tx, action, source);
+                        execute_window_action(target, &mut app_win, &cmd_tx, action, ack, source);
                     }
                 }
                 // 原地更新：Live 用新快照；Stale 用上一份好状态 + 同步中

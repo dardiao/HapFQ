@@ -1573,9 +1573,9 @@ fn win_call(req: Value) -> Result<Value, String> {
                 }
                 if !stopped {
                     let mut cmd = Command::new("schtasks");
-                    cmd.args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null());
+                    cmd.args(["/End", "/TN", TUN_TASK]);
                     hapfq_core::no_window(&mut cmd);
-                    let _ = cmd.status();
+                    let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
                     if let Some(pid) = win_read_state_pid() {
                         terminate_tun_pid(pid);
                     }
@@ -1599,7 +1599,7 @@ fn win_call(req: Value) -> Result<Value, String> {
             let mut cmd = Command::new("schtasks");
             cmd.args(["/Run", "/TN", TUN_TASK]);
             hapfq_core::no_window(&mut cmd);
-            let out = cmd.output().map_err(|e| e.to_string())?;
+            let out = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15))?;
             if !out.status.success() {
                 // schtasks 的错误信息在 stdout 还是 stderr 随版本而变，两边都带上免得报空错
                 let msg = format!("{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -1637,9 +1637,9 @@ fn win_call(req: Value) -> Result<Value, String> {
             }
             if !stopped {
                 let mut cmd = Command::new("schtasks");
-                cmd.args(["/End", "/TN", TUN_TASK]).stdout(Stdio::null()).stderr(Stdio::null());
+                cmd.args(["/End", "/TN", TUN_TASK]);
                 hapfq_core::no_window(&mut cmd);
-                let _ = cmd.status();
+                let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
                 if let Some(pid) = win_read_state_pid() {
                     terminate_tun_pid(pid);
                 }
@@ -2105,6 +2105,30 @@ fn win_check_setup_owner(canon: &Path) -> Result<(), String> {
     }
 }
 
+
+/// 同步命令带超时（3.0.32）：schtasks 等系统命令卡死不挂住 TUN 开关/
+/// 更新触发线程。超时杀进程并报错；输出经管道回收（小输出不堵管道）。
+#[cfg(target_os = "windows")]
+fn run_cmd_timeout_sync(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("命令超时（{} 秒）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// 守护侧触发在线更新：写请求文件 + schtasks /Run（普通用户靠任务 SD 的 AU GRGX 可运行）
 #[cfg(target_os = "windows")]
 pub fn win_request_update(setup: &str, target_version: &str, nonce: u64, ui_port: u16, asset_name: &str) -> Result<(), String> {
@@ -2113,7 +2137,7 @@ pub fn win_request_update(setup: &str, target_version: &str, nonce: u64, ui_port
     let mut cmd = Command::new("schtasks");
     cmd.args(["/Run", "/TN", UPDATE_TASK]);
     hapfq_core::no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -2255,9 +2279,9 @@ fn install_log_tail(log_path: &Path) -> String {
 #[cfg(target_os = "windows")]
 fn relaunch_daemon() {
     let mut cmd = Command::new("schtasks");
-    cmd.args(["/Run", "/TN", "HapFQLaunch"]).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(["/Run", "/TN", "HapFQLaunch"]);
     hapfq_core::no_window(&mut cmd);
-    let ran = cmd.status().map(|s| s.success()).unwrap_or(false);
+    let ran = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15)).map(|o| o.status.success()).unwrap_or(false);
     if ran {
         return;
     }
@@ -2590,7 +2614,7 @@ mod tests {
             xray_dropped: 0,
             warning: String::new(),
         }];
-        let ctx = GenCtx { rulesets: &rs, chain: None };
+        let ctx = GenCtx { rulesets: &rs, chain: None, process_rules: &[] };
         let chain2 = generate_singbox_tun_chain_ctx(&Setting::default(), 19490, &[], &[], &[], dir, &prules, &[], &ctx);
         assert!(validate_config(&chain2).is_ok(), "文本规则集 TUN 配置被误拒: {:?}", validate_config(&chain2));
         // .srs 二进制规则集同样放行
@@ -2605,7 +2629,7 @@ mod tests {
             xray_dropped: 0,
             warning: String::new(),
         }];
-        let ctx2 = GenCtx { rulesets: &rs2, chain: None };
+        let ctx2 = GenCtx { rulesets: &rs2, chain: None, process_rules: &[] };
         let chain3 = generate_singbox_tun_chain_ctx(&Setting::default(), 19490, &[], &[], &[], dir, &prules, &[], &ctx2);
         assert!(validate_config(&chain3).is_ok(), ".srs 规则集 TUN 配置被误拒: {:?}", validate_config(&chain3));
     }

@@ -358,23 +358,52 @@ fn user_ruleset_entries(eff: &Rules, ctx: &GenCtx) -> Vec<Value> {
     out
 }
 
-/// TUN 进程规则翻译：生效规则里的 process 规则 → process_name 规则
-/// （大小写/.exe 变体展开）。TUN 生成器把它们排在核心进程防回环排除之后、
-/// 域名/IP 规则之前——进程规则优先级高于域名/IP 规则，但核心进程的
-/// 防回环排除不被用户规则覆盖。
-fn tun_process_rules(setting: &Setting, custom_rules: &Rules) -> Vec<Value> {
-    let eff = effective_rules_from(&setting.pac_mode, custom_rules);
-    process_rules(&eff)
+/// TUN 进程规则翻译（3.0.32）：独立存储的进程规则 → process_name 规则
+/// （大小写/.exe 变体展开），所有分流模式统一注入，不再随规则文本在
+/// 预设模式下消失。文本里残留的 process: 行（迁移前的旧调用/单测）并入
+/// 其后、同名以独立存储为准。出口在当前配置不存在的条目跳过并记日志，
+/// 不让一条坏规则拖垮整份 TUN 配置。顺序：防回环排除之后、域名/IP 之前。
+fn tun_process_rules(ctx: &GenCtx, custom_rules: &Rules, valid_outbounds: &[String]) -> Vec<Value> {
+    let mut merged: Vec<crate::rules::ProcessRule> = ctx.process_rules.to_vec();
+    for r in process_rules(custom_rules) {
+        let key = crate::rules::normalize_process_name(&r.value);
+        if !merged.iter().any(|p| crate::rules::normalize_process_name(&p.name) == key) {
+            merged.push(crate::rules::ProcessRule { name: r.value, outbound: r.outbound });
+        }
+    }
+    merged
         .iter()
+        .filter(|r| {
+            let ok = valid_outbounds.is_empty() || valid_outbounds.iter().any(|v| v == &r.outbound);
+            if !ok {
+                eprintln!("hapfq: 进程规则 {} 的出口「{}」在当前配置不存在，已跳过", r.name, r.outbound);
+            }
+            ok
+        })
         .map(|r| {
             json!({
                 "inbound": ["tun-in"],
-                "process_name": process_name_variants(&r.value),
+                "process_name": process_name_variants(&r.name),
                 "action": "route",
                 "outbound": r.outbound
             })
         })
         .collect()
+}
+
+/// 配置里已有的出口 tag（outbounds + endpoints，WireGuard 的 proxy 是 endpoint）。
+fn cfg_outbound_tags(cfg: &Value) -> Vec<String> {
+    let mut tags = Vec::new();
+    for key in ["outbounds", "endpoints"] {
+        if let Some(arr) = cfg.get(key).and_then(|v| v.as_array()) {
+            for o in arr {
+                if let Some(t) = o.get("tag").and_then(|v| v.as_str()) {
+                    tags.push(t.to_string());
+                }
+            }
+        }
+    }
+    tags
 }
 
 /// 规则集可用性（供连接页规则求值与生成器共用同一探针结果）。
@@ -1005,7 +1034,7 @@ pub fn add_tun_inbound_ctx(mut cfg: Value, setting: &Setting, rules_dir: &Path, 
     // 与链式模式的 process_name 防线一致；无 juicity 时此规则无命中、无副作用
     tun_rules.push(json!({"process_name": ["juicity-client", "juicity-client.exe"], "action": "route", "outbound": "direct"}));
     // 用户进程规则（2.5.0）：防回环排除之后、域名/IP 规则之前，优先级高于域名/IP
-    tun_rules.extend(tun_process_rules(setting, custom_rules));
+    tun_rules.extend(tun_process_rules(ctx, custom_rules, &cfg_outbound_tags(&cfg)));
     let (eff_rules, fin) = effective_singbox_rules(setting, &rs, custom_rules, Some("tun-in"), ctx);
     tun_rules.extend(eff_rules);
     tun_rules.push(json!({"inbound": ["tun-in"], "action": "route", "outbound": fin}));
@@ -1106,7 +1135,8 @@ pub fn generate_singbox_tun_chain_ctx(
     rules.push(json!({"process_name": process_names, "action": "route", "outbound": "direct"}));
     // 用户进程规则（2.5.0）：防回环排除之后、节点排除与域名/IP 规则之前；
     // 进程→代理进链式 socks 出口，进程→直连在 TUN 层直出
-    rules.extend(tun_process_rules(setting, custom_rules));
+    let valid_outs: Vec<String> = ["proxy", "direct", "block"].iter().map(|s| s.to_string()).chain(ext_outbounds.iter().map(|e| e.name.clone())).collect();
+    rules.extend(tun_process_rules(ctx, custom_rules, &valid_outs));
     if !exclude_cidrs.is_empty() {
         rules.push(json!({"ip_cidr": exclude_cidrs, "action": "route", "outbound": "direct"}));
     }
@@ -1865,7 +1895,7 @@ mod tests {
         let mut st = crate::state::State::default();
         st.servers = vec![a.clone(), b];
         let ctx = sb_chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let dir = std::path::Path::new("/nonexistent-rules");
         let v = generate_singbox_ctx(&a, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
@@ -1891,7 +1921,7 @@ mod tests {
             ..Default::default()
         });
         let ctx = sb_chain_ctx(&st, "server:1");
-        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx) };
+        let gctx = GenCtx { rulesets: &[], chain: Some(&ctx), process_rules: &[] };
         let dir = std::path::Path::new("/nonexistent-rules");
         let v = generate_singbox_ctx(&a, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
@@ -1913,7 +1943,7 @@ mod tests {
             ..Default::default()
         });
         let ctx2 = sb_chain_ctx(&st2, "server:1");
-        let gctx2 = GenCtx { rulesets: &[], chain: Some(&ctx2) };
+        let gctx2 = GenCtx { rulesets: &[], chain: Some(&ctx2), process_rules: &[] };
         let v = generate_singbox_ctx(&a2, &Setting::default(), &Ports::default(), dir, &Rules::default(), &[], &gctx2).unwrap();
         let obs = v["outbounds"].as_array().unwrap();
         assert_eq!(obs[0]["detour"], "chain1");
@@ -1934,7 +1964,7 @@ mod tests {
         ];
         let setting = Setting { pac_mode: "rules".into(), ..Default::default() };
         let rules = crate::rules::parse_rules("ruleset:textset -> direct\nruleset:srsset -> proxy\nruleset:gone -> direct\ndefault -> proxy\n").unwrap();
-        let gctx = GenCtx { rulesets: &sets, chain: None };
+        let gctx = GenCtx { rulesets: &sets, chain: None, process_rules: &[] };
         let dir = std::path::Path::new("/nonexistent-rules");
         let v = generate_singbox_ctx(&hy2_named("主", "a.example.com"), &setting, &Ports::default(), dir, &rules, &[], &gctx).unwrap();
         let entries = v["route"]["rule_set"].as_array().unwrap();

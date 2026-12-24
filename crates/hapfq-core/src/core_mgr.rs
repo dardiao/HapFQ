@@ -249,19 +249,6 @@ pub fn observatory_pick(map: &std::collections::BTreeMap<usize, ObservatoryStatu
         .map(|(index, _)| *index)
 }
 
-/// 等代理端口就绪：最多等 timeout；期间核心若退出，立刻报错并带日志尾巴
-pub async fn wait_for_port(port: u16, timeout: Duration) -> Result<()> {
-    let start = std::time::Instant::now();
-    loop {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return Ok(());
-        }
-        if start.elapsed() > timeout {
-            return Err(anyhow!("端口 {port} 在 {timeout:?} 内未就绪"));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
 
 #[cfg(test)]
 mod tests {

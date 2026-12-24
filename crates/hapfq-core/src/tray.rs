@@ -521,8 +521,7 @@ pub fn download_event_script(kind: &str, text: Option<&str>) -> String {
     format!("if (typeof window.__hapfqDownloadEvent === 'function') window.__hapfqDownloadEvent({k}, {t});")
 }
 
-/// 回退浏览器打开防抖窗口（3.0.0-rc.6）：应用窗口创建失败回退
-/// 浏览器期间连点托盘
+/// 浏览器打开防抖窗口（3.0.0-rc.6）：浏览器模式下连点托盘
 /// 「打开 HapFQ 页面」会重复堆标签（真机证据 2026-12-20
 /// 21:19）；上次打开后 5 秒内的重复触发直接忽略。判定收敛
 /// 到托盘 open_page 与桌面入口 open_page_cmd 共用的落盘时刻
@@ -536,15 +535,6 @@ pub fn open_page_debounced(last_open_ms: u64, now_ms: u64) -> bool {
     last_open_ms > 0 && now_ms.saturating_sub(last_open_ms) < OPEN_PAGE_DEBOUNCE_MS
 }
 
-/// 重复标签心跳（3.0.0-rc.6，仅回退浏览器页面）：页面 localStorage
-/// 单键心跳 {tabId, bootId, at}，持有标签每 1.5 秒续约，
-/// 15 秒未续约视为过期可接管（3.0.5 由 5 秒放宽：后台标签
-/// 定时器被浏览器节流时 5 秒太紧、易误接管）。持有者 bootId
-/// 与本标签不同（守护重启过、心跳是旧守护时代的残留）直接
-/// 接管，不等过期。页面 JS 与本组纯函数同构
-/// （tab_guard_action 镜像 __hapfqTabGuardTick），改判定两边
-/// 同改。应用窗口（window.ipc 存在）不写心跳、不受守护。
-pub const TAB_HEARTBEAT_RENEW_MS: u64 = 1_500;
 pub const TAB_HEARTBEAT_STALE_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,13 +648,21 @@ pub struct TrayStatus {
     /// 返回的快照里恒为 false，不消费待办。
     #[serde(default)]
     pub show_window: bool,
+    /// 页面打开方式（3.0.0-rc.1）：window（应用窗口，默认）| browser。
+    /// 托盘菜单/桌面入口/恢复 pill 三入口统一按此判定；旧守护快照
+    /// 无此字段时默认 window。
+    #[serde(default = "default_page_open_mode")]
+    pub open_mode: String,
     /// 隐藏应用窗口待办（3.0.0-rc.4）：守护在 GET /api/tray/status
     /// 时取走（取后清零），托盘拿到即隐藏应用窗口（隐藏前落盘
-    /// 几何并上报显隐）。仅回退浏览器时置位（桌面入口等窗口确认
-    /// 超时已自开浏览器），防应用窗口与回退浏览器页面双开；动作
-    /// 接口返回的快照里恒为 false。
+    /// 几何并上报显隐）；动作接口返回的快照里恒为 false。
     #[serde(default)]
     pub hide_window: bool,
+    /// 开浏览器页面待办（3.0.0-rc.4）：守护在 GET /api/tray/status
+    /// 时取走，托盘拿到即隐藏应用窗口并开系统浏览器标签（设置里
+    /// 从应用窗口切到浏览器模式保存后让用户落到浏览器页面）。
+    #[serde(default)]
+    pub open_browser: bool,
     /// 本轮 show_window 来自更新/重启接管恢复（3.0.1）：守护把
     /// 恢复待办并入 show_window 交付时同步置位，托盘据此把带前
     /// 日志来源标 restore（与桌面入口/.app 的 app 区分）；旧守护
@@ -673,7 +671,28 @@ pub struct TrayStatus {
     pub restore_window: bool,
 }
 
-/// 应用窗口专属标记（3.0.32 起页面只在应用窗口打开）：wry 建窗时以 with_user_agent
+fn default_page_open_mode() -> String {
+    "window".to_string()
+}
+
+/// 页面打开方式归一化（纯函数）：只有显式 browser 走浏览器，
+/// 其余（window/空/非法旧值）一律应用窗口——打开方式写坏不能
+/// 让桌面入口落空。
+pub fn normalized_page_open_mode(mode: &str) -> &'static str {
+    if mode.trim() == "browser" {
+        "browser"
+    } else {
+        "window"
+    }
+}
+
+/// 三条打开入口是否走应用窗口（纯判定）：浏览器模式下托盘菜单、
+/// 桌面入口、恢复 pill 都改开系统浏览器，行为回到 2.6.x。
+pub fn open_entry_uses_window(mode: &str) -> bool {
+    normalized_page_open_mode(mode) == "window"
+}
+
+/// 应用窗口专属标记（3.0.3 严格互斥）：wry 建窗时以 with_user_agent
 /// 注入（主文档与子资源请求都带，浏览器没有）；页面 JS 的 API
 /// 请求另带 X-HapFQ-Surface: window 头（window.ipc 存在时才带，
 /// rc.4 起）。两者任一命中即视为应用窗口来源。
@@ -684,19 +703,27 @@ pub fn has_app_marker(user_agent: Option<&str>, surface_header: Option<&str>) ->
     user_agent.map(|ua| ua.contains(APP_WINDOW_UA_MARKER)).unwrap_or(false) || surface_header == Some("window")
 }
 
-/// 页面访问判定（3.0.32 只留应用模式）：带应用标记的来源
-/// （应用窗口）放行；无标记来源（浏览器直接访问页面端口）
-/// 只给提示页、API 拒绝。回退状态（应用窗口创建失败已回退
-/// 浏览器）期间浏览器放行，不能把人锁死；窗口成功显示后
-/// 回退清除、拦截恢复。
+/// 页面访问判定（3.0.3 严格互斥，3.0.4 双向对称）：应用窗口
+/// 模式下无标记来源（浏览器）只给提示页；回退状态（应用窗口
+/// 创建失败已回退浏览器）期间浏览器放行，不能把人锁死。
+/// 浏览器模式下带应用标记的来源（残留未收起的应用窗口）同样
+/// 只给反向提示页、API 拒绝——托盘在浏览器模式本就不开窗口、
+/// 切浏览器时窗口收起，残留窗口若仍可见不得继续可用；
+/// 浏览器来源（无标记）一律放行，用户永远能从浏览器进设置
+/// 切回，不存在锁死路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageAccess {
     Allow,
-    /// 浏览器来源：给「请在应用窗口操作」提示页
+    /// 应用窗口模式 + 浏览器来源：给「当前为应用窗口模式」提示页
     Notice,
+    /// 浏览器模式 + 应用窗口来源：给「当前为浏览器模式」提示页
+    BrowserNotice,
 }
 
-pub fn page_access(has_app_marker: bool, fallback_active: bool) -> PageAccess {
+pub fn page_access(mode: &str, has_app_marker: bool, fallback_active: bool) -> PageAccess {
+    if normalized_page_open_mode(mode) != "window" {
+        return if has_app_marker { PageAccess::BrowserNotice } else { PageAccess::Allow };
+    }
     if has_app_marker || fallback_active {
         PageAccess::Allow
     } else {
@@ -705,10 +732,10 @@ pub fn page_access(has_app_marker: bool, fallback_active: bool) -> PageAccess {
 }
 
 /// 更新/重启接管后是否恢复显示应用窗口（纯判定，3.0.0-rc.1）：
-/// 更新前窗口可见、托盘开着、且没有更新的 show_window 待办
-/// 在途时才置恢复待办，防与桌面入口待办重复弹窗。
-pub fn window_restore_should_pend(intent_window_visible: bool, tray_enabled: bool, show_pending: bool) -> bool {
-    intent_window_visible && tray_enabled && !show_pending
+/// 更新前窗口可见、托盘开着、打开方式为应用窗口、且没有更新的
+/// show_window 待办在途时才置恢复待办，防与桌面入口待办重复弹窗。
+pub fn window_restore_should_pend(intent_window_visible: bool, tray_enabled: bool, open_mode: &str, show_pending: bool) -> bool {
+    intent_window_visible && tray_enabled && open_entry_uses_window(open_mode) && !show_pending
 }
 
 /// 接管恢复的窗口显隐证据取较新者（纯判定，3.0.0-rc.2）：重启
@@ -734,16 +761,99 @@ pub enum WindowPresence {
     Visible,
 }
 
-/// 托盘快照待办的窗口动作（3.0.32 只留应用模式）：显示应用
-/// 窗口，或（回退浏览器时）只隐藏应用窗口防双开。
+/// 窗口显隐决策的触发来源（3.0.0-rc.4）：同一打开方式下不同
+/// 来源动作不同——如接管恢复在浏览器模式只隐藏不弹窗，设置
+/// 保存切浏览器则要让用户落到浏览器页面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTrigger {
+    /// 托盘菜单「打开 HapFQ 页面」
+    TrayOpenPage,
+    /// 应用窗口加载页「用浏览器打开」按钮（窗口内明确选浏览器）
+    BrowserButton,
+    /// 设置保存：from_window=保存发生在应用窗口页面（页面凭
+    /// window.ipc 标识来源）；mode_changed=打开方式本次真的变了
+    SettingsSaved { from_window: bool, mode_changed: bool },
+    /// show_window 待办被托盘消费（桌面入口/托盘菜单置位）
+    ShowPending,
+    /// 接管恢复待办被托盘消费（更新/重启接管、恢复托盘 pill）
+    RestorePending,
+    /// 桌面入口（`hapfq open`）守护侧判定
+    DesktopOpen,
+}
+
+/// 窗口显隐动作（3.0.0-rc.4）：执行方（托盘/守护）据此隐藏、
+/// 显示或开浏览器。HideAndOpenBrowser 与 OpenBrowser 的差别只
+/// 在窗口是否需要隐藏（隐藏前落盘几何并上报显隐证据）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowAction {
     /// 显示应用窗口（沿用既有 show 路径，创建失败回退浏览器）
     Show,
-    /// 只隐藏应用窗口（回退浏览器已打开，确保不双开）
+    /// 隐藏应用窗口并开系统浏览器标签（单页面面切换）
+    HideAndOpenBrowser,
+    /// 只开系统浏览器标签（窗口未创建/已隐藏，无需隐藏）
+    OpenBrowser,
+    /// 只隐藏应用窗口（确保隐藏，不开新页面）
     HideOnly,
     /// 无动作
     None,
+}
+
+/// 窗口显隐决策（纯函数，3.0.0-rc.4）：打开方式 × 窗口状态 ×
+/// 触发来源 → 动作。核心不变式：浏览器模式下应用窗口不得与
+/// 浏览器页面同时开着（双开状态打架，rc.3 真机缺陷）——凡
+/// 浏览器模式的打开类触发都先隐藏窗口再开浏览器；设置保存
+/// 切到浏览器时，在应用窗口里保存的要落到浏览器页面，在
+/// 浏览器里保存的只需确保窗口隐藏；切回应用窗口模式才显示
+/// 窗口，无关保存不弹窗。接管恢复在浏览器模式只隐藏不弹窗
+/// （没人要求打开页面），切回应用模式后恢复逻辑照常显示。
+pub fn window_visibility_action(mode: &str, presence: WindowPresence, trigger: WindowTrigger) -> WindowAction {
+    let browser = normalized_page_open_mode(mode) == "browser";
+    let visible = presence == WindowPresence::Visible;
+    match trigger {
+        // 加载页按钮是窗口内明确选浏览器，与打开方式无关
+        WindowTrigger::BrowserButton => {
+            if visible { WindowAction::HideAndOpenBrowser } else { WindowAction::OpenBrowser }
+        }
+        WindowTrigger::TrayOpenPage | WindowTrigger::ShowPending | WindowTrigger::DesktopOpen => {
+            if !browser {
+                WindowAction::Show
+            } else if visible {
+                WindowAction::HideAndOpenBrowser
+            } else {
+                WindowAction::OpenBrowser
+            }
+        }
+        WindowTrigger::RestorePending => {
+            if !browser {
+                WindowAction::Show
+            } else if visible {
+                WindowAction::HideOnly
+            } else {
+                WindowAction::None
+            }
+        }
+        WindowTrigger::SettingsSaved { from_window, mode_changed } => {
+            if browser {
+                if from_window {
+                    // 在应用窗口里切到浏览器：隐藏窗口并开浏览器，
+                    // 让用户落到浏览器页面；方式没变（浏览器→浏览器）
+                    // 的无关保存不把人从窗口里赶走，双开残留由托盘
+                    // 打开页面/浏览器侧保存收敛
+                    if mode_changed { WindowAction::HideAndOpenBrowser } else { WindowAction::None }
+                } else if visible {
+                    // 在浏览器里保存：确保应用窗口隐藏（收敛双开）
+                    WindowAction::HideOnly
+                } else {
+                    WindowAction::None
+                }
+            } else if mode_changed {
+                // 切回应用窗口模式：显示应用窗口（既有 show 路径）
+                WindowAction::Show
+            } else {
+                WindowAction::None
+            }
+        }
+    }
 }
 
 /// 打开页面时对应用窗口的动作（纯函数，3.0.1）：窗口状态 →
@@ -794,14 +904,21 @@ impl WindowRaiseSource {
     }
 }
 
-/// 托盘快照待办合并决策（纯函数）：一轮状态轮询可同时带
-/// show/hide 两个待办（桌面入口超时回退与再次点击竞态），
-/// 合并成单个动作。show 优先：最新打开意图是显示应用窗口，
-/// 迟到的隐藏待办不得把刚要显示的窗口收起；只剩 hide 时
-/// 隐藏窗口（回退浏览器已由桌面入口打开）。
-pub fn snapshot_window_action(show_pending: bool, hide_pending: bool) -> WindowAction {
-    if show_pending {
-        WindowAction::Show
+/// 托盘快照待办合并决策（纯函数，3.0.0-rc.4）：一轮状态轮询
+/// 可同时带 show/hide/open_browser 多个待办（模式切换与桌面
+/// 入口竞态），合并成单个动作防重复开浏览器标签。优先级：
+/// open_browser（设置切换已明确要落浏览器）> show（按
+/// ShowPending 判定，浏览器模式开浏览器并回确认）> hide。
+/// 桌面入口等确认超时后守护清 show 只留 hide，走 HideOnly。
+pub fn snapshot_window_action(mode: &str, presence: WindowPresence, show_pending: bool, hide_pending: bool, open_browser_pending: bool) -> WindowAction {
+    if open_browser_pending {
+        if presence == WindowPresence::Visible {
+            WindowAction::HideAndOpenBrowser
+        } else {
+            WindowAction::OpenBrowser
+        }
+    } else if show_pending {
+        window_visibility_action(mode, presence, WindowTrigger::ShowPending)
     } else if hide_pending {
         WindowAction::HideOnly
     } else {
@@ -815,9 +932,9 @@ pub fn snapshot_window_action(show_pending: bool, hide_pending: bool) -> WindowA
 /// WebView2 运行时（老 Win10），明说且不捆绑运行时。
 pub fn window_create_failure_notice(is_windows: bool) -> &'static str {
     if is_windows {
-        "应用窗口打开失败（可能缺少 WebView2 运行时），已临时改用浏览器打开页面。安装 Microsoft Edge WebView2 运行时后，从托盘菜单「打开 HapFQ 页面」即可回到应用窗口"
+        "应用窗口打开失败（可能缺少 WebView2 运行时），已改用浏览器打开页面。可安装 Microsoft Edge WebView2 运行时后重试，或在设置里把打开方式固定为浏览器"
     } else {
-        "应用窗口打开失败，已临时改用浏览器打开页面。稍后从托盘菜单「打开 HapFQ 页面」重试应用窗口"
+        "应用窗口打开失败，已改用浏览器打开页面。可在设置里把打开方式固定为浏览器"
     }
 }
 
@@ -1588,7 +1705,9 @@ mod tests {
             busy: false,
             restoring: false,
             show_window: false,
+            open_mode: "window".into(),
             hide_window: false,
+            open_browser: false,
             restore_window: false,
         }
     }
@@ -1930,15 +2049,31 @@ mod tests {
     }
 
     #[test]
+    fn page_open_mode_normalization() {
+        assert_eq!(normalized_page_open_mode("browser"), "browser");
+        assert_eq!(normalized_page_open_mode(" browser "), "browser");
+        assert_eq!(normalized_page_open_mode("window"), "window");
+        assert_eq!(normalized_page_open_mode(""), "window");
+        assert_eq!(normalized_page_open_mode("garbage"), "window");
+        assert!(open_entry_uses_window("window"));
+        assert!(!open_entry_uses_window("browser"));
+        // TrayStatus 旧 JSON 无 openMode 时默认 window
+        let v = serde_json::to_value(status(true, TunState::Running)).unwrap();
+        assert_eq!(v["openMode"], "window");
+    }
+
+    #[test]
     fn window_restore_pending_decision() {
-        // 更新前窗口可见 + 托盘开 + 无待办在途 → 置恢复待办
-        assert!(window_restore_should_pend(true, true, false));
+        // 更新前窗口可见 + 托盘开 + 窗口模式 + 无待办在途 → 置恢复待办
+        assert!(window_restore_should_pend(true, true, "window", false));
         // 窗口原本没开：不恢复
-        assert!(!window_restore_should_pend(false, true, false));
+        assert!(!window_restore_should_pend(false, true, "window", false));
         // 托盘关：托盘进程不在，置待办也无人消费
-        assert!(!window_restore_should_pend(true, false, false));
+        assert!(!window_restore_should_pend(true, false, "window", false));
+        // 浏览器模式：浏览器标签不归守护恢复
+        assert!(!window_restore_should_pend(true, true, "browser", false));
         // 已有 show_window 待办：不重复置，防双弹窗
-        assert!(!window_restore_should_pend(true, true, true));
+        assert!(!window_restore_should_pend(true, true, "window", true));
     }
 
     #[test]
@@ -1970,13 +2105,20 @@ mod tests {
 
     #[test]
     fn page_access_matrix() {
-        // 只留应用模式：有标记（应用窗口）放行；无标记（浏览器
-        // 直接访问）只给提示页；回退期间无标记也放行（防锁人），
-        // 回退清除后拦截恢复
-        assert_eq!(page_access(true, false), PageAccess::Allow);
-        assert_eq!(page_access(true, true), PageAccess::Allow);
-        assert_eq!(page_access(false, true), PageAccess::Allow);
-        assert_eq!(page_access(false, false), PageAccess::Notice);
+        // 浏览器模式（3.0.4 对称互斥）：无标记（真浏览器）一律放行；
+        // 带标记（残留应用窗口）给反向提示页，回退标记不影响此判定
+        for fb in [true, false] {
+            assert_eq!(page_access("browser", false, fb), PageAccess::Allow);
+            assert_eq!(page_access("browser", true, fb), PageAccess::BrowserNotice);
+        }
+        // 应用窗口模式：有标记放行、无标记提示、回退期间无标记也放行
+        assert_eq!(page_access("window", true, false), PageAccess::Allow);
+        assert_eq!(page_access("window", true, true), PageAccess::Allow);
+        assert_eq!(page_access("window", false, true), PageAccess::Allow);
+        assert_eq!(page_access("window", false, false), PageAccess::Notice);
+        // 空/非法模式归一为应用窗口
+        assert_eq!(page_access("", false, false), PageAccess::Notice);
+        assert_eq!(page_access("bogus", true, false), PageAccess::Allow);
         // 标记识别：UA 后缀或 Surface 头任一命中
         assert!(has_app_marker(Some("Mozilla/5.0 HapFQAppWindow/1"), None));
         assert!(has_app_marker(Some("Mozilla/5.0"), Some("window")));
@@ -1986,15 +2128,64 @@ mod tests {
     }
 
     #[test]
+    fn window_visibility_action_matrix() {
+        use WindowAction::*;
+        use WindowPresence::*;
+        use WindowTrigger::*;
+        // 托盘打开页面：窗口模式显示窗口；浏览器模式开浏览器且
+        // 窗口可见时先隐藏（rc.3 真机双开缺陷），未创建/已隐藏只开浏览器
+        assert_eq!(window_visibility_action("window", Visible, TrayOpenPage), Show);
+        assert_eq!(window_visibility_action("window", NotCreated, TrayOpenPage), Show);
+        assert_eq!(window_visibility_action("browser", Visible, TrayOpenPage), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Hidden, TrayOpenPage), OpenBrowser);
+        assert_eq!(window_visibility_action("browser", NotCreated, TrayOpenPage), OpenBrowser);
+        // show 待办与桌面入口同判定
+        assert_eq!(window_visibility_action("browser", Visible, ShowPending), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("window", Hidden, ShowPending), Show);
+        assert_eq!(window_visibility_action("browser", Visible, DesktopOpen), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("window", Visible, DesktopOpen), Show);
+        // 加载页浏览器按钮与打开方式无关：窗口内选浏览器即隐藏+开浏览器
+        assert_eq!(window_visibility_action("window", Visible, BrowserButton), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Visible, BrowserButton), HideAndOpenBrowser);
+        // 设置保存切浏览器：窗口内保存落到浏览器页面；浏览器内
+        // 保存只确保窗口隐藏；方式没变的窗口内无关保存不赶人
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: true }), HideAndOpenBrowser);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: true }), HideOnly);
+        assert_eq!(window_visibility_action("browser", Hidden, SettingsSaved { from_window: false, mode_changed: true }), None);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: false }), HideOnly);
+        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: false }), None);
+        // 设置保存切回窗口模式：显示窗口；窗口模式无关保存不弹窗
+        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: true }), Show);
+        assert_eq!(window_visibility_action("window", Visible, SettingsSaved { from_window: true, mode_changed: true }), Show);
+        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: false }), None);
+        // 接管恢复：窗口模式显示；浏览器模式只隐藏不弹窗
+        // （更新接管不得把应用窗口复活），切回窗口模式后照常显示
+        assert_eq!(window_visibility_action("window", Hidden, RestorePending), Show);
+        assert_eq!(window_visibility_action("browser", Visible, RestorePending), HideOnly);
+        assert_eq!(window_visibility_action("browser", Hidden, RestorePending), None);
+        assert_eq!(window_visibility_action("browser", NotCreated, RestorePending), None);
+        // 非法打开方式按窗口模式处理（与归一化同口径）
+        assert_eq!(window_visibility_action("garbage", Visible, TrayOpenPage), Show);
+    }
+
+    #[test]
     fn snapshot_window_action_merges_pendings() {
         use WindowAction::*;
+        use WindowPresence::*;
         // 无待办无动作
-        assert_eq!(snapshot_window_action(false, false), None);
-        // show 优先：与 hide 同轮也显示（最新打开意图优先）
-        assert_eq!(snapshot_window_action(true, true), Show);
-        assert_eq!(snapshot_window_action(true, false), Show);
-        // 只剩 hide：隐藏窗口（桌面入口超时已自开回退浏览器）
-        assert_eq!(snapshot_window_action(false, true), HideOnly);
+        assert_eq!(snapshot_window_action("window", Visible, false, false, false), None);
+        assert_eq!(snapshot_window_action("browser", Visible, false, false, false), None);
+        // open_browser 优先：只开一次浏览器，窗口可见先隐藏
+        assert_eq!(snapshot_window_action("browser", Visible, true, true, true), HideAndOpenBrowser);
+        assert_eq!(snapshot_window_action("browser", Hidden, false, false, true), OpenBrowser);
+        // show 次之：浏览器模式开浏览器（桌面入口凭确认收尾），
+        // 与 hide 同轮也不降级成只隐藏（浏览器还没人开）
+        assert_eq!(snapshot_window_action("browser", Visible, true, true, false), HideAndOpenBrowser);
+        assert_eq!(snapshot_window_action("browser", Hidden, true, false, false), OpenBrowser);
+        assert_eq!(snapshot_window_action("window", Hidden, true, false, false), Show);
+        // 只剩 hide：隐藏窗口（桌面入口超时已自开浏览器）
+        assert_eq!(snapshot_window_action("browser", Visible, false, true, false), HideOnly);
+        assert_eq!(snapshot_window_action("window", Visible, false, true, false), HideOnly);
     }
 
     #[test]

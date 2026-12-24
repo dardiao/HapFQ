@@ -623,7 +623,7 @@ struct App {
     /// /api/tray/window-visibility 上报并落盘 window-visible.json；
     /// 写恢复意图时快照进意图，接管后据此恢复显示窗口
     window_visible: std::sync::atomic::AtomicBool,
-    /// 应用窗口回退状态（3.0.3）：窗口创建失败已回退
+    /// 应用窗口回退状态（3.0.3 严格互斥）：窗口创建失败已回退
     /// 浏览器时为 true，期间浏览器页面放行（不锁死）；窗口成功
     /// 显示后清除。托盘经 window-ack / window-visibility 上报驱动。
     window_fallback: std::sync::atomic::AtomicBool,
@@ -639,12 +639,16 @@ struct App {
     /// TUN sing-box 副本落后缓存（3.0.5）：(观测时刻 epoch, 是否落后)，
     /// 60 秒内复用，免 get_tun 每轮 spawn 两个 sing-box version
     tun_singbox_cache: Mutex<Option<(i64, bool)>>,
-    /// 隐藏应用窗口待办（3.0.0-rc.4）：回退浏览器时置位（桌面
-    /// 入口等窗口确认超时已自开浏览器），GET /api/tray/status
-    /// 取走，托盘隐藏窗口（落盘几何+上报显隐），不与回退浏览
-    /// 器页面双开。置位时同步清恢复待办并把显隐证据写为不可
-    /// 见，更新接管不得把窗口复活
+    /// 隐藏应用窗口待办（3.0.0-rc.4）：打开方式切到浏览器/桌面
+    /// 入口浏览器路径置位，GET /api/tray/status 取走，托盘隐藏
+    /// 窗口（落盘几何+上报显隐）；浏览器模式下窗口不得与浏览器
+    /// 页面双开。置位时同步清恢复待办并把显隐证据写为不可见，
+    /// 更新接管不得在浏览器模式把窗口复活
     hide_window_pending: std::sync::atomic::AtomicBool,
+    /// 开浏览器页面待办（3.0.0-rc.4）：设置里从应用窗口切到
+    /// 浏览器模式保存时置位，托盘隐藏窗口并开浏览器标签，让
+    /// 用户落到浏览器页面；GET /api/tray/status 取走
+    open_browser_pending: std::sync::atomic::AtomicBool,
     /// 优雅停机进行中：看门狗见此退出，防停机窗口内复活核心/TUN 留孤儿
     shutting_down: std::sync::atomic::AtomicBool,
     /// 核心更新（下载+替换）进行中：看门狗核心不在册恢复见此让路，防下载窗口抢跑起核
@@ -1298,10 +1302,26 @@ impl RuleEvalCtx {
     }
 }
 
+/// 自定义出口声明合并（3.0.32）：当前规则文本声明优先，再并入自定义存档里
+/// 不重名的声明——进程规则指向 ext 出口时，预设模式下声明不随文本覆盖丢失。
+fn ext_outbounds_merged(rules_text: &str, custom_text: &str) -> Result<Vec<hapfq_core::rules::ExtOutbound>, String> {
+    let mut out = parse_ext_outbounds(rules_text)?;
+    for e in parse_ext_outbounds(custom_text).unwrap_or_default() {
+        if !out.iter().any(|x| x.name == e.name) {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
 async fn build_rule_eval_ctx(app: &Shared) -> RuleEvalCtx {
     let resolved_rs = resolved_rulesets(app).await;
     let st = app.state.lock().await;
-    let rules = hapfq_core::rules::effective_rules(&st.setting.pac_mode, &st.rules_text);
+    let mut rules = hapfq_core::rules::effective_rules(&st.setting.pac_mode, &st.rules_text);
+    // 独立进程规则注入求值（3.0.32）：与 TUN 生成同源，连接页规则列不误报
+    if let Some(prs) = &st.process_rules {
+        rules.rules.extend(prs.iter().map(|p| hapfq_core::rules::Rule { kind: hapfq_core::rules::RuleKind::Process, value: p.name.clone(), outbound: p.outbound.clone() }));
+    }
     let mut node_servers: Vec<String> = Vec::new();
     match st.connected.as_deref() {
         Some(loc) if loc.starts_with("auto:") => {
@@ -1788,6 +1808,8 @@ fn build_backup(st: &State) -> Value {
         "subscriptions": st.subscriptions,
         "rulesText": st.rules_text,
         "customRulesText": st.custom_rules_text,
+        // 3.0.32：独立进程规则随备份走
+        "processRules": st.process_rules.clone().unwrap_or_default(),
         "setting": st.setting,
         "ports": st.ports,
         "outbounds": st.outbounds,
@@ -1806,6 +1828,7 @@ struct BackupData {
     subscriptions: Vec<Subscription>,
     rules_text: String,
     custom_rules_text: String,
+    process_rules: Vec<hapfq_core::rules::ProcessRule>,
     setting: Setting,
     ports: Ports,
     outbounds: Vec<OutboundGroup>,
@@ -1824,9 +1847,9 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
     let nodes: Vec<Node> = serde_json::from_value(v["nodes"].clone()).map_err(|e| format!("nodes 格式错误: {e}"))?;
     let subscriptions: Vec<Subscription> =
         serde_json::from_value(v["subscriptions"].clone()).map_err(|e| format!("subscriptions 格式错误: {e}"))?;
-    let rules_text = v["rulesText"].as_str().ok_or("rulesText 缺失或不是字符串")?.to_string();
+    let mut rules_text = v["rulesText"].as_str().ok_or("rulesText 缺失或不是字符串")?.to_string();
     parse_rules(&rules_text).map_err(|e| format!("rulesText 规则校验失败: {e}"))?;
-    let custom_rules_text = v["customRulesText"].as_str().unwrap_or("").to_string();
+    let mut custom_rules_text = v["customRulesText"].as_str().unwrap_or("").to_string();
     if !custom_rules_text.trim().is_empty() {
         parse_rules(&custom_rules_text).map_err(|e| format!("customRulesText 规则校验失败: {e}"))?;
     }
@@ -1918,7 +1941,30 @@ fn validate_backup(v: &Value) -> Result<BackupData, String> {
             auto_dialers.insert(hapfq_core::chain::normalize_auto_locator(k), d.to_string());
         }
     }
-    Ok(BackupData { nodes, subscriptions, rules_text, custom_rules_text, setting, ports, outbounds, connected, manual_group_name, manual_groups, rulesets, auto_dialers })
+    // 3.0.32：独立进程规则。有字段则校验；老备份无字段则从两份文本抽取
+    // 迁移（与存档迁移同口径），文本剥离后落盘不再双数据源。
+    let ext_names: Vec<String> = ext_outbounds_merged(&rules_text, &custom_rules_text).unwrap_or_default().iter().map(|e| e.name.clone()).collect();
+    let process_rules: Vec<hapfq_core::rules::ProcessRule> = if v.get("processRules").is_some() {
+        let list: Vec<hapfq_core::rules::ProcessRule> =
+            serde_json::from_value(v["processRules"].clone()).map_err(|e| format!("processRules 格式错误: {e}"))?;
+        hapfq_core::rules::validate_process_rules(&list, &ext_names).map_err(|e| format!("备份里的进程规则不合法: {e}"))?;
+        rules_text = hapfq_core::rules::extract_process_rules(&rules_text).0;
+        custom_rules_text = hapfq_core::rules::extract_process_rules(&custom_rules_text).0;
+        list
+    } else {
+        let (t1, mut list) = hapfq_core::rules::extract_process_rules(&rules_text);
+        let (t2, extra) = hapfq_core::rules::extract_process_rules(&custom_rules_text);
+        for p in extra {
+            let key = hapfq_core::rules::normalize_process_name(&p.name);
+            if !list.iter().any(|x| hapfq_core::rules::normalize_process_name(&x.name) == key) {
+                list.push(p);
+            }
+        }
+        rules_text = t1;
+        custom_rules_text = t2;
+        list
+    };
+    Ok(BackupData { nodes, subscriptions, rules_text, custom_rules_text, process_rules, setting, ports, outbounds, connected, manual_group_name, manual_groups, rulesets, auto_dialers })
 }
 
 /// 应用备份（纯函数）：替换配置字段，保留账号/token/系统代理与 TUN 偏好；返回 (节点数, 订阅数)。
@@ -1935,6 +1981,7 @@ fn apply_backup(st: &mut State, b: BackupData) -> (usize, usize) {
     st.subscriptions = b.subscriptions;
     st.rules_text = b.rules_text;
     st.custom_rules_text = b.custom_rules_text;
+    st.process_rules = Some(b.process_rules);
     st.setting = b.setting;
     st.setting.core_path = local_core_path;
     st.setting.allow_lan_ui = local_allow_lan_ui;
@@ -2026,7 +2073,7 @@ async fn post_backup_restore(AxState(app): AxState<Shared>, Json(v): Json<Value>
         counts
     };
     log(&app, format!("配置已从备份恢复：{nodes} 个手动节点、{subscriptions} 个订阅")).await;
-    let _ = restart_if_running(&app).await;
+    let restart_warn = restart_if_running(&app).await.err().map(|e| format!("配置已恢复，但核心重启失败（运行中核心仍是旧配置）：{e}"));
     // 备份可能改了端口：系统代理仍指向旧端口会黑洞，按新端口重写（与改端口同逻辑）
     {
         let (on, mode, ports) = {
@@ -2041,7 +2088,11 @@ async fn post_backup_restore(AxState(app): AxState<Shared>, Json(v): Json<Value>
             }
         }
     }
-    ok(json!({"nodes": nodes, "subscriptions": subscriptions}))
+    let mut v = json!({"nodes": nodes, "subscriptions": subscriptions});
+    if let Some(w) = restart_warn {
+        if let Some(o) = v.as_object_mut() { o.insert("warning".into(), json!(w)); }
+    }
+    ok(v)
 }
 
 async fn set_install_step(app: &Shared, step: impl Into<String>) {
@@ -2127,6 +2178,15 @@ fn install_panic_hook() {
         append_daemon_log(&format!("[{}] {}", chrono_like(), panic_log_line(&payload, location.as_deref(), &backtrace)));
         prev(info);
     }));
+}
+
+/// 日志里只记订阅地址的 host（3.0.32）：路径型 token 的订阅链接
+/// 通用脱敏抹不掉，完整 URL 绝不进日志。
+fn url_host_only(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    if host.is_empty() { "(unknown host)".into() } else { host.to_string() }
 }
 
 async fn log(app: &Shared, line: String) {
@@ -2392,15 +2452,20 @@ fn host_allowed(headers: &axum::http::HeaderMap, bind_addr: &str) -> bool {
         || (!bind_host.is_empty() && hostname.eq_ignore_ascii_case(bind_host))
 }
 
-/// 提示页白名单（3.0.32 只留应用模式）：浏览器直接访问页面
-/// 端口只给提示页，提示页仅放行自身轮询所需的版本接口
-/// （只读、凭 windowFallback 自愈刷新）与图标。其余 /api/*
-/// 一律拒绝，不留后门；登录/注册只在应用窗口（或窗口创建
-/// 失败回退浏览器期间）进行。
+/// 免登录路径：页面本体、版本/账户/登录接口与网页图标（2.6.6，登录页也要有图标）。
+/// 互斥提示页白名单（3.0.3，3.0.4 双向）：互斥提示页（两个
+/// 方向）仅放行自身流程所需的最小接口——版本/账号状态（只读）、
+/// 登录/首次注册（鉴权本身）、切换打开方式（仍需登录 token，
+/// 见 post_page_mode_browser / post_page_mode_window）、图标。
+/// 其余 /api/* 一律拒绝，不留后门。
 fn page_notice_whitelisted(path: &str) -> bool {
     matches!(
         path,
         "/api/version"
+            | "/api/account"
+            | "/api/login"
+            | "/api/page-mode/browser"
+            | "/api/page-mode/window"
             | "/favicon.ico"
             | "/favicon.png"
             | "/apple-touch-icon.png"
@@ -2408,14 +2473,92 @@ fn page_notice_whitelisted(path: &str) -> bool {
     )
 }
 
-/// 浏览器提示页（3.0.32 只留应用模式）：独立简单页面，不加载
-/// 主 UI、不下发业务数据、无切换按钮——页面只能在 HapFQ 应
-/// 用窗口里操作。唯一脚本是轮询版本接口：应用窗口创建失败
-/// 回退浏览器（windowFallback）时自动刷新落到正常页面，不
-/// 把人锁在提示页。
-const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6;margin:0}</style></head><body><div class="card"><h1>请在 HapFQ 应用窗口中操作</h1><p>HapFQ 页面只在应用窗口打开：点托盘菜单「打开 HapFQ 页面」，或双击桌面 /「应用程序」里的 HapFQ 图标。浏览器里打开这个地址只能看到本提示。</p></div><script>
-setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&j.data.windowFallback)location.reload();}catch(e){}},2000);
+/// 互斥提示页（3.0.3，3.0.4 修死路）：独立简单页面，不加载主
+/// UI、不下发业务数据。切换到浏览器模式走正常登录流程（已有
+/// token 直接切，无 token 先登录/首次注册拿 token 再切），不
+/// 绕过鉴权。死路修复：存量 token 若已被注销/淘汰，切换接口
+/// 回 401——此时清掉本地 token 并恢复登录表单（含首次注册
+/// 路径），用户重新登录后再切，不再卡在只有切换按钮的页面。
+const NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为应用窗口模式</h1><p>请在 HapFQ 应用窗口中操作（托盘菜单「打开 HapFQ 页面」）。如需改用浏览器页面，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
+const $=id=>document.getElementById(id);
+async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/browser',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
+setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&(j.data.windowFallback||j.data.pageOpenMode==='browser'))location.reload();}catch(e){}},2000);
+function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到浏览器模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
+fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到浏览器模式';}).catch(()=>{});
+$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
+try{let r=await fetch('/api/account');let j=await r.json();
+if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
+r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
+localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
+function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到浏览器模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
+boot();
 </script></body></html>"#;
+
+/// 反向互斥提示页（3.0.4）：浏览器模式下残留应用窗口（带应用
+/// 标记）打开页面时只给此页，文案「当前为浏览器模式」；切换
+/// 回应用窗口模式同样走正常登录鉴权（含 401 清 token 恢复
+/// 登录表单），切后托盘显示窗口。浏览器来源不受影响，用户
+/// 永远能从浏览器进设置切换，不锁死。
+const BROWSER_NOTICE_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HapFQ</title><link rel="icon" href="/favicon.ico"><style>body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0b1220;color:#e8eef7;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#131e33;border:1px solid #263650;border-radius:14px;padding:28px;max-width:360px;width:90%}h1{font-size:18px;margin:0 0 10px}p{color:#9db2cc;font-size:14px;line-height:1.6}input{width:100%;box-sizing:border-box;margin:6px 0;padding:10px;border-radius:8px;border:1px solid #2c425f;background:#0d1626;color:#e8eef7}button{width:100%;padding:11px;border:0;border-radius:8px;background:#2f7bff;color:#fff;font-size:15px;cursor:pointer;margin-top:10px}.err{color:#ff8f8f;font-size:13px;min-height:18px}</style></head><body><div class="card"><h1>当前为浏览器模式</h1><p>请在浏览器中操作 HapFQ（托盘菜单「打开 HapFQ 页面」会打开浏览器页面）。如需改回应用窗口，先登录后切换：</p><div id="form"></div><div class="err" id="msg2"></div></div><script>
+const $=id=>document.getElementById(id);
+async function switchMode(token){const b2=$('btn2');if(b2)b2.disabled=true;try{const r=await fetch('/api/page-mode/window',{method:'POST',headers:{'Authorization':'Bearer '+token}});const j=await r.json().catch(()=>({}));if(r.ok&&j.ok){location.reload();return;}if(r.status===401){localStorage.removeItem('hapfq_token');showLoginForm('登录已失效，请重新登录后切换');return;}$('msg2').textContent=j.error||'切换失败，请重试';}catch(e){$('msg2').textContent='网络错误，请重试';}if(b2)b2.disabled=false;}
+setInterval(async()=>{try{const r=await fetch('/api/version');const j=await r.json();if(j.data&&j.data.pageOpenMode==='window')location.reload();}catch(e){}},2000);
+function showLoginForm(msg){$('form').innerHTML='<input id="u" placeholder="用户名" autocomplete="username"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><div class="err" id="msg"></div><button id="btn">登录并切换到应用窗口模式</button>';$('msg2').textContent='';if(msg)$('msg').textContent=msg;
+fetch('/api/account').then(r=>r.json()).then(j=>{if(j.data&&!j.data.hasAccounts)$('btn').textContent='注册并切换到应用窗口模式';}).catch(()=>{});
+$('btn').onclick=async()=>{const u=$('u').value.trim(),p=$('p').value;$('msg').textContent='';
+try{let r=await fetch('/api/account');let j=await r.json();
+if(j.data&&!j.data.hasAccounts){r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok)throw new Error(j.error||'注册失败');}
+r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});j=await r.json();if(!j.ok||!j.data||!j.data.token)throw new Error(j.error||'登录失败');
+localStorage.setItem('hapfq_token',j.data.token);await switchMode(j.data.token);}catch(e){$('msg').textContent=e.message;}};}
+function boot(){const t=localStorage.getItem('hapfq_token');if(t){$('form').innerHTML='<button id="btn2">切换到应用窗口模式</button>';$('btn2').onclick=()=>switchMode(t);return;}showLoginForm('');}
+boot();
+</script></body></html>"#;
+
+/// 切到浏览器模式（3.0.3 互斥提示页专用）：需登录 token（auth_mw
+/// 正常鉴权）；切后应用窗口收起（与设置页切浏览器同口径）。
+async fn post_page_mode_browser(AxState(app): AxState<Shared>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
+    {
+        let mut st = app.state.lock().await;
+        let old = st.setting.page_open_mode.clone();
+        st.setting.page_open_mode = "browser".into();
+        if let Err(e) = save_state(&st) {
+            st.setting.page_open_mode = old;
+            return fail(format!("切换打开方式失败：{e}"));
+        }
+    }
+    pend_window_hide(&app, false);
+    log(&app, "打开方式已切到浏览器（互斥提示页切换）：应用窗口将隐藏".into()).await;
+    ok(json!({}))
+}
+
+/// 切回应用窗口模式（3.0.4 反向互斥提示页专用）：需登录 token
+/// （auth_mw 正常鉴权）；切后托盘显示窗口（与设置页切回窗口
+/// 同口径：顺带打开托盘开关、置 show 待办、清隐藏类待办）。
+async fn post_page_mode_window(AxState(app): AxState<Shared>) -> Response {
+    if let Some(r) = installing_gate(&app).await {
+        return r;
+    }
+    {
+        let mut st = app.state.lock().await;
+        let (old_mode, old_tray) = (st.setting.page_open_mode.clone(), st.setting.tray_enabled);
+        st.setting.page_open_mode = "window".into();
+        st.setting.tray_enabled = true;
+        if let Err(e) = save_state(&st) {
+            st.setting.page_open_mode = old_mode;
+            st.setting.tray_enabled = old_tray;
+            return fail(format!("切换打开方式失败：{e}"));
+        }
+    }
+    app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+    app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    log(&app, "打开方式已切回应用窗口（反向互斥提示页切换）：应用窗口将显示".into()).await;
+    ok(json!({}))
+}
 
 fn is_public_path(path: &str) -> bool {
     matches!(
@@ -2451,20 +2594,31 @@ async fn auth_mw(AxState(app): AxState<Shared>, req: Request, next: Next) -> Res
         }
         return (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "error": "托盘 token 无效"}))).into_response();
     }
-    // 只留应用模式（3.0.32）：无应用标记的来源（浏览器直接
-    // 访问）只给提示页、API 拒绝（白名单见
-    // page_notice_whitelisted）；回退状态（窗口创建失败已回退
-    // 浏览器）期间放行，不锁死，窗口成功显示后拦截恢复。
+    // 严格互斥（3.0.3）：应用窗口模式下无应用标记的来源（浏览器）
+    // 只给提示页、API 拒绝（白名单见 page_notice_whitelisted）；
+    // 回退状态（窗口创建失败已回退浏览器）期间放行，不锁死。
     let has_marker = hapfq_core::tray::has_app_marker(
         req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()),
         req.headers().get("x-hapfq-surface").and_then(|v| v.to_str().ok()),
     );
-    let access = hapfq_core::tray::page_access(has_marker, app.window_fallback.load(std::sync::atomic::Ordering::SeqCst));
+    let access = {
+        let st = app.state.lock().await;
+        hapfq_core::tray::page_access(&st.setting.page_open_mode, has_marker, app.window_fallback.load(std::sync::atomic::Ordering::SeqCst))
+    };
     if access == hapfq_core::tray::PageAccess::Notice && !page_notice_whitelisted(&path) {
         if path == "/" {
             return ([(header::CACHE_CONTROL, "no-store")], Html(NOTICE_HTML)).into_response();
         }
-        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "请在 HapFQ 应用窗口操作", "code": "app-window-only"}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为应用窗口模式，请在应用窗口操作", "code": "app-window-mode"}))).into_response();
+    }
+    // 对称互斥（3.0.4）：浏览器模式下带应用标记的来源（残留
+    // 应用窗口）只给反向提示页、API 拒绝（白名单同上）；真
+    // 浏览器来源无标记不受影响，用户永远能从浏览器切回。
+    if access == hapfq_core::tray::PageAccess::BrowserNotice && !page_notice_whitelisted(&path) {
+        if path == "/" {
+            return ([(header::CACHE_CONTROL, "no-store")], Html(BROWSER_NOTICE_HTML)).into_response();
+        }
+        return (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": "当前为浏览器模式，请在浏览器操作", "code": "browser-mode"}))).into_response();
     }
     let public = is_public_path(&path);
     if public {
@@ -2551,12 +2705,20 @@ async fn post_account(AxState(app): AxState<Shared>, ConnectInfo(peer): ConnectI
     if c.password.chars().count() < 8 {
         return fail("密码至少需要 8 个字符");
     }
+    if app.state.lock().await.account.is_some() {
+        return fail("已有账号，请直接登录");
+    }
+    // 哈希在锁外算（3.0.32）：不占 state 锁；计算失败明确报错，
+    // 绝不落盘空哈希账号把用户永久锁在外面
+    let pw = c.password.clone();
+    let hash_phc = match tokio::task::spawn_blocking(move || argon2_hash(&pw)).await {
+        Ok(h) if !h.is_empty() => h,
+        _ => return fail("密码哈希计算失败，请重试"),
+    };
     let mut st = app.state.lock().await;
     if st.account.is_some() {
         return fail("已有账号，请直接登录");
     }
-    let pw = c.password.clone();
-    let hash_phc = tokio::task::spawn_blocking(move || argon2_hash(&pw)).await.unwrap_or_default();
     st.account = Some(Account {
         username: username.to_string(),
         salt: String::new(),
@@ -2707,9 +2869,9 @@ async fn post_change_password(AxState(app): AxState<Shared>, headers: axum::http
 }
 
 async fn get_version(AxState(app): AxState<Shared>) -> Response {
-    let (allow_lan_ui, stored_ui_port) = {
+    let (allow_lan_ui, stored_ui_port, page_open_mode) = {
         let st = app.state.lock().await;
-        (st.setting.allow_lan_ui, st.ports.ui_port)
+        (st.setting.allow_lan_ui, st.ports.ui_port, st.setting.page_open_mode.clone())
     };
     let running = core_running(&app).await;
     let env_override = app.env_override;
@@ -2725,8 +2887,9 @@ async fn get_version(AxState(app): AxState<Shared>) -> Response {
         "bootId": app.boot_id, "envOverride": env_override,
         // 3.0.5 M5：restartNeeded 覆盖页面口维度（存储口≠监听口也需重启迁移）
         "restartNeeded": !env_override && (allow_lan_ui != lan_ui || stored_ui_port != bind_port),
-        // 3.0.5 M22：提示页轮询凭此项自愈（回退浏览器即刷新）
+        // 3.0.5 M22：提示页轮询凭这两项自愈（回退/模式变化即刷新）
         "windowFallback": app.window_fallback.load(std::sync::atomic::Ordering::SeqCst),
+        "pageOpenMode": hapfq_core::tray::normalized_page_open_mode(&page_open_mode),
         "latestVersion": upd.latest, "updateAvailable": update_available,
         "localAhead": upd.latest.as_deref().map(|l| version_newer(VERSION, l)).unwrap_or(false),
         "updateReady": su.phase == UpdatePhase::Ready, "updateReadyVersion": su.target_version,
@@ -3009,7 +3172,7 @@ async fn do_import(app: &Shared, raw_text: &str, kind: &str) -> Response {
                 }
                 let cleaned = st.clean_bogus_subscription_nodes();
                 let _ = save_state(&st);
-                log(app, format!("import subscription {text}: {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", skipped.len())).await;
+                log(app, format!("import subscription ({}): {n} nodes, {} skipped, {deduped} deduped, {filtered} filtered, {cleaned} bogus cleaned", url_host_only(&text), skipped.len())).await;
                 let warning = if subscription_host_is_private(&text) { "订阅地址指向私网/本机，已按你的导入抓取；若非自建订阅请核对链接来源" } else { "" };
                 return import_response_warn(&st, n, &skipped, "subscription", cleaned, deduped, filtered, warning);
             }
@@ -3323,9 +3486,10 @@ struct CleanupTimeoutBody {
 /// 重映射引用；核心在跑且连接的是自动组、候选集受影响时重载核心配置。
 async fn post_cleanup_timeout(AxState(app): AxState<Shared>, Json(b): Json<CleanupTimeoutBody>) -> Response {
     if b.dry_run {
-        let st = app.state.lock().await;
-        let protected = cleanup_protected_identities(&app, &st).await;
-        let (total, prot, removable) = st.timeout_cleanup_plan(&protected);
+        // 快照出锁再推断（3.0.32）：clash 请求 2 秒不堵 state
+        let snapshot = app.state.lock().await.clone();
+        let protected = cleanup_protected_identities(&app, &snapshot).await;
+        let (total, prot, removable) = snapshot.timeout_cleanup_plan(&protected);
         return ok(json!({"timeoutTotal": total, "protectedCount": prot, "removable": removable.len()}));
     }
     // 执行：保护集在同一临界区内重新判定（审计 M2）——dryRun 报数与执行
@@ -3336,9 +3500,9 @@ async fn post_cleanup_timeout(AxState(app): AxState<Shared>, Json(b): Json<Clean
         let mut applied: Option<(usize, usize, bool)> = None;
         for _attempt in 0..3 {
             let (loc_snap, auto_exit) = {
-                let st = app.state.lock().await;
-                let snapshot = st.clone();
-                (st.connected.clone(), auto_current_identity(&app, &snapshot).await)
+                let snapshot = app.state.lock().await.clone();
+                let loc = snapshot.connected.clone();
+                (loc, auto_current_identity(&app, &snapshot).await)
             };
             let mut st = app.state.lock().await;
             if st.connected != loc_snap {
@@ -3481,14 +3645,15 @@ async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> 
             return Err("核心未运行，无法检测当前出口；请先连接节点，或对单个节点点「解锁检测」".into());
         }
         let (socks_port, exit_identity, exit_name) = {
-            let st = app.state.lock().await;
-            let exit_identity = match st.connected.as_deref() {
-                Some(loc) if loc.starts_with("auto:") => auto_current_identity(app, &st).await,
-                Some(loc) => st.identity_at(loc),
+            // 快照出锁再推断自动组出口（3.0.32）
+            let snapshot = app.state.lock().await.clone();
+            let exit_identity = match snapshot.connected.as_deref() {
+                Some(loc) if loc.starts_with("auto:") => auto_current_identity(app, &snapshot).await,
+                Some(loc) => snapshot.identity_at(loc),
                 None => None,
             };
-            let exit_name = st.connected_node().map(|n| n.name).unwrap_or_else(|| "当前出口".into());
-            (st.ports.socks5, exit_identity, exit_name)
+            let exit_name = snapshot.connected_node().map(|n| n.name).unwrap_or_else(|| "当前出口".into());
+            (snapshot.ports.socks5, exit_identity, exit_name)
         };
         let result = hapfq_core::unlock::check_unlock(Some(socks_port), Duration::from_secs(8), now_secs()).await?;
         if let Some(id) = &exit_identity {
@@ -3516,8 +3681,8 @@ async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> 
             TempChainErr::Infra(m) | TempChainErr::Other(m) => format!("链式临时核心装配失败: {m}"),
         })?;
         let xray_p = find_xray(&setting);
-        let singbox_p = ensure_singbox(app).await.ok();
-        let juicity_p = ensure_juicity(app).await.ok();
+        let singbox_p = match ensure_singbox(app).await { Ok(p) => Some(p), Err(e) => { log(app, format!("warning: sing-box 未就绪，链式临时核心可能拉不起：{e}")).await; None } };
+        let juicity_p = match ensure_juicity(app).await { Ok(p) => Some(p), Err(e) => { log(app, format!("warning: juicity-client 未就绪，链式临时核心可能拉不起：{e}")).await; None } };
         let cores = hapfq_core::speedtest::ChainTempCores {
             xray: xray_p.as_deref(),
             singbox: singbox_p.as_deref(),
@@ -3536,9 +3701,10 @@ async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> 
             let _ = save_state(&st);
         }
         log(app, format!("解锁检测（{}，链式）：{}", node.name, result.summary())).await;
+        let running = core_running(app).await;
         let v = {
             let st = app.state.lock().await;
-            state_value(&st, core_running(app).await)
+            state_value(&st, running)
         };
         return Ok(json!({"result": result.to_json(), "summary": result.summary(), "exitName": node.name, "state": v}));
     }
@@ -3567,9 +3733,10 @@ async fn run_unlock_check(app: &Shared, locator: &str) -> Result<Value, String> 
         let _ = save_state(&st);
     }
     log(app, format!("解锁检测（{}）：{}", node.name, result.summary())).await;
+    let running = core_running(app).await;
     let v = {
         let st = app.state.lock().await;
-        state_value(&st, core_running(app).await)
+        state_value(&st, running)
     };
     Ok(json!({"result": result.to_json(), "summary": result.summary(), "exitName": node.name, "state": v}))
 }
@@ -4174,7 +4341,7 @@ async fn fetch_subscription_routed(app: &Shared, url: &str) -> Result<(String, h
     for (label, proxy) in attempts {
         match fetch_subscription_via(url, proxy.as_deref()).await {
             Ok(r) => {
-                log(app, format!("subscription fetch via {label}: {url}")).await;
+                log(app, format!("subscription fetch via {label}: {}", url_host_only(&url))).await;
                 return Ok(r);
             }
             Err(e) => errs.push(format!("{label}: {e}")),
@@ -5340,8 +5507,10 @@ struct TunChainCtx<'a> {
     ext_outbounds: &'a [hapfq_core::rules::ExtOutbound],
     auto_group: bool,
     obs_cap_secs: u64,
-    /// 已解析规则集（TUN 层 ruleset:/process: 规则生成用）
+    /// 已解析规则集（TUN 层 ruleset: 规则生成用）
     rulesets: &'a [hapfq_core::ruleset::ResolvedRuleset],
+    /// 独立进程规则（3.0.32，所有分流模式统一注入）
+    process_rules: &'a [hapfq_core::rules::ProcessRule],
 }
 
 async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), String> {
@@ -5350,7 +5519,7 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
         log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
         return Err("自动恢复已被抑制，跳过 TUN 启动".into());
     }
-    let TunChainCtx { candidates, setting, ports, rules, ext_outbounds, auto_group, obs_cap_secs, rulesets } = *ctx;
+    let TunChainCtx { candidates, setting, ports, rules, ext_outbounds, auto_group, obs_cap_secs, rulesets, process_rules } = *ctx;
     let probe_url = setting.node_probe_url.clone();
     if auto_group {
         wait_observatory_alive(app, setting, ports, obs_cap_secs).await;
@@ -5395,7 +5564,7 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
         log(app, "自动恢复已被抑制（rescue/手动停核心），本轮跳过 TUN 启动".into()).await;
         return Err("自动恢复已被抑制，跳过 TUN 启动".into());
     }
-    let gen_ctx = hapfq_core::chain::GenCtx { rulesets, chain: None };
+    let gen_ctx = hapfq_core::chain::GenCtx { rulesets, chain: None, process_rules };
     let chain = hapfq_core::singbox_gen::generate_singbox_tun_chain_ctx(setting, ports.socks5, &cidrs, &domains, &node_hosts, &rules_dir(), rules, ext_outbounds, &gen_ctx);
     match helper_start_tun(app, chain).await {
         Ok(()) => {
@@ -5425,7 +5594,7 @@ async fn start_tun_chain(app: &Shared, ctx: &TunChainCtx<'_>) -> Result<(), Stri
 /// 失败返回 Err(原因)——链式路径的失败已由 tun_rollback 记入重试状态，
 /// 原生整轮的 core 级失败在这里补记，保证状态接口永远有最近失败原因。
 async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
-    let (candidates, setting, ports, rules_text, native, auto_group) = {
+    let (candidates, setting, ports, rules_text, custom_text, proc_rules, native, auto_group) = {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
         let auto_group = locator.starts_with("auto:");
@@ -5449,7 +5618,7 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
             Some(g) => hapfq_core::chain::main_family(g) == hapfq_core::chain::Family::Singbox,
             None => cands.first().map(|(_, n)| n.uses_singbox()).unwrap_or(false),
         };
-        (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), native, auto_group)
+        (cands, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.custom_rules_text.clone(), st.process_rules.clone().unwrap_or_default(), native, auto_group)
     };
     if candidates.is_empty() {
         let reason = "没有可用节点（未连接节点或自动组无候选），TUN 恢复暂缓".to_string();
@@ -5463,7 +5632,7 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
             return Err(reason);
         }
     } else {
-        let (rules, ext_outbounds) = match (parse_rules(&rules_text), parse_ext_outbounds(&rules_text)) {
+        let (rules, ext_outbounds) = match (parse_rules(&rules_text), ext_outbounds_merged(&rules_text, &custom_text)) {
             (Ok(r), Ok(e)) => (r, e),
             (Err(e), _) | (_, Err(e)) => {
                 let reason = format!("分流规则解析失败，TUN 恢复暂缓: {e}");
@@ -5473,7 +5642,7 @@ async fn tun_retry_once(app: &Shared, obs_cap_secs: u64) -> Result<(), String> {
         };
         let _op = app.core_op_lock.lock().await;
         let resolved_rs = resolved_rulesets(app).await;
-        let chain_result = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group, obs_cap_secs, rulesets: &resolved_rs }).await;
+        let chain_result = start_tun_chain(app, &TunChainCtx { candidates: &candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group, obs_cap_secs, rulesets: &resolved_rs, process_rules: &proc_rules }).await;
         drop(_op);
         chain_result?;
     }
@@ -5686,12 +5855,22 @@ async fn start_core_tun_locked(app: &Shared, allow_tun: bool) -> Result<(), Stri
 }
 
 async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
-    // 旧 TUN 先停：路由恢复后再重配，避免新旧两套路由叠加
+    // 旧 TUN 先停：路由恢复后再重配，避免新旧两套路由叠加。
+    // 3.0.32：stop 失败/未确认停稳就中止启动，不带残留 TUN 双重接管
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
-        let _ = helper_call(helper::stop).await;
+        if let Some(Err(e)) = helper_call(helper::stop).await {
+            return Err(format!("旧 TUN 停止失败，启动中止（防双重接管）：{e}"));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while helper_call(helper::status).await.flatten().unwrap_or(false) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if helper_call(helper::status).await.flatten().unwrap_or(false) {
+            return Err("旧 TUN 停止未确认（辅助服务仍报告运行中），启动中止（防双重接管）；请稍后重试".into());
+        }
     }
     *app.tun_native.lock().await = false;
-    let (candidates, node, locator, setting, ports, rules_text, tun_enabled) = {
+    let (candidates, node, locator, setting, ports, rules_text, custom_text, proc_rules, tun_enabled) = {
         let st = app.state.lock().await;
         let locator = st.connected.clone().unwrap_or_default();
         if locator.starts_with("auto:") {
@@ -5700,14 +5879,14 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
                 return Err("自动组没有可用节点：先对该组做一次真测速".into());
             }
             let first = cands[0].1.clone();
-            (cands, first, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled && allow_tun)
+            (cands, first, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.custom_rules_text.clone(), st.process_rules.clone().unwrap_or_default(), st.tun_enabled && allow_tun)
         } else {
             let node = st.connected_node().ok_or_else(|| "no connected node: connect a node first".to_string())?;
-            (vec![(locator.clone(), node.clone())], node, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.tun_enabled && allow_tun)
+            (vec![(locator.clone(), node.clone())], node, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.custom_rules_text.clone(), st.process_rules.clone().unwrap_or_default(), st.tun_enabled && allow_tun)
         }
     };
     let rules = parse_rules(&rules_text)?;
-    let ext_outbounds = parse_ext_outbounds(&rules_text)?;
+    let ext_outbounds = ext_outbounds_merged(&rules_text, &custom_text)?;
     let auto = locator.starts_with("auto:");
     if auto {
         log(app, format!("auto group {locator}: {} candidates, fastest {}", candidates.len(), node.name)).await;
@@ -5780,13 +5959,14 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         }
     }
     let chain_ctx = if has_chain { Some(hapfq_core::chain::ChainContext { graph: graph.clone(), provider_ports: provider_ports.clone() }) } else { None };
-    let gen_ctx = hapfq_core::chain::GenCtx { rulesets: &resolved_rs, chain: chain_ctx.as_ref() };
+    let gen_ctx = hapfq_core::chain::GenCtx { rulesets: &resolved_rs, chain: chain_ctx.as_ref(), process_rules: &proc_rules };
     let gen_nodes: Vec<Node> = graph.main().nodes.clone();
     let node = gen_nodes[0].clone();
     if let Err(e) = start_juicity_clients(app, &juicity_pairs).await {
         // 旧 juicity 组已被停掉：旧核心若继续跑，链式出口是黑洞而 UI 显示运行中。
         // 停旧核心走 fail-stop，start_core 外层回滚系统代理，看门狗按崩溃语义恢复
-        if let Some(mut old) = app.core.lock().await.take() {
+        let taken_old = app.core.lock().await.take();
+        if let Some(mut old) = taken_old {
             old.stop().await;
         }
         return Err(e);
@@ -5795,7 +5975,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     if let Some(cc) = &chain_ctx {
         if let Err(e) = start_chain_providers(app, cc, &setting).await {
             stop_chain_providers(app).await;
-            if let Some(mut old) = app.core.lock().await.take() {
+            let taken_old = app.core.lock().await.take();
+        if let Some(mut old) = taken_old {
                 old.stop().await;
             }
             return Err(e);
@@ -5836,7 +6017,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             // 起不来（切节点/重启核心必现）。停不掉则 fail-stop 报错，
             // 不双核心抢端口。start_core_inner 持 core_op_lock，停核
             // 只能内联（stop_core 会重入死锁）。
-            if let Some(mut old) = app.core.lock().await.take() {
+            let taken_old = app.core.lock().await.take();
+        if let Some(mut old) = taken_old {
                 if !stop_taken_core_confirmed(&mut old).await {
                     return Err("旧核心进程未能停止，TUN 启动中止（防双核心抢端口）；请稍后重试或重启守护".into());
                 }
@@ -5909,7 +6091,8 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
     };
     // 先停旧核再起新核：否则新核 bind SOCKS 口失败，而等待循环连上旧核误报成功，旧核成孤儿占着端口。
     // 3.0.5 M11：停后确认进程退出（2 秒），停不掉 fail-stop，不双核心抢端口
-    if let Some(mut old) = app.core.lock().await.take() {
+    let taken_old = app.core.lock().await.take();
+        if let Some(mut old) = taken_old {
         if !stop_taken_core_confirmed(&mut old).await {
             return Err("旧核心进程未能停止，启动中止（防双核心抢端口）；请稍后重试或重启守护".into());
         }
@@ -5951,7 +6134,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
         // TUN 失败不拖垮核心启动（socks 照常可用），失败原因已记入重试状态、看门狗退避重试。
         // 快照来源用图内全部原节点：链式时含两跳服务器（防回环不能漏前置跳）
         let snapshot_candidates: Vec<(String, Node)> = snapshot_nodes.iter().map(|n| (String::new(), n.clone())).collect();
-        let _ = start_tun_chain(app, &TunChainCtx { candidates: &snapshot_candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group: auto, obs_cap_secs: 60, rulesets: &resolved_rs }).await;
+        let _ = start_tun_chain(app, &TunChainCtx { candidates: &snapshot_candidates, setting: &setting, ports: &ports, rules: &rules, ext_outbounds: &ext_outbounds, auto_group: auto, obs_cap_secs: 60, rulesets: &resolved_rs, process_rules: &proc_rules }).await;
     }
     log(app, format!("core started: {} via {} (socks {})", node_name, core_path.display(), ports.socks5)).await;
     Ok(())
@@ -6131,7 +6314,8 @@ async fn stop_core_locked(app: &Shared, clear_tun_pref: bool) {
         // 用户停核心清偏好：重试状态一并清，看门狗不再擅自重开 TUN
         tun_retry_reset(app).await;
     }
-    if let Some(mut c) = app.core.lock().await.take() {
+    let taken_c = app.core.lock().await.take();
+        if let Some(mut c) = taken_c {
         c.stop().await;
     }
     stop_juicity_clients(app).await;
@@ -6620,8 +6804,8 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
                         Some(dloc) => match build_temp_chain(&app2, &dloc, &setting2).await {
                             Ok(setup) => {
                                 let xray_p = find_xray(&setting2);
-                                let singbox_p = ensure_singbox(&app2).await.ok();
-                                let juicity_p = ensure_juicity(&app2).await.ok();
+                                let singbox_p = match ensure_singbox(&app2).await { Ok(p) => Some(p), Err(e) => { log(&app2, format!("warning: sing-box 未就绪，真测速链式临时核心可能拉不起：{e}")).await; None } };
+                                let juicity_p = match ensure_juicity(&app2).await { Ok(p) => Some(p), Err(e) => { log(&app2, format!("warning: juicity-client 未就绪，真测速链式临时核心可能拉不起：{e}")).await; None } };
                                 let cores = hapfq_core::speedtest::ChainTempCores { xray: xray_p.as_deref(), singbox: singbox_p.as_deref(), juicity: juicity_p.as_deref() };
                                 match hapfq_core::speedtest::start_temp_socks_chain(&setup.ctx, &setting2, &cores, &setup.juicity_pairs).await {
                                     Ok(ts) => {
@@ -6691,7 +6875,7 @@ async fn get_latency(AxState(app): AxState<Shared>, Query(q): Query<LatencyQuery
 async fn get_settings(AxState(app): AxState<Shared>) -> Response {
     ok(serde_json::to_value(&app.state.lock().await.setting).unwrap())
 }
-async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>) -> Response {
+async fn put_settings(AxState(app): AxState<Shared>, headers: axum::http::HeaderMap, Json(mut s): Json<Setting>) -> Response {
     if let Some(r) = installing_gate(&app).await {
         return r;
     }
@@ -6717,14 +6901,16 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
         Ok(mirror) => s.github_mirror = mirror,
         Err(e) => return fail(e),
     }
-    // 仅界面类开关变化不重启核心（2.6.0 托盘开关，与核心配置
-    // 无关，保存后托盘轮询即跟随）
+    // 仅界面类开关变化不重启核心（2.6.0 托盘开关；3.0.0-rc.1 页面
+    // 打开方式同属界面类，与核心配置无关，保存后托盘轮询即跟随）
     let (tray_only, gateway_dns_changed) = {
         let st = app.state.lock().await;
         let mut old = st.setting.clone();
         let mut new = s.clone();
         old.tray_enabled = false;
         new.tray_enabled = false;
+        old.page_open_mode = String::new();
+        new.page_open_mode = String::new();
         // 3.0.5：网关 DNS 上游只影响网关 DNS 中继、登录有效期只
         // 影响鉴权，都不进核心配置——同属不重启核心的变更
         let gw_changed = old.gateway_dns_upstream != new.gateway_dns_upstream;
@@ -6737,6 +6923,35 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
         new.download_route_mode = String::new();
         (old == new, gw_changed)
     };
+    // 打开方式切换的窗口显隐动作（3.0.0-rc.4，判定见
+    // hapfq_core::tray::window_visibility_action）：切到浏览器
+    // 隐藏应用窗口（在应用窗口里保存的再开浏览器标签落过去），
+    // 切回应用窗口显示窗口。保存来源由页面凭 window.ipc 带
+    // X-HapFQ-Surface 头标识（浏览器页面无此头）
+    let from_window = headers.get("x-hapfq-surface").and_then(|v| v.to_str().ok()) == Some("window");
+    let (old_mode, new_mode) = {
+        let st = app.state.lock().await;
+        (
+            hapfq_core::tray::normalized_page_open_mode(&st.setting.page_open_mode).to_string(),
+            hapfq_core::tray::normalized_page_open_mode(&s.page_open_mode).to_string(),
+        )
+    };
+    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
+        hapfq_core::tray::WindowPresence::Visible
+    } else {
+        hapfq_core::tray::WindowPresence::Hidden
+    };
+    let window_action = hapfq_core::tray::window_visibility_action(
+        &new_mode,
+        presence,
+        hapfq_core::tray::WindowTrigger::SettingsSaved { from_window, mode_changed: old_mode != new_mode },
+    );
+    if window_action == hapfq_core::tray::WindowAction::Show {
+        // 显示窗口要靠托盘进程：切回应用窗口模式顺带打开托盘
+        // 开关（与 post_tray_show_window 同口径），托盘起来后
+        // 轮询取走 show 待办显示窗口
+        s.tray_enabled = true;
+    }
     let mut st = app.state.lock().await;
     let old_setting = st.setting.clone();
     // 下载路线模式由 /api/net/route-mode 独立维护：设置页保存不带此
@@ -6749,6 +6964,35 @@ async fn put_settings(AxState(app): AxState<Shared>, Json(mut s): Json<Setting>)
         return fail(format!("设置保存失败：{e}"));
     }
     drop(st);
+    // 窗口显隐动作落待办（保存成功后执行，托盘下轮轮询取走）：
+    // 浏览器模式一律置隐藏待办确保窗口收起（显隐证据同步写
+    // 不可见、清恢复待办，更新接管不得在浏览器模式复活窗口）；
+    // 切回窗口模式置 show 待办并清隐藏类待办（最新意图优先）
+    match window_action {
+        hapfq_core::tray::WindowAction::HideAndOpenBrowser => {
+            pend_window_hide(&app, true);
+            log(&app, "打开方式已切到浏览器：应用窗口将隐藏并打开浏览器页面".into()).await;
+        }
+        hapfq_core::tray::WindowAction::HideOnly => {
+            pend_window_hide(&app, false);
+            log(&app, "打开方式为浏览器：应用窗口将隐藏".into()).await;
+        }
+        hapfq_core::tray::WindowAction::Show => {
+            app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.window_req_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
+            app.show_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+            log(&app, "打开方式已切回应用窗口：应用窗口将显示".into()).await;
+        }
+        _ => {
+            if new_mode == "browser" {
+                // 判定为无动作但模式是浏览器（如窗口证据为隐藏
+                // 而托盘侧窗口其实开着）：仍置隐藏待办兜底确保
+                // 收起，托盘对已隐藏窗口隐藏是安全空转
+                pend_window_hide(&app, false);
+            }
+        }
+    }
     // 保存即生效：核心运行中则重启。start_core_inner 每次都重新克隆 setting 并重建
     // xray/sing-box/TUN 配置，故新字段（logLevel/mux/portSharing/tunExcludeProcesses 等）一并覆盖
     log(&app, "设置已保存".into()).await;
@@ -6850,13 +7094,19 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
                 }
             }
             let restored = start_core(&app).await;
-            if sys_on
-                && restored.is_ok() {
-                    let mode = if sys_mode == "rule" { "rule" } else { "global" };
-                    let _ = set_system_proxy(true, mode, &old).await;
+            let mut note = String::new();
+            if sys_on && restored.is_ok() {
+                let mode = if sys_mode == "rule" { "rule" } else { "global" };
+                if let Err(e2) = set_system_proxy(true, mode, &old).await {
+                    log(&app, format!("warning: 端口回滚后系统代理重写失败: {e2}")).await;
+                    note = format!("但系统代理重写失败（{e2}），请在页面重新开关系统代理。");
                 }
-                // 恢复失败时 start_core 已回滚关系统代理，不再指向死端口
-            return fail(format!("新端口启动核心失败（{e}），已恢复原端口（socks {} http {} 规则 {}）。", old.socks5, old.http, old.http_with_pac));
+            }
+            if let Err(e2) = &restored {
+                note = format!("但核心恢复启动也失败（{e2}），请手动重启核心。");
+            }
+            // 恢复失败时 start_core 已回滚关系统代理，不再指向死端口
+            return fail(format!("新端口启动核心失败（{e}），已恢复原端口（socks {} http {} 规则 {}）。{note}", old.socks5, old.http, old.http_with_pac));
         }
     }
     if sys_on && !defer_core_restart {
@@ -6889,15 +7139,16 @@ async fn put_ports(AxState(app): AxState<Shared>, Json(p): Json<Ports>) -> Respo
     get_ports(AxState(app)).await
 }
 async fn get_rules(AxState(app): AxState<Shared>) -> Response {
-    let (rules, mode) = {
+    let (rules, mode, proc_rules) = {
         let st = app.state.lock().await;
-        (st.rules_text.clone(), st.setting.pac_mode.clone())
+        (st.rules_text.clone(), st.setting.pac_mode.clone(), st.process_rules.clone().unwrap_or_default())
     };
     let gfw = read_meta("gfwlist-meta.json");
     let geo = read_meta("geo-meta.json");
     ok(json!({
         "rules": rules,
         "mode": mode,
+        "processRules": proc_rules,
         "gfwlistUpdatedAt": gfw.get("updatedAt").cloned().unwrap_or(json!(0)),
         "gfwlistDomainCount": gfw.get("domainCount").cloned().unwrap_or(json!(0)),
         "geoUpdatedAt": geo.get("updatedAt").cloned().unwrap_or(json!(0)),
@@ -6917,6 +7168,14 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
             return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": first, "errors": errors}))).into_response();
         }
     };
+    // 3.0.32：进程规则独立存储，文本里再写 process: 行明确拒绝并指引到
+    // 进程规则卡（单数据源；老文本粘贴进来不会静默失效或双份）
+    let proc_lines = hapfq_core::rules::process_rule_lines(&b.rules);
+    if !proc_lines.is_empty() {
+        let errors: Vec<String> = proc_lines.iter().map(|n| format!("第 {n} 行：进程规则已独立存储（所有分流模式生效），请在下方「进程规则」卡里添加，不要写进规则文本")).collect();
+        let first = errors.first().cloned().unwrap_or_default();
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": first, "errors": errors}))).into_response();
+    }
     // geosite 类别可用性警告（3.0.5 M18）：类别不在内置表或规则
     // 文件缺失时该规则不生效，保存时明说，不静默失效
     let mut warnings: Vec<String> = Vec::new();
@@ -6962,15 +7221,16 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
         warnings.push(format!("规则已保存，但核心重启失败：{e}"));
     }
     // 响应带 warning（与 get_rules 同形 + warning 字段）
-    let (rules, mode) = {
+    let (rules, mode, proc_rules) = {
         let st = app.state.lock().await;
-        (st.rules_text.clone(), st.setting.pac_mode.clone())
+        (st.rules_text.clone(), st.setting.pac_mode.clone(), st.process_rules.clone().unwrap_or_default())
     };
     let gfw = read_meta("gfwlist-meta.json");
     let geo = read_meta("geo-meta.json");
     let mut v = json!({
         "rules": rules,
         "mode": mode,
+        "processRules": proc_rules,
         "gfwlistUpdatedAt": gfw.get("updatedAt").cloned().unwrap_or(json!(0)),
         "gfwlistDomainCount": gfw.get("domainCount").cloned().unwrap_or(json!(0)),
         "geoUpdatedAt": geo.get("updatedAt").cloned().unwrap_or(json!(0)),
@@ -6978,6 +7238,55 @@ async fn put_rules(AxState(app): AxState<Shared>, Json(b): Json<RulesBody>) -> R
     if !warnings.is_empty() {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("warning".into(), json!(warnings.join("；")));
+        }
+    }
+    ok(v)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessRulesBody {
+    process_rules: Vec<hapfq_core::rules::ProcessRule>,
+}
+
+/// 整表替换独立进程规则（3.0.32）：不触碰分流模式与规则文本，
+/// 在白名单等预设模式下添加进程规则不再被静默切成自定义。
+async fn put_process_rules(AxState(app): AxState<Shared>, Json(b): Json<ProcessRulesBody>) -> Response {
+    let (ext_names, exclude) = {
+        let st = app.state.lock().await;
+        let ext = ext_outbounds_merged(&st.rules_text, &st.custom_rules_text).unwrap_or_default();
+        (ext.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), st.setting.tun_exclude_processes.clone())
+    };
+    if let Err(e) = hapfq_core::rules::validate_process_rules(&b.process_rules, &ext_names) {
+        return fail(e);
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let excluded: Vec<String> = exclude.split(',').map(|s| hapfq_core::rules::normalize_process_name(s.trim())).filter(|s| !s.is_empty()).collect();
+    for p in &b.process_rules {
+        let key = hapfq_core::rules::normalize_process_name(&p.name);
+        if excluded.contains(&key) || matches!(key.as_str(), "xray" | "sing-box" | "hapfq-sing-box" | "juicity-client") {
+            warnings.push(format!("进程 {} 在 TUN 防回环排除名单内，排除优先，此规则不生效", p.name));
+        }
+    }
+    let old = {
+        let mut st = app.state.lock().await;
+        let old = st.process_rules.clone();
+        st.process_rules = Some(b.process_rules.clone());
+        if let Err(e) = save_state(&st) {
+            st.process_rules = old;
+            return fail(format!("进程规则保存失败：{e}"));
+        }
+        old
+    };
+    let _ = old;
+    log(&app, format!("进程规则已保存（{} 条，所有分流模式生效）", b.process_rules.len())).await;
+    if let Err(e) = restart_if_running(&app).await {
+        warnings.push(format!("进程规则已保存，但核心重启失败：{e}"));
+    }
+    let mut v = json!({"processRules": b.process_rules});
+    if !warnings.is_empty() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("warning".into(), json!(warnings.join("；")));
         }
     }
     ok(v)
@@ -7262,8 +7571,11 @@ async fn put_node_dialer(AxState(app): AxState<Shared>, Json(b): Json<DialerBody
         hapfq_core::chain::chain_display_from_state(&st, &key)
     };
     log(&app, format!("前置节点已更新: {locator} -> {}", if dialer_ref.is_empty() { "（无）".into() } else { label.clone() })).await;
-    let _ = restart_if_running(&app).await;
-    ok(json!({"locator": locator, "dialer": dialer_ref, "chain": label}))
+    let mut v = json!({"locator": locator, "dialer": dialer_ref, "chain": label});
+    if let Err(e) = restart_if_running(&app).await {
+        if let Some(o) = v.as_object_mut() { o.insert("warning".into(), json!(format!("前置已保存，但核心重启失败（运行中核心仍是旧链路）：{e}"))); }
+    }
+    ok(v)
 }
 
 // ---------- 分流预设 / GFWList / Geo 与核心更新（1.2.0）----------
@@ -8113,7 +8425,7 @@ async fn put_rules_preset(AxState(app): AxState<Shared>, Json(b): Json<PresetBod
                     save_state(&st).err()
                 };
                 log(&app, format!("分流模式切换为 gfwlist（用缓存域名清单 {} 个）", domains.len())).await;
-                let mut v = json!({"rules": text, "mode": "gfwlist"});
+                let mut v = json!({"rules": text, "mode": "gfwlist", "processRules": app.state.lock().await.process_rules.clone().unwrap_or_default()});
                 let mut warns: Vec<String> = Vec::new();
                 if let Some(e) = save_err {
                     warns.push(format!("模式已切换，但保存失败（重启后可能回退）：{e}"));
@@ -8141,7 +8453,7 @@ async fn put_rules_preset(AxState(app): AxState<Shared>, Json(b): Json<PresetBod
         }
     };
     log(&app, format!("分流模式切换为 {}", b.mode)).await;
-    let mut v = json!({"rules": text, "mode": b.mode});
+    let mut v = json!({"rules": text, "mode": b.mode, "processRules": app.state.lock().await.process_rules.clone().unwrap_or_default()});
     let mut warns: Vec<String> = Vec::new();
     if let Some(e) = save_err {
         warns.push(format!("模式已切换，但保存失败（重启后可能回退）：{e}"));
@@ -8170,7 +8482,7 @@ async fn post_rules_reset_default(AxState(app): AxState<Shared>) -> Response {
         }
     };
     log(&app, format!("分流规则已重置为 {mode} 默认预设")).await;
-    let mut v = json!({"rules": text, "mode": mode});
+    let mut v = json!({"rules": text, "mode": mode, "processRules": app.state.lock().await.process_rules.clone().unwrap_or_default()});
     let mut warns: Vec<String> = Vec::new();
     if let Some(e) = save_err {
         warns.push(format!("规则已重置，但保存失败（重启后可能回退）：{e}"));
@@ -8317,7 +8629,9 @@ async fn update_gfwlist(app: &Shared, apply: bool) -> Result<(usize, usize, usiz
     }));
     log(app, format!("GFWList 已更新：{n} 个域名（跳过白名单 {}、其他 {}{}{}）", parsed.skipped_whitelist, parsed.skipped_other, if parsed.truncated > 0 { format!("、超上限截断 {}", parsed.truncated) } else { String::new() }, if applied { "" } else { "；仅刷新缓存，未切换分流模式" })).await;
     if applied {
-        let _ = restart_if_running(app).await;
+        if let Err(e) = restart_if_running(app).await {
+            log(app, format!("warning: GFWList 已应用，但核心重启失败（运行中核心仍是旧规则）：{e}")).await;
+        }
     }
     Ok((n, parsed.skipped_whitelist, parsed.skipped_other, applied))
 }
@@ -11223,8 +11537,15 @@ fn tun_display_state_name(state: TunDisplayState) -> &'static str {
 /// 风暴反复起停 TUN 抖动全机路由（手动启动核心重置计数）。
 async fn handle_core_death(app: &Shared, what: &str) {
     stop_juicity_clients(app).await;
-    let _ = helper_call(helper::stop).await;
-    *app.tun_native.lock().await = false;
+    // 3.0.32：stop 失败明示且不假报已停（tun_native 保留，看门狗残留
+    // TUN 分支还能继续清理），不静默留残留 TUN 双重接管
+    match helper_call(helper::stop).await {
+        Some(Ok(())) | None => *app.tun_native.lock().await = false,
+        Some(Err(e)) => {
+            log(app, format!("warning: 核心死亡处置时 TUN 停止失败：{e}")).await;
+            set_core_notice(app, "TUN 停止失败：辅助服务未确认停止，请到 TUN 卡检查状态", "error").await;
+        }
+    }
     app.gateway.lock().await.active = false;
     let (deaths, tripped) = {
         let mut cc = app.core_crash.lock().await;
@@ -11340,7 +11661,8 @@ async fn core_watchdog_loop(app: Shared) {
                 !js.is_empty() && js.iter_mut().any(|p| !p.running())
             };
             if juicity_dead && (core_present || *app.tun_native.lock().await) {
-                if let Some(mut c) = app.core.lock().await.take() {
+                let taken_c = app.core.lock().await.take();
+        if let Some(mut c) = taken_c {
                     c.stop().await;
                 }
                 handle_core_death(&app, "juicity 链式客户端").await;
@@ -11352,7 +11674,8 @@ async fn core_watchdog_loop(app: Shared) {
                 !ps.is_empty() && ps.iter_mut().any(|(_, c)| matches!(c.try_wait(), Ok(Some(_))))
             };
             if provider_dead && (core_present || *app.tun_native.lock().await) {
-                if let Some(mut c) = app.core.lock().await.take() {
+                let taken_c = app.core.lock().await.take();
+        if let Some(mut c) = taken_c {
                     c.stop().await;
                 }
                 handle_core_death(&app, "链式 provider 核心").await;
@@ -11383,7 +11706,8 @@ async fn core_watchdog_loop(app: Shared) {
                     log(&app, format!("核心假死探测：socks 端口 {socks_port} 第 {socks_fail_streak} 次连不上")).await;
                     if socks_fail_streak >= 3 {
                         socks_fail_streak = 0;
-                        if let Some(mut c) = app.core.lock().await.take() {
+                        let taken_c = app.core.lock().await.take();
+        if let Some(mut c) = taken_c {
                             c.stop().await;
                         }
                         handle_core_death(&app, "核心进程（假死）").await;
@@ -12736,7 +13060,7 @@ async fn install_helper(app: &Shared) -> Result<(), String> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_install_script_win(exe: &std::path::Path, singbox: &std::path::Path, wintun: &std::path::Path) -> String {
     format!(
-        "$ErrorActionPreference='Stop'\r\n         try {{ Start-Transcript -Path (Join-Path $env:TEMP 'hapfq-tun-install.log') -Force | Out-Null }} catch {{}}\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         icacls $dir /grant 'Users:(OI)(CI)M' | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"icacls failed: $LASTEXITCODE\" }}\r\n         foreach ($bin in @('hapfq-sing-box.exe','wintun.dll')) {{\r\n           icacls (Join-Path $dir $bin) /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' /grant 'Users:RX' | Out-Null\r\n           if ($LASTEXITCODE -ne 0) {{ throw \"icacls $bin failed: $LASTEXITCODE\" }}\r\n         }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         schtasks /Create /TN HapFQTun /XML (Join-Path $dir 'task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks create failed: $LASTEXITCODE\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         schtasks /Create /TN HapFQUpdate /XML (Join-Path $dir 'update-task.xml') /F | Out-Null\r\n         if ($LASTEXITCODE -ne 0) {{ throw \"schtasks update task create failed: $LASTEXITCODE\" }}\r\n         try {{\r\n           $owner = $null\r\n           $exp = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" | Select-Object -First 1\r\n           if ($exp) {{ $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; if ($o.User) {{ $owner = if ($o.Domain) {{ \"$($o.Domain)\\$($o.User)\" }} else {{ $o.User }} }} }}\r\n           if ($owner) {{\r\n             $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\\wscript.exe'))\r\n             $vEsc = [System.Security.SecurityElement]::Escape((Join-Path '{workdir}' 'run-hidden.vbs'))\r\n             $uEsc = [System.Security.SecurityElement]::Escape($owner)\r\n             $lxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$wEsc</Command><Arguments>`\"$vEsc`\"</Arguments></Exec></Actions>`r`n</Task>\"\r\n             Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode\r\n             schtasks /Create /TN HapFQLaunch /XML (Join-Path $dir 'launch-task.xml') /F | Out-Null\r\n           }}\r\n         }} catch {{ Write-Warning \"HapFQLaunch setup failed: $_\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
+        "$ErrorActionPreference='Stop'\r\n         try {{ Start-Transcript -Path (Join-Path $env:TEMP 'hapfq-tun-install.log') -Force | Out-Null }} catch {{}}\r\n         function Invoke-NativeTimeout {{ param([string]$File,[string[]]$Arguments,[int]$TimeoutSec=30) $outFile=Join-Path $env:TEMP ('hapfq-native-'+[guid]::NewGuid().ToString('N')+'.log'); try {{ $p=Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError \"$outFile.err\"; $null=$p.Handle; if(-not $p.WaitForExit($TimeoutSec*1000)){{ try{{$p.Kill()}}catch{{}}; throw \"$File timed out after ${{TimeoutSec}}s\" }}; $p.WaitForExit(); foreach($f in @($outFile,\"$outFile.err\")){{ if(Test-Path $f){{ Get-Content $f -ErrorAction SilentlyContinue | ForEach-Object {{ Write-Host $_ }} }} }}; return $p.ExitCode }} finally {{ Remove-Item $outFile,\"$outFile.err\" -Force -ErrorAction SilentlyContinue }} }}\r\n         $dir = Join-Path $env:ProgramData 'HapFQ'\r\n         New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n         Copy-Item '{singbox}' (Join-Path $dir 'hapfq-sing-box.exe') -Force\r\n         Copy-Item '{wintun}' (Join-Path $dir 'wintun.dll') -Force\r\n         $code = Invoke-NativeTimeout 'icacls.exe' @('\"'+$dir+'\"','/grant','Users:(OI)(CI)M') 30\r\n         if ($code -ne 0) {{ throw \"icacls failed: $code\" }}\r\n         foreach ($bin in @('hapfq-sing-box.exe','wintun.dll')) {{\r\n           $code = Invoke-NativeTimeout 'icacls.exe' @('\"'+(Join-Path $dir $bin)+'\"','/inheritance:r','/grant','SYSTEM:F','/grant','Administrators:F','/grant','Users:RX') 30\r\n           if ($code -ne 0) {{ throw \"icacls $bin failed: $code\" }}\r\n         }}\r\n         $exeEsc = [System.Security.SecurityElement]::Escape('{exe}')\r\n         $workEsc = [System.Security.SecurityElement]::Escape('{workdir}')\r\n         $xml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ TUN helper</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>tun-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'task.xml') -Value $xml -Encoding Unicode\r\n         $code = Invoke-NativeTimeout 'schtasks.exe' @('/Create','/TN','HapFQTun','/XML','\"'+(Join-Path $dir 'task.xml')+'\"','/F') 30\r\n         if ($code -ne 0) {{ throw \"schtasks create failed: $code\" }}\r\n         $uxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ self update</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT2H</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$exeEsc</Command><Arguments>update-run</Arguments><WorkingDirectory>$workEsc</WorkingDirectory></Exec></Actions>`r`n</Task>\"\r\n         Set-Content -Path (Join-Path $dir 'update-task.xml') -Value $uxml -Encoding Unicode\r\n         $code = Invoke-NativeTimeout 'schtasks.exe' @('/Create','/TN','HapFQUpdate','/XML','\"'+(Join-Path $dir 'update-task.xml')+'\"','/F') 30\r\n         if ($code -ne 0) {{ throw \"schtasks update task create failed: $code\" }}\r\n         try {{\r\n           $owner = $null\r\n           $exp = Get-CimInstance Win32_Process -Filter \"Name='explorer.exe'\" -OperationTimeoutSec 15 | Select-Object -First 1\r\n           if ($exp) {{ $o = Invoke-CimMethod -InputObject $exp -MethodName GetOwner; if ($o.User) {{ $owner = if ($o.Domain) {{ \"$($o.Domain)\\$($o.User)\" }} else {{ $o.User }} }} }}\r\n           if ($owner) {{\r\n             $wEsc = [System.Security.SecurityElement]::Escape((Join-Path $env:SystemRoot 'System32\\wscript.exe'))\r\n             $vEsc = [System.Security.SecurityElement]::Escape((Join-Path '{workdir}' 'run-hidden.vbs'))\r\n             $uEsc = [System.Security.SecurityElement]::Escape($owner)\r\n             $lxml = \"<?xml version=`\"1.0`\" encoding=`\"UTF-16`\"?>`r`n<Task version=`\"1.2`\" xmlns=`\"http://schemas.microsoft.com/windows/2004/02/mit/task`\">`r`n<RegistrationInfo><Description>HapFQ daemon launch in user session</Description><SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor></RegistrationInfo>`r`n<Triggers><TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>`r`n<Principals><Principal id=`\"Author`\"><UserId>$uEsc</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`r`n<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT1M</ExecutionTimeLimit><Priority>7</Priority></Settings>`r`n<Actions Context=`\"Author`\"><Exec><Command>$wEsc</Command><Arguments>`\"$vEsc`\"</Arguments></Exec></Actions>`r`n</Task>\"\r\n             Set-Content -Path (Join-Path $dir 'launch-task.xml') -Value $lxml -Encoding Unicode\r\n             Invoke-NativeTimeout 'schtasks.exe' @('/Create','/TN','HapFQLaunch','/XML','\"'+(Join-Path $dir 'launch-task.xml')+'\"','/F') 30 | Out-Null\r\n           }}\r\n         }} catch {{ Write-Warning \"HapFQLaunch setup failed: $_\" }}\r\n         Set-Content -Path (Join-Path $dir 'update-task.txt') -Value '{version}' -Encoding ASCII\r\n         Set-Content -Path (Join-Path $dir 'helper-version.txt') -Value '{version}' -Encoding ASCII\r\n         Write-Output 'INSTALL_OK'\r\n",
         exe = exe.display(),
         workdir = exe.parent().map(|p| p.display().to_string()).unwrap_or_default(),
         singbox = singbox.display(),
@@ -13352,11 +13676,14 @@ async fn apply_system_proxy_inner(app: &Shared, on: bool, mode: &str) -> Result<
         Ok(()) => {
             // set 期间核心被停：立即回滚关代理，不留指向死端口的黑洞
             if on && !core_running(app).await {
-                let _ = set_system_proxy(false, mode, &ports).await;
+                let rolled = set_system_proxy(false, mode, &ports).await;
                 let mut st = app.state.lock().await;
                 st.sys_proxy_on = false;
                 let _ = save_state(&st);
-                return Err("开启期间核心已停止，系统代理已回滚关闭".into());
+                return Err(match rolled {
+                    Ok(()) => "开启期间核心已停止，系统代理已回滚关闭".into(),
+                    Err(e) => format!("开启期间核心已停止，系统代理回滚关闭失败（{e}），请在系统设置里手动关闭代理"),
+                });
             }
             {
                 let mut st = app.state.lock().await;
@@ -13502,7 +13829,8 @@ async fn spawn_tray(app: &Shared) -> std::io::Result<tokio::process::Child> {
 }
 
 async fn kill_tray(app: &Shared) {
-    if let Some(mut child) = app.tray_child.lock().await.take() {
+    let taken_child = app.tray_child.lock().await.take();
+        if let Some(mut child) = taken_child {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -13684,8 +14012,9 @@ async fn tray_status_value(app: &Shared) -> Value {
         }
     };
     let exit = {
-        let st = app.state.lock().await;
-        tray_exit_info(app, &st, running).await
+        // 快照出锁再算出口（3.0.32）：托盘 2 秒轮询不与页面请求互堵
+        let snapshot = app.state.lock().await.clone();
+        tray_exit_info(app, &snapshot, running).await
     };
     let (up_rate, down_rate) = {
         let t = app.traffic.lock().await;
@@ -13718,7 +14047,9 @@ async fn tray_status_value(app: &Shared) -> Value {
         // 待办只由 GET /api/tray/status 取走（见 get_tray_status），
         // 动作接口返回的快照不消费待办
         show_window: false,
+        open_mode: hapfq_core::tray::normalized_page_open_mode(&app.state.lock().await.setting.page_open_mode).to_string(),
         hide_window: false,
+        open_browser: false,
         restore_window: false,
     };
     serde_json::to_value(&status).unwrap_or_else(|_| json!({}))
@@ -13736,9 +14067,23 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
     }
     // 接管恢复待办（3.0.0-rc.1）：无时效（托盘启动时机不定），
     // 取走即显示；与 show 待办同轮只显示一次（托盘侧 show 幂等）。
+    // 交付按当前打开方式判定（rc.4，判定见 RestorePending）：
+    // 浏览器模式下恢复待办只交付隐藏（接管不得复活应用窗口、
+    // 也不无故开浏览器标签），切回应用模式后恢复照常显示
     let restore = app.restore_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
     let hide = app.hide_window_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
-    let mut restore_show = restore;
+    let open_browser = app.open_browser_pending.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let open_mode = v.get("openMode").and_then(|x| x.as_str()).unwrap_or("window").to_string();
+    let presence = if app.window_visible.load(std::sync::atomic::Ordering::SeqCst) {
+        hapfq_core::tray::WindowPresence::Visible
+    } else {
+        hapfq_core::tray::WindowPresence::Hidden
+    };
+    let mut restore_action = if restore {
+        hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending)
+    } else {
+        hapfq_core::tray::WindowAction::None
+    };
     // 3.0.5 UI#5：恢复待办重投——待办被取走后 10 秒内托盘没 ack、
     // 窗口也没可见（托盘取走待办后恰好崩溃/重拉），最多重投 2 次
     {
@@ -13747,28 +14092,36 @@ async fn get_tray_status(AxState(app): AxState<Shared>) -> Response {
         if app.window_visible.load(SeqCst) {
             app.restore_sent_at_ms.store(0, SeqCst);
             app.restore_redeliveries.store(0, SeqCst);
-        } else if restore_show {
+        } else if restore_action == hapfq_core::tray::WindowAction::Show {
             app.restore_sent_at_ms.store(now_ms(), SeqCst);
         } else if sent_at > 0 {
             let acked = app.window_ack_at.load(SeqCst) >= sent_at;
             let redeliveries = app.restore_redeliveries.load(SeqCst);
             if hapfq_core::tray::restore_redelivery_due(sent_at, now_ms(), acked, redeliveries) {
-                restore_show = true;
-                app.restore_redeliveries.store(redeliveries + 1, SeqCst);
-                app.restore_sent_at_ms.store(now_ms(), SeqCst);
-                log(&app, format!("接管恢复：窗口未确认显示，重投恢复待办（第 {} 次）", redeliveries + 1)).await;
+                let action = hapfq_core::tray::window_visibility_action(&open_mode, presence, hapfq_core::tray::WindowTrigger::RestorePending);
+                if action == hapfq_core::tray::WindowAction::Show {
+                    restore_action = action;
+                    app.restore_redeliveries.store(redeliveries + 1, SeqCst);
+                    app.restore_sent_at_ms.store(now_ms(), SeqCst);
+                    log(&app, format!("接管恢复：窗口未确认显示，重投恢复待办（第 {} 次）", redeliveries + 1)).await;
+                } else {
+                    app.restore_sent_at_ms.store(0, SeqCst);
+                }
             }
         }
     }
-    if restore_show {
+    if restore_action == hapfq_core::tray::WindowAction::Show {
         log(&app, "接管恢复：重新显示应用窗口".into()).await;
+    } else if restore {
+        log(&app, "接管恢复：打开方式为浏览器，应用窗口保持隐藏".into()).await;
     }
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("showWindow".into(), json!(fresh || restore_show));
-        obj.insert("hideWindow".into(), json!(hide));
+        obj.insert("showWindow".into(), json!(fresh || restore_action == hapfq_core::tray::WindowAction::Show));
+        obj.insert("hideWindow".into(), json!(hide || restore_action == hapfq_core::tray::WindowAction::HideOnly));
+        obj.insert("openBrowser".into(), json!(open_browser));
         // 本轮显示来自接管恢复时标 restoreWindow（3.0.1）：托盘
         // 带前日志来源据此标 restore，与桌面入口/.app 的 app 区分
-        obj.insert("restoreWindow".into(), json!(restore_show));
+        obj.insert("restoreWindow".into(), json!(restore_action == hapfq_core::tray::WindowAction::Show));
     }
     ok(v)
 }
@@ -13789,23 +14142,23 @@ async fn post_tray_show_window(AxState(app): AxState<Shared>) -> Response {
     ok(json!({"requestedAt": at}))
 }
 
-/// 隐藏应用窗口请求（3.0.0-rc.4）：桌面入口等窗口确认超时
-/// 回退浏览器时置位——应用窗口不得与回退浏览器页面双开。
-/// 同时清 show 待办并回确认失败（浏览器已由桌面入口打开，
-/// 托盘不必再开），托盘下轮轮询取走隐藏待办隐藏窗口
-/// （落盘几何+上报显隐）。
+/// 隐藏应用窗口请求（3.0.0-rc.4）：桌面入口浏览器路径置位——
+/// 浏览器模式打开页面、或等窗口确认超时回退浏览器时，应用
+/// 窗口不得与浏览器页面双开。同时清 show 待办并回确认失败
+/// （浏览器已由桌面入口打开，托盘不必再开），托盘下轮轮询
+/// 取走隐藏待办隐藏窗口（落盘几何+上报显隐）。
 async fn post_tray_hide_window(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_shown.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     // 3.0.5 M22：桌面入口已回退浏览器（窗口确认超时）——置回退
     // 状态放行浏览器页面，窗口成功显示后清除；否则浏览器打开
-    // 的正是提示页，用户被锁在提示页与超时之间
+    // 的正是互斥提示页，用户被锁在提示页与超时之间
     set_window_fallback(&app, true);
     app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
     app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
-    pend_window_hide(&app);
-    log(&app, "隐藏应用窗口待办已置（桌面入口回退浏览器，浏览器页面已放行）".into()).await;
+    pend_window_hide(&app, false);
+    log(&app, "隐藏应用窗口待办已置（桌面入口浏览器路径，浏览器页面已放行）".into()).await;
     ok(json!({"hidePending": true}))
 }
 
@@ -13826,7 +14179,7 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
     app.window_ack_shown.store(b.shown, std::sync::atomic::Ordering::SeqCst);
     app.window_ack_at.store(now_ms(), std::sync::atomic::Ordering::SeqCst);
     if b.shown {
-        // 窗口成功显示：回退状态清除，浏览器拦截恢复；恢复待办
+        // 窗口成功显示：回退状态清除，互斥恢复（3.0.3）；恢复待办
         // 重投跟踪一并清（3.0.5 UI#5）
         set_window_fallback(&app, false);
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -13838,14 +14191,18 @@ async fn post_tray_window_ack(AxState(app): AxState<Shared>, Json(b): Json<Windo
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
         app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
         write_window_visible_meta(false);
-        if b.reason.trim() == "loading-page-browser" {
+        if b.reason.trim() == "open-mode=browser" {
+            // 浏览器模式在途待办（rc.2）：托盘已改开浏览器，不是
+            // 创建失败——只留痕，不弹失败通知
+            log(&app, "打开方式为浏览器：显示窗口待办已改开浏览器".into()).await;
+        } else if b.reason.trim() == "loading-page-browser" {
             // 3.0.5 M22：窗口加载页上用户主动选浏览器打开——置回退
             // 放行浏览器页面，只留痕不弹失败通知
             set_window_fallback(&app, true);
             log(&app, "应用窗口加载页选择浏览器打开，浏览器页面已放行".into()).await;
         } else {
             let reason = if b.reason.trim().is_empty() { "（托盘未带原因）".to_string() } else { b.reason.clone() };
-            // 回退状态置位：期间浏览器放行，窗口成功显示后清除（3.0.3）
+            // 回退状态置位：互斥期间浏览器放行，窗口成功显示后清除（3.0.3）
             set_window_fallback(&app, true);
             log(&app, format!("应用窗口创建失败，已回退浏览器：{reason}")).await;
             set_core_notice(&app, hapfq_core::tray::window_create_failure_notice(cfg!(target_os = "windows")), "err").await;
@@ -13882,11 +14239,15 @@ fn write_window_visible_meta(visible: bool) {
 
 /// 置隐藏应用窗口待办（3.0.0-rc.4）：托盘下轮状态轮询取走后
 /// 隐藏窗口（落盘几何+上报显隐）。置位同步清恢复待办并把
-/// 显隐证据写为不可见——回退浏览器期间更新接管凭证据判定，
+/// 显隐证据写为不可见——浏览器模式下更新接管凭证据判定，
 /// 证据先落对，接管窗口期内也不会把应用窗口复活；托盘实际
-/// 隐藏后再上报一次不可见刷新证据时刻。
-fn pend_window_hide(app: &Shared) {
+/// 隐藏后再上报一次不可见刷新证据时刻。open_browser=true
+/// 时托盘隐藏后另开浏览器标签（设置切换落点）。
+fn pend_window_hide(app: &Shared, open_browser: bool) {
     app.hide_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    if open_browser {
+        app.open_browser_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
     write_window_visible_meta(false);
@@ -13905,9 +14266,12 @@ fn read_window_visible_meta() -> bool {
 /// hapfq_core::tray::window_restore_should_pend；置位后托盘下轮
 /// 状态轮询取走并显示窗口。返回是否置位（供日志）。
 async fn pend_window_restore(app: &Shared, intent_window_visible: bool) -> bool {
-    let tray_enabled = app.state.lock().await.setting.tray_enabled;
+    let (tray_enabled, open_mode) = {
+        let st = app.state.lock().await;
+        (st.setting.tray_enabled, st.setting.page_open_mode.clone())
+    };
     let show_pending = app.show_window_pending.load(std::sync::atomic::Ordering::SeqCst);
-    if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, show_pending) {
+    if hapfq_core::tray::window_restore_should_pend(intent_window_visible, tray_enabled, &open_mode, show_pending) {
         app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
         // 新一轮恢复待办：重投计数清零（3.0.5 UI#5）
         app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -13928,27 +14292,37 @@ async fn get_tray_window_state(AxState(app): AxState<Shared>) -> Response {
         "windowVisible": app.window_visible.load(std::sync::atomic::Ordering::SeqCst),
         "restorePending": app.restore_window_pending.load(std::sync::atomic::Ordering::SeqCst),
         "hidePending": app.hide_window_pending.load(std::sync::atomic::Ordering::SeqCst),
+        "openBrowserPending": app.open_browser_pending.load(std::sync::atomic::Ordering::SeqCst),
     }))
 }
 
 /// 页面顶栏「托盘已关闭 · 点击恢复」入口（3.0.0-rc.1）：会话鉴权
 /// （托盘接口是 tray-token 双门，页面 token 进不去，故走独立路径）。
-/// 恢复托盘开关并顺带置显示窗口待办，托盘起来后窗口与图标
-/// 一起回来。
+/// 恢复托盘开关；打开方式为应用窗口时顺带置显示窗口待办，托盘
+/// 起来后窗口与图标一起回来；浏览器模式只恢复托盘。
 async fn post_page_restore_tray(AxState(app): AxState<Shared>) -> Response {
-    {
+    let open_mode = {
         let mut st = app.state.lock().await;
         st.setting.tray_enabled = true;
         let _ = save_state(&st);
+        st.setting.page_open_mode.clone()
+    };
+    let uses_window = hapfq_core::tray::open_entry_uses_window(&open_mode);
+    if uses_window {
+        // 无 TTL 恢复待办（rc.2）：托盘 spawn 连续失败退避可达
+        // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
+        // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
+        app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+        app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
+    } else {
+        // 浏览器模式（rc.4）：托盘回来后确保应用窗口隐藏，
+        // 不与当前浏览器页面双开（托盘关闭期间窗口本不存在，
+        // 隐藏待办是兜底确保，证据同步写不可见）
+        pend_window_hide(&app, false);
     }
-    // 无 TTL 恢复待办（rc.2）：托盘 spawn 连续失败退避可达
-    // 16–30 秒，show 待办 12 秒过期会让托盘回来但窗口不弹；
-    // restore 待办无时效、托盘首轮轮询消费，与接管恢复同路
-    app.restore_window_pending.store(true, std::sync::atomic::Ordering::SeqCst);
-    app.restore_sent_at_ms.store(0, std::sync::atomic::Ordering::SeqCst);
-    app.restore_redeliveries.store(0, std::sync::atomic::Ordering::SeqCst);
     log(&app, "托盘已重新打开（页面恢复提示请求）".into()).await;
-    ok(json!({"trayEnabled": true}))
+    ok(json!({"trayEnabled": true, "openMode": hapfq_core::tray::normalized_page_open_mode(&open_mode)}))
 }
 
 #[derive(Deserialize)]
@@ -14129,6 +14503,7 @@ async fn post_tray_restart(AxState(app): AxState<Shared>) -> Response {
 async fn post_tray_quit(AxState(app): AxState<Shared>) -> Response {
     app.show_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.hide_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.open_browser_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     // 退出托盘即关窗口：恢复待办与可见证据一并清，恢复托盘后不无故弹窗
     app.restore_window_pending.store(false, std::sync::atomic::Ordering::SeqCst);
     app.window_visible.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -14211,9 +14586,12 @@ fn router(app: Shared) -> Router {
         .route("/api/connect", post(post_connect).delete(delete_connect))
         .route("/api/core", post(post_core).delete(delete_core))
         .route("/api/latency", get(get_latency))
+        .route("/api/page-mode/browser", post(post_page_mode_browser))
+        .route("/api/page-mode/window", post(post_page_mode_window))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/ports", get(get_ports).put(put_ports))
         .route("/api/rules", get(get_rules).put(put_rules))
+        .route("/api/process-rules", axum::routing::put(put_process_rules))
         .route("/api/rulesets", get(get_rulesets).post(post_ruleset).put(put_ruleset).delete(delete_ruleset))
         .route("/api/rulesets/update", post(post_ruleset_update))
         .route("/api/processes", get(get_processes))
@@ -14376,15 +14754,11 @@ fn rescue_win() {
         }
     }
     if ver().contains("\"version\"") {
-        println!("✓ 守护已运行，正在打开应用窗口…");
-        // 页面只在应用窗口打开（3.0.32）：走 hapfq open 显示
-        // 应用窗口（创建失败时其内回退浏览器），不直开浏览器 URL
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("open");
-            hapfq_core::no_window(&mut cmd);
-            let _ = cmd.status();
-        }
+        println!("✓ 守护已运行，正在打开页面…");
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", &format!("http://127.0.0.1:{ui_port}")]);
+        hapfq_core::no_window(&mut cmd);
+        let _ = cmd.status();
     } else {
         println!("✗ 守护仍未起来：请双击 HapFQ 快捷方式，或重装安装包");
     }
@@ -14481,7 +14855,7 @@ fn rescue_unix() {
         {
             match name {
                 "pgrep" | "pkill" => format!("/usr/bin/{name}"),
-                "sudo" | "curl" | "id" => format!("/usr/bin/{name}"),
+                "sudo" | "curl" | "open" | "id" => format!("/usr/bin/{name}"),
                 "networksetup" | "scutil" | "netstat" => format!("/usr/sbin/{name}"),
                 "launchctl" => "/bin/launchctl".to_string(),
                 "route" => "/sbin/route".to_string(),
@@ -14662,27 +15036,12 @@ fn rescue_unix() {
     let v = ver();
     match parse_version_field(&v) {
         Some(version) => {
-            println!("✓ 守护已运行（v{version}），正在打开应用窗口…");
+            println!("✓ 守护已运行（v{version}），正在打开页面…");
             #[cfg(target_os = "macos")]
             {
-                // 页面只在应用窗口打开（3.0.32）：走 hapfq open
-                // 显示应用窗口（创建失败时其内回退浏览器），不直
-                // 开浏览器 URL。sudo 运行时经 launchctl asuser
-                // 回到真实用户会话（托盘/窗口属于用户会话）
-                let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "/usr/local/hapfq/hapfq".to_string());
-                let uid = String::from_utf8_lossy(&run("id", &["-u"]).stdout).trim().to_string();
-                let ok = if uid == "0" {
-                    match std::env::var("SUDO_UID") {
-                        Ok(sudo_uid) if !sudo_uid.is_empty() && sudo_uid != "0" => {
-                            run("launchctl", &["asuser", &sudo_uid, &exe, "open"]).status.success()
-                        }
-                        _ => std::process::Command::new(&exe).arg("open").status().map(|st| st.success()).unwrap_or(false),
-                    }
-                } else {
-                    std::process::Command::new(&exe).arg("open").status().map(|st| st.success()).unwrap_or(false)
-                };
-                if !ok {
-                    println!("· 应用窗口自动打开失败，请点托盘菜单「打开 HapFQ 页面」或双击「应用程序」里的 HapFQ");
+                let out = run("open", &[&format!("http://127.0.0.1:{ui_port}")]);
+                if !out.status.success() {
+                    println!("· 页面自动打开失败，请手动在浏览器打开 http://127.0.0.1:{ui_port}");
                 }
             }
         }
@@ -14849,7 +15208,21 @@ fn open_page_cmd() {
             }
         }
     }
+    // 打开方式（3.0.0-rc.1）：浏览器模式回到 2.6.x 行为——恢复托盘
+    // 后直接开浏览器，不置窗口待办（托盘菜单与恢复 pill 同判定）。
+    // rc.4：同时置隐藏窗口待办，原来开着的应用窗口由托盘隐藏
+    // （落盘几何+上报显隐），不与浏览器页面双开
     let token = std::fs::read_to_string(tray_token_path()).map(|s| s.trim().to_string()).unwrap_or_default();
+    if !hapfq_core::tray::open_entry_uses_window(&state.setting.page_open_mode) {
+        if !token.is_empty() {
+            let _ = local_http(port, "POST", "/api/tray/enable", Some(&token));
+            let _ = local_http(port, "POST", "/api/tray/hide-window", Some(&token));
+        }
+        if open_page_debounce_allows() {
+            open_browser(&format!("http://127.0.0.1:{port}/"));
+        }
+        return;
+    }
     // 显示应用窗口：置待办（接口顺带恢复托盘开关，退出托盘后点图标托盘
     // 与窗口一起回来），等托盘确认；守护仍不可达/接口失败直接回退浏览器
     let mut shown = false;
@@ -15014,6 +15387,7 @@ fn build_app(initial_state: State, local_addr: String, env_override: bool) -> Sh
     restore_redeliveries: std::sync::atomic::AtomicU32::new(0),
     tun_singbox_cache: Mutex::new(None),
     hide_window_pending: std::sync::atomic::AtomicBool::new(false),
+    open_browser_pending: std::sync::atomic::AtomicBool::new(false),
     shutting_down: std::sync::atomic::AtomicBool::new(false),
     core_update_busy: std::sync::atomic::AtomicBool::new(false),
     sub_inflight: Mutex::new(std::collections::HashSet::new()),
@@ -16297,7 +16671,7 @@ mod tests {
             std::path::Path::new(r"C:\Users\7\.hapfq\sing-box.exe"),
             std::path::Path::new(r"C:\Program Files\HapFQ\wintun.dll"),
         );
-        assert!(script.contains("schtasks /Create /TN HapFQTun /XML"), "必须用 XML 创建计划任务: {script}");
+        assert!(script.contains("'schtasks.exe' @('/Create','/TN','HapFQTun','/XML'"), "必须用 XML 创建计划任务: {script}");
         assert!(script.contains("S-1-5-18") && script.contains("HighestAvailable"), "任务须 SYSTEM 最高权限");
         assert!(script.contains("2099-01-01T00:00:00") && script.contains("PT0S"), "远期触发 + 无执行时限");
         assert!(!script.contains("/SD "), "不允许区域相关日期格式 /SD");
@@ -16311,26 +16685,29 @@ mod tests {
         let acl_at = script.find("/inheritance:r").expect("须收紧 ACL");
         assert!(acl_at > copy_at, "ACL 收紧须在复制之后");
         // 在线更新任务：同 SD 模式建 HapFQUpdate，标记在任务建好后才写
-        assert!(script.contains("schtasks /Create /TN HapFQUpdate /XML"), "须创建在线更新任务");
+        assert!(script.contains("'HapFQUpdate','/XML'"), "须创建在线更新任务");
         assert!(script.contains("update-run"), "更新任务须运行 update-run 子命令");
         assert!(script.contains("schtasks update task create failed"), "更新任务创建失败必须抛错");
-        let upd_create_at = script.find("schtasks /Create /TN HapFQUpdate").expect("须有更新任务创建");
+        let upd_create_at = script.find("'HapFQUpdate','/XML'").expect("须有更新任务创建");
         let upd_marker_at = script.find("update-task.txt").expect("须写更新任务标记");
         assert!(upd_marker_at > upd_create_at, "更新任务标记须在任务创建之后写");
         // 用户会话拉起任务：SYSTEM 身份拉起的守护数据目录错位，须经交互用户任务拉起；
         // 交互用户取 explorer.exe 属主（安装脚本可能以 SYSTEM 运行，GetCurrent 不可信）
-        assert!(script.contains("schtasks /Create /TN HapFQLaunch /XML"), "须创建用户会话拉起任务");
+        assert!(script.contains("'HapFQLaunch','/XML'"), "须创建用户会话拉起任务");
         assert!(script.contains("InteractiveToken") && script.contains("LeastPrivilege"), "拉起任务须交互用户最低权限");
         assert!(script.contains("explorer.exe"), "交互用户须取 explorer.exe 属主");
         assert!(script.contains("run-hidden.vbs"), "拉起任务须运行 run-hidden.vbs");
         assert!(script.contains("hapfq-sing-box.exe") && script.contains("wintun.dll"), "须复制 sing-box 与 wintun");
         // 安全描述符：SYSTEM 建的任务默认拒绝普通用户查询/运行，须给 Authenticated Users 读+执行
         assert!(script.contains("<SecurityDescriptor>D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)</SecurityDescriptor>"), "任务须带普通用户可运行的安全描述符");
-        // 原生命令失败不抛错：schtasks/icacls 后必须查 $LASTEXITCODE，否则建任务失败也报 INSTALL_OK
+        // 原生命令失败不抛错：schtasks/icacls 走 Invoke-NativeTimeout 并查退出码，
+        // 否则建任务失败也报 INSTALL_OK；单命令超时防卡死吃满外层 180s（3.0.32）
+        assert!(script.contains("function Invoke-NativeTimeout") && script.contains("$null=$p.Handle"), "生成脚本须带超时包装并缓存 Handle");
+        assert!(!script.contains("schtasks /Create") && !script.contains("icacls $dir"), "不许裸跑 schtasks/icacls");
         assert!(script.contains("schtasks create failed"), "schtasks 失败必须抛错");
         assert!(script.contains("icacls failed"), "icacls 失败必须抛错");
         // 版本标记必须在任务建好后才写：安装验证认标记，写早了建任务失败也会误判成功
-        let create_at = script.find("schtasks /Create").expect("须有 schtasks /Create");
+        let create_at = script.find("'schtasks.exe'").expect("须有 schtasks /Create");
         let version_at = script.find("helper-version.txt").expect("须写版本标记");
         assert!(version_at > create_at, "版本标记须在任务创建之后写");
         assert!(script.contains("INSTALL_OK"));
@@ -16469,21 +16846,30 @@ mod tests {
 
     #[test]
     fn page_notice_whitelist_and_notice_page() {
-        // 只留应用模式：提示页仅放行版本轮询与图标，业务与
-        // 登录/注册接口对浏览器一律拒绝（登录只在应用窗口，
-        // 或窗口创建失败回退浏览器期间）
-        for p in ["/api/version", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"] {
+        // 互斥白名单：提示页流程最小接口放行，业务接口拒绝
+        for p in ["/api/version", "/api/account", "/api/login", "/api/page-mode/browser", "/api/page-mode/window", "/favicon.ico"] {
             assert!(super::page_notice_whitelisted(p), "{p} 须放行");
         }
-        for p in ["/api/state", "/api/settings", "/api/ports", "/api/core", "/api/tray/status", "/api/account", "/api/login"] {
+        for p in ["/api/state", "/api/settings", "/api/ports", "/api/core", "/api/tray/status"] {
             assert!(!super::page_notice_whitelisted(p), "{p} 不得放行");
         }
-        // 提示页：只说明请在应用窗口操作，无切换按钮/登录表单；
-        // 唯一脚本凭 windowFallback 自愈刷新（回退浏览器时落正常页）
-        assert!(super::NOTICE_HTML.contains("请在 HapFQ 应用窗口中操作"));
-        assert!(super::NOTICE_HTML.contains("windowFallback"));
-        assert!(!super::NOTICE_HTML.contains("<button"), "提示页不得有切换按钮");
-        assert!(!super::NOTICE_HTML.contains("<input"), "提示页不得有登录表单");
+        // 提示页：文案 + 登录后切换（不绕过鉴权：切换接口带 Bearer）
+        assert!(super::NOTICE_HTML.contains("当前为应用窗口模式"));
+        assert!(super::NOTICE_HTML.contains("/api/page-mode/browser"));
+        assert!(super::NOTICE_HTML.contains("Bearer "));
+        assert!(super::NOTICE_HTML.contains("/api/login"));
+        // 死路修复（3.0.4）：切换回 401 须清本地 token 并恢复登录表单
+        // （showLoginForm 重建输入框+按钮并重新绑定登录/注册路径）
+        assert!(super::NOTICE_HTML.contains("r.status===401"), "切换须识别 401");
+        assert!(super::NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"), "401 须清 token");
+        assert!(super::NOTICE_HTML.contains("showLoginForm('登录已失效"), "401 须恢复登录表单并明示失效");
+        assert!(super::NOTICE_HTML.contains("注册并切换到浏览器模式"), "恢复的表单须含首次注册路径");
+        // 反向提示页（3.0.4 对称互斥）：浏览器模式文案 + 切回窗口接口 + 同款 401 恢复
+        assert!(super::BROWSER_NOTICE_HTML.contains("当前为浏览器模式"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("/api/page-mode/window"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("Bearer "));
+        assert!(super::BROWSER_NOTICE_HTML.contains("r.status===401"));
+        assert!(super::BROWSER_NOTICE_HTML.contains("localStorage.removeItem('hapfq_token')"));
         // 设置页页面口字段与保存带 uiPort
         assert!(super::UI.contains("id=\"portUi\""));
         assert!(super::UI.contains("uiPort"));

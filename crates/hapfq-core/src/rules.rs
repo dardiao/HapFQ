@@ -238,6 +238,79 @@ pub fn process_rules(rules: &Rules) -> Vec<Rule> {
     rules.rules.iter().filter(|r| r.kind == RuleKind::Process).cloned().collect()
 }
 
+/// 独立存储的进程规则（3.0.32）：不再寄生于分流规则文本，所有分流模式
+/// （白名单/黑名单/GFWList/全局/自定义）下 TUN 层统一注入，仅 TUN 生效。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessRule {
+    pub name: String,
+    pub outbound: String,
+}
+
+/// 校验独立进程规则表：进程名/出口合法、归一化后不重名、条数有上限。
+/// ext_names 为已声明的自定义出口名（进程规则可指向它们）。
+pub fn validate_process_rules(list: &[ProcessRule], ext_names: &[String]) -> Result<(), String> {
+    if list.len() > 200 {
+        return Err(format!("进程规则过多（{} 条，上限 200）", list.len()));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for p in list {
+        check_value(RuleKind::Process, &p.name)?;
+        let out = check_outbound(&p.outbound)?;
+        if !matches!(out.as_str(), "proxy" | "direct" | "block") && !ext_names.iter().any(|n| n == &out) {
+            return Err(format!("进程规则 {} 的出口「{out}」不存在（应为 proxy/direct/block 或已声明的自定义出口）", p.name));
+        }
+        let key = normalize_process_name(&p.name);
+        if seen.contains(&key) {
+            return Err(format!("进程规则重名：{}", p.name));
+        }
+        seen.push(key);
+    }
+    Ok(())
+}
+
+/// 从规则文本抽取合法的 process: 行（迁移用）：返回（剥离后文本, 抽出的规则）。
+/// 只抽能完整解析的行；注释行与畸形 process: 行原样保留（畸形行保存/启动时
+/// 照常报错，不在迁移里静默吞）；其余行逐字保留。重复归一化名保留首条。
+pub fn extract_process_rules(text: &str) -> (String, Vec<ProcessRule>) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut out: Vec<ProcessRule> = Vec::new();
+    for line in text.split('\n') {
+        let t = line.trim();
+        let parsed = if t.starts_with("process:") {
+            parse_rules(&format!("{t}\ndefault -> proxy\n")).ok().and_then(|r| {
+                r.rules.into_iter().find(|x| x.kind == RuleKind::Process)
+            })
+        } else {
+            None
+        };
+        match parsed {
+            Some(r) => {
+                let key = normalize_process_name(&r.value);
+                if !out.iter().any(|p| normalize_process_name(&p.name) == key) {
+                    out.push(ProcessRule { name: r.value, outbound: r.outbound });
+                }
+            }
+            None => kept.push(line),
+        }
+    }
+    (kept.join("\n"), out)
+}
+
+/// 文本中合法 process: 行的行号（1 起，put_rules 拒绝时定位用）。
+pub fn process_rule_lines(text: &str) -> Vec<usize> {
+    text.split('\n')
+        .enumerate()
+        .filter(|(_, line)| {
+            let t = line.trim();
+            t.starts_with("process:")
+                && parse_rules(&format!("{t}\ndefault -> proxy\n"))
+                    .map(|r| r.rules.iter().any(|x| x.kind == RuleKind::Process))
+                    .unwrap_or(false)
+        })
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
 fn parse_kind(s: &str) -> Result<RuleKind, String> {
     match s.trim() {
         "domain" => Ok(RuleKind::Domain),
@@ -1999,5 +2072,34 @@ mod tests {
         let w = xray_ruleset_warnings(&r, &[big]);
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("跳过 7 条"), "{w:?}");
+    }
+
+    #[test]
+    fn extract_process_rules_migration() {
+        // 合法行抽出、其余逐字保留、注释与畸形行保留、重复归一化名保首条
+        let text = "# 注释 process:Fake -> direct\nprocess:cloudflared.exe -> direct\nsuffix:example.com -> proxy\nprocess:Cloudflared -> block\nprocess: -> direct\ndefault -> proxy\n";
+        let (kept, list) = extract_process_rules(text);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "cloudflared.exe");
+        assert_eq!(list[0].outbound, "direct");
+        assert!(kept.contains("# 注释 process:Fake -> direct"));
+        assert!(kept.contains("suffix:example.com -> proxy"));
+        assert!(kept.contains("process: -> direct"), "畸形行保留待报错: {kept}");
+        assert!(!kept.contains("cloudflared.exe -> direct"));
+        assert_eq!(process_rule_lines(text), vec![2, 4]);
+    }
+
+    #[test]
+    fn validate_process_rules_checks() {
+        let ok = vec![ProcessRule { name: "WeChat".into(), outbound: "direct".into() }];
+        assert!(validate_process_rules(&ok, &[]).is_ok());
+        let dup = vec![
+            ProcessRule { name: "WeChat".into(), outbound: "direct".into() },
+            ProcessRule { name: "wechat.exe".into(), outbound: "proxy".into() },
+        ];
+        assert!(validate_process_rules(&dup, &[]).is_err(), "归一化重名须拒");
+        let bad_out = vec![ProcessRule { name: "WeChat".into(), outbound: "nope".into() }];
+        assert!(validate_process_rules(&bad_out, &[]).is_err());
+        assert!(validate_process_rules(&bad_out, &["nope".to_string()]).is_ok(), "已声明 ext 出口可指向");
     }
 }

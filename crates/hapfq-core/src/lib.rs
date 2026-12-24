@@ -60,6 +60,6 @@ pub fn no_window_tokio(cmd: &mut tokio::process::Command) {
         let _ = cmd;
     }
 }
-pub use rules::{pac_is_custom, pac_uses_rules_text, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules, rules_to_xray_rules, xray_ruleset_warnings, ExtOutbound, Rule, RuleKind, Rules, DEFAULT_PAC_MODE, DEFAULT_RULES};
+pub use rules::{extract_process_rules, pac_is_custom, pac_uses_rules_text, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules, process_rule_lines, rules_to_xray_rules, validate_process_rules, xray_ruleset_warnings, ExtOutbound, ProcessRule, Rule, RuleKind, Rules, DEFAULT_PAC_MODE, DEFAULT_RULES};
 pub use setting::{Ports, Setting};
 pub use state::State;

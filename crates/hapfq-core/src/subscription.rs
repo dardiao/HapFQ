@@ -823,16 +823,6 @@ pub fn sub_headers_from_map(headers: &reqwest::header::HeaderMap) -> SubHeaders 
     sub_headers_from(&get("subscription-userinfo"), &get("profile-title"), &get("profile-web-page-url"))
 }
 
-/// 拉取订阅，返回 (正文, 订阅响应头)。
-pub async fn fetch_subscription(url: &str) -> Result<(String, SubHeaders)> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("hapfq/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
-    let headers = sub_headers_from_map(resp.headers());
-    Ok((resp.text().await?, headers))
-}
 
 #[cfg(test)]
 mod tests {

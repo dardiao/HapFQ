@@ -99,6 +99,11 @@ pub struct State {
     /// 用户的自定义规则文本（预设/GFWList 切换时保留，切回「自定义」时恢复）
     #[serde(default)]
     pub custom_rules_text: String,
+    /// 独立进程规则（3.0.32）：所有分流模式下 TUN 统一注入，不随模式切换
+    /// 丢失。None = 老存档未迁移（加载时从两份规则文本抽取）；Some = 已迁移
+    /// （空表也算已迁移，用户删光后不从文本复活）。
+    #[serde(default)]
+    pub process_rules: Option<Vec<crate::rules::ProcessRule>>,
     /// locator -> "123ms" / "timeout"（TCPing）
     #[serde(default)]
     pub latencies: HashMap<String, String>,
@@ -154,6 +159,7 @@ impl State {
         Self {
             outbounds: vec![OutboundGroup { name: "proxy".into(), members: vec![], strategy: default_strategy(), pinned: None }],
             rules_text: crate::rules::DEFAULT_RULES.to_string(),
+            process_rules: Some(Vec::new()),
             manual_group_name: default_manual_group_name(),
             ..Default::default()
         }
@@ -854,14 +860,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 
-pub fn state_path() -> PathBuf {
-    data_dir().join("state.json")
-}
 
-/// SQLite 数据库路径（状态存这里，state.json 只作迁移来源与备份）
-pub fn db_path() -> PathBuf {
-    data_dir().join("hapfq.db")
-}
 
 fn open_db(dir: &std::path::Path) -> Result<rusqlite::Connection> {
     std::fs::create_dir_all(dir)?;
@@ -1045,9 +1044,17 @@ pub fn load_state() -> State {
     load_state_from(&data_dir())
 }
 
+/// 只读打开方式（3.0.0-rc.2）：托盘在无守护状态快照时（守护未
+/// 起/首份快照未到）据此判定打开入口走窗口还是浏览器。只读主库
+/// 与旧 state.json，不做迁移、不改名损坏库（那些是守护 load_state
+/// 的事）；读不到回默认窗口（与 Setting 默认一致）。
+pub fn read_page_open_mode() -> String {
+    read_page_open_mode_from(&data_dir())
+}
+
 /// 只读页面端口（3.0.3）：托盘手动运行、rescue、更新探活等守护
 /// 之外的入口据此连对端口——读存档 ui_port，读不到用默认 1949。
-/// 只读不迁移。
+/// 与 read_page_open_mode 同口径：只读不迁移。
 pub fn read_ui_port() -> u16 {
     read_ui_port_from(&data_dir())
 }
@@ -1077,6 +1084,18 @@ fn read_ui_port_from(dir: &std::path::Path) -> u16 {
         }
     }
     crate::setting::DEFAULT_UI_PORT
+}
+
+fn read_page_open_mode_from(dir: &std::path::Path) -> String {
+    if let DbStateRead::Ok(st) = read_state_from_db_file(&dir.join("hapfq.db")) {
+        return st.setting.page_open_mode;
+    }
+    if let Ok(s) = std::fs::read_to_string(dir.join("state.json")) {
+        if let Ok(st) = serde_json::from_str::<State>(&s) {
+            return st.setting.page_open_mode;
+        }
+    }
+    "window".to_string()
 }
 
 fn load_state_from(dir: &std::path::Path) -> State {
@@ -1140,10 +1159,43 @@ fn load_state_from(dir: &std::path::Path) -> State {
             fix(&mut n.name);
         }
     }
+    if migrate_process_rules(&mut st) {
+        rules_migrated = true;
+    }
     if changed || rules_migrated {
         let _ = save_state_to(dir, &st);
     }
     st
+}
+
+/// 进程规则迁移（3.0.32）：老存档（process_rules 为 None）把两份规则文本里
+/// 的 process: 行抽进独立存储并从文本剥离。当前生效文本优先、另一份补充，
+/// 同归一化名保留先到者。幂等：已迁移（Some）永不重迁。返回是否变更。
+pub fn migrate_process_rules(st: &mut State) -> bool {
+    if st.process_rules.is_some() {
+        return false;
+    }
+    let (first, second) = if crate::rules::pac_uses_rules_text(&st.setting.pac_mode) {
+        (st.rules_text.clone(), st.custom_rules_text.clone())
+    } else {
+        (st.custom_rules_text.clone(), st.rules_text.clone())
+    };
+    let (_, mut list) = crate::rules::extract_process_rules(&first);
+    let (_, extra) = crate::rules::extract_process_rules(&second);
+    for p in extra {
+        let key = crate::rules::normalize_process_name(&p.name);
+        if !list.iter().any(|x| crate::rules::normalize_process_name(&x.name) == key) {
+            list.push(p);
+        }
+    }
+    st.rules_text = crate::rules::extract_process_rules(&st.rules_text).0;
+    st.custom_rules_text = crate::rules::extract_process_rules(&st.custom_rules_text).0;
+    if !list.is_empty() {
+        let names: Vec<String> = list.iter().map(|p| format!("{} -> {}", p.name, p.outbound)).collect();
+        eprintln!("hapfq: 进程规则已迁移为独立存储（所有分流模式生效）: {}", names.join(", "));
+    }
+    st.process_rules = Some(list);
+    true
 }
 
 pub fn save_state(state: &State) -> Result<()> {
@@ -1197,6 +1249,7 @@ pub fn traffic_insert_samples(rows: &[crate::traffic::TrafficSample]) -> Result<
     traffic_insert_to(&data_dir(), rows)
 }
 
+#[cfg(test)]
 fn traffic_load_from(dir: &std::path::Path, since_ts: i64) -> Vec<crate::traffic::TrafficSample> {
     let Ok(conn) = open_db(dir) else { return Vec::new() };
     let Ok(mut stmt) = conn.prepare("SELECT ts, node, name, up, down FROM traffic_samples WHERE ts >= ?1 ORDER BY ts") else {
@@ -1216,10 +1269,6 @@ fn traffic_load_from(dir: &std::path::Path, since_ts: i64) -> Vec<crate::traffic
     rows.filter_map(|r| r.ok()).collect()
 }
 
-/// 读取 since_ts 起的全部采样行（聚合在 traffic::aggregate 做）
-pub fn traffic_load_samples(since_ts: i64) -> Vec<crate::traffic::TrafficSample> {
-    traffic_load_from(&data_dir(), since_ts)
-}
 
 /// SQL 侧聚合流量历史：30 天采样可达数十万行，全量载入内存再聚合会瞬时分配数百 MB。
 /// 桶与节点汇总都在 SQLite 内 GROUP BY，只回传聚合结果（形状与 traffic::aggregate 一致）。
@@ -1804,5 +1853,25 @@ mod tests {
         let st2 = load_state_from(&dir);
         assert_eq!(st2.rules_text, st.rules_text);
         assert_eq!(st2.setting.pac_mode, "whitelist");
+    }
+
+    #[test]
+    fn migrate_process_rules_from_custom_archive() {
+        // 办公室场景：白名单生效、cloudflared 直连只在自定义存档里，迁移后独立生效
+        let mut st = State::new();
+        st.process_rules = None;
+        st.setting.pac_mode = "whitelist".into();
+        st.rules_text = "suffix:example.com -> proxy\ndefault -> direct\n".into();
+        st.custom_rules_text = "process:cloudflared.exe -> direct\nprocess:WeChat -> proxy\ndefault -> proxy\n".into();
+        assert!(migrate_process_rules(&mut st));
+        let list = st.process_rules.clone().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|p| p.name == "cloudflared.exe" && p.outbound == "direct"));
+        assert!(!st.custom_rules_text.contains("process:"));
+        // 幂等：已迁移永不重迁，删空后不复活
+        st.process_rules = Some(vec![]);
+        st.custom_rules_text = "process:cloudflared.exe -> direct\ndefault -> proxy\n".into();
+        assert!(!migrate_process_rules(&mut st));
+        assert_eq!(st.process_rules, Some(vec![]));
     }
 }

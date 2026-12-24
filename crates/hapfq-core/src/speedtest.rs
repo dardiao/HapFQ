@@ -171,18 +171,6 @@ pub async fn probe_tun_traffic(primary_url: &str, timeout: Duration) -> bool {
     probe_urls_dual(None, primary_url, timeout, 3, Duration::from_millis(1200)).await.is_ok()
 }
 
-/// 带重试的探测：attempts 次、间隔 interval，任一成功即返回 true。
-pub async fn probe_url_retries(via_socks: Option<u16>, url: &str, timeout: Duration, attempts: u32, interval: Duration) -> bool {
-    for i in 0..attempts.max(1) {
-        if probe_url(via_socks, url, timeout).await {
-            return true;
-        }
-        if i + 1 < attempts {
-            tokio::time::sleep(interval).await;
-        }
-    }
-    false
-}
 
 pub async fn tcping(node: &Node, timeout: Duration) -> Result<Duration> {
     let start = Instant::now();
