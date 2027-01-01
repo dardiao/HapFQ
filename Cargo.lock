@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "hapfq-core"
-version = "3.1.6"
+version = "3.1.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "hapfq-server"
-version = "3.1.6"
+version = "3.1.7"
 dependencies = [
  "anyhow",
  "argon2",

@@ -14129,6 +14129,32 @@ fn rescue_win() {
         hapfq_core::no_window(&mut cmd);
         let _ = cmd.status();
     }
+    // 提权自重启（3.1.7）：快捷方式直达 hapfq.exe rescue，不再经 PowerShell
+    // 内嵌脚本提权（隐藏窗口+内嵌命令+改代理被 Defender 按木马形状误报）。
+    // 非管理员时以管理员身份重启自己等其跑完；UAC 被拒则普通权限继续
+    // （关系统代理/停核心不需要管理员，TUN sing-box 可能停不掉会明示）。
+    if std::env::var("HAPFQ_RESCUE_ELEVATED").is_err() {
+        let mut nc = std::process::Command::new("net");
+        nc.args(["session"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        hapfq_core::no_window(&mut nc);
+        let is_admin = nc.status().map(|st| st.success()).unwrap_or(false);
+        if !is_admin {
+            if let Ok(exe) = std::env::current_exe() {
+                println!("正在请求管理员权限（停 TUN 需要）…");
+                let ps = format!(
+                    "$env:HAPFQ_RESCUE_ELEVATED='1'; $p = Start-Process '{}' -Verb RunAs -PassThru -ArgumentList 'rescue'; $null = $p.Handle; $p.WaitForExit(); exit $p.ExitCode",
+                    exe.display().to_string().replace('\'', "''")
+                );
+                let mut cmd = std::process::Command::new("powershell.exe");
+                cmd.args(["-NoProfile", "-Command", &ps]);
+                hapfq_core::no_window(&mut cmd);
+                if cmd.status().map(|st| st.success()).unwrap_or(false) {
+                    return;
+                }
+                println!("· 未取得管理员权限，以普通权限继续恢复");
+            }
+        }
+    }
     println!("HapFQ 紧急恢复：停 TUN / 停核心 / 关系统代理");
     // 先写自动恢复抑制标记并删恢复意图：rescue 拉起守护后绝不能自动把 TUN 带回来
     suppress_auto_restore_in(&data_dir(), "rescue 紧急恢复");
@@ -16130,6 +16156,24 @@ mod tests {
         let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
         assert!(iss.contains("$dirs=@(''"), "$dirs 路径须单引号");
         assert!(!iss.contains("$dirs=@(\""), "$dirs 路径不得双引号（会被 -Command 外层引号剥掉）");
+    }
+
+    #[test]
+    fn iss_rescue_shortcut_direct_no_embedded_script() {
+        // 3.1.7：紧急恢复快捷方式曾指向 powershell -WindowStyle Hidden -Command
+        // 内嵌整段脚本，被 Defender 按 CMDEmbedded 木马形状误报。快捷方式必须
+        // 直达 hapfq.exe rescue，提权由 rescue 自身完成。
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/hapfq.iss");
+        let iss = std::fs::read_to_string(&path).expect("须能读 hapfq.iss");
+        let rescue: Vec<&str> = iss.lines().filter(|l| l.starts_with("Name:") && l.contains("紧急恢复")).collect();
+        assert_eq!(rescue.len(), 2, "开始菜单+桌面两条紧急恢复快捷方式");
+        for l in rescue {
+            assert!(l.contains("Filename: \"{app}\\hapfq.exe\""), "须直达 hapfq.exe: {l}");
+            assert!(l.contains("Parameters: \"rescue\""), "参数须为 rescue: {l}");
+            assert!(!l.contains("powershell"), "不得内嵌 PowerShell: {l}");
+            assert!(!l.contains("-Command"), "不得内嵌命令: {l}");
+        }
     }
 
     #[test]
