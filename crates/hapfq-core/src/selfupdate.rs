@@ -89,9 +89,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// 校验下载结果：有 digest 时按 SHA-256 校验（大小写不敏感）；
 /// 无 digest 时至少要求文件大小与资产元数据一致。
+/// 进度展示封顶：已下载不得超过资产总大小（镜像忽略 Range 整包追加时
+/// 文件会超量，页面曾显示 40.8/38.3 MB；超量本身由下载层早停处理，
+/// 这里保证任何来源的进度数字都不越界）。total=0（未知）时原样返回。
+pub fn capped_downloaded(downloaded: u64, total: u64) -> u64 {
+    if total > 0 { downloaded.min(total) } else { downloaded }
+}
+
+/// 文件已超过期望总大小：续传被镜像忽略（回 200 整包追加）或镜像给了
+/// 别的构建。total=0（未知）时不判定。
+pub fn is_overshoot(size: u64, total: u64) -> bool {
+    total > 0 && size > total
+}
+
 pub fn verify_asset(file_len: u64, file_sha256: &str, asset: &ReleaseAsset) -> Result<(), String> {
     if file_len == 0 {
         return Err("下载结果为空".into());
+    }
+    // 大小与摘要双验：有 digest 也先卡精确大小，超量/截断不进 Ready
+    if asset.size > 0 && file_len != asset.size {
+        return Err(format!("文件大小与发布元数据不一致（期望 {} B，实际 {} B），已删除下载文件", asset.size, file_len));
     }
     if let Some(d) = &asset.digest {
         let want = d.trim().strip_prefix("sha256:").unwrap_or(d.trim());
@@ -99,9 +116,6 @@ pub fn verify_asset(file_len: u64, file_sha256: &str, asset: &ReleaseAsset) -> R
             return Err(format!("SHA-256 校验失败（期望 {want}，实际 {file_sha256}），已删除下载文件"));
         }
         return Ok(());
-    }
-    if asset.size > 0 && file_len != asset.size {
-        return Err(format!("文件大小与发布元数据不一致（期望 {} B，实际 {} B），已删除下载文件", asset.size, file_len));
     }
     Ok(())
 }
@@ -561,8 +575,21 @@ mod tests {
         assert!(verify_asset(199, "whatever", no_digest).is_err());
         // 空文件一律失败
         assert!(verify_asset(0, "abcdef", with_digest).is_err());
+        // 有 digest 也卡精确大小：超量（镜像整包追加）/截断都不通过
+        assert!(verify_asset(101, "abcdef", with_digest).is_err());
+        assert!(verify_asset(99, "abcdef", with_digest).is_err());
         // sha256 已知向量
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn progress_cap_and_overshoot() {
+        assert_eq!(capped_downloaded(40_800_000, 38_300_000), 38_300_000);
+        assert_eq!(capped_downloaded(10, 38_300_000), 10);
+        assert_eq!(capped_downloaded(10, 0), 10);
+        assert!(is_overshoot(101, 100));
+        assert!(!is_overshoot(100, 100));
+        assert!(!is_overshoot(101, 0));
     }
 
     #[test]

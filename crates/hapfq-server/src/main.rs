@@ -18,7 +18,7 @@ use hapfq_core::{
     netroute::{apply_github_mirror, curl_proxy_args, is_mirrorable_github_url, mirror_candidates_multi, normalize_github_mirrors, parse_github_mirrors, rank_download_routes, route_display_label, RouteKind, RouteProbe, ROUTE_DIRECT_ID, ROUTE_PROXY_ID},
     node::{Node, Protocol},
     rules::{pac_is_custom, parse_ext_outbounds, parse_rules, preset_for_mode, preset_rules},
-    selfupdate::{asset_url_allowed, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
+    selfupdate::{asset_url_allowed, capped_downloaded, is_overshoot, parse_release_assets, sanitize_asset_name, select_asset, update_transition, validate_installer_path, verify_asset, ReleaseAsset, UpdateEvent, UpdatePhase},
     setting::{Ports, Setting},
     singbox_gen::CLASH_API_PORT,
     state::{data_dir, load_state, save_state, Account, OutboundGroup, State, Subscription},
@@ -852,6 +852,16 @@ impl SelfUpdateState {
 /// 在线更新下载目录：数据目录 updates/（安装包路径校验也认这个布局）
 fn updates_dir() -> PathBuf {
     data_dir().join("updates")
+}
+
+/// 覆盖式改名：Windows 上 std::fs::rename 目标已存在即失败（同名安装包
+/// 重下、Geo .dat 覆盖更新都会中招，表现为下载完保存失败/安装不顺）。
+/// 先删目标再改名；删失败则让改名报错暴露真因。
+fn replace_file(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(src, dest)
 }
 
 // ---------- 流量统计 ----------
@@ -7808,7 +7818,7 @@ async fn download_file_opts_via(app: &Shared, url: &str, dest: &std::path::Path,
                     errs.push(format!("{}: 下载结果为空", route.label));
                     continue;
                 }
-                if let Err(e) = std::fs::rename(&tmp, dest) {
+                if let Err(e) = replace_file(&tmp, dest) {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("保存下载文件失败: {e}"));
                 }
@@ -7862,7 +7872,11 @@ fn resume_action(tmp_size: u64, tmp_total: Option<u64>, same_candidate: bool, ca
         return ResumeAction::Fresh;
     }
     if let Some(t) = cand_total {
-        if tmp_size >= t {
+        if tmp_size > t {
+            // 超量：镜像忽略 Range 整包追加的混拼文件，绝不当完整成品
+            return ResumeAction::Discard;
+        }
+        if tmp_size == t {
             return if same_candidate || tmp_total == Some(t) { ResumeAction::Complete } else { ResumeAction::Discard };
         }
     }
@@ -7963,7 +7977,7 @@ async fn download_file_resumable(
                 match resume_action(tmp_size, tmp_total, tmp_cand == Some(ci), cand_total) {
                     ResumeAction::Complete => {
                         let size = tmp_size;
-                        if let Err(e) = std::fs::rename(&tmp, dest) {
+                        if let Err(e) = replace_file(&tmp, dest) {
                             let _ = std::fs::remove_file(&tmp);
                             return Err(format!("保存下载文件失败: {e}"));
                         }
@@ -7985,12 +7999,18 @@ async fn download_file_resumable(
                 let start_size = file_size(&tmp);
                 let total = cand_total.unwrap_or(0);
                 if let Some(tx) = &progress {
-                    let _ = tx.send((start_size, total, via.clone()));
+                    let _ = tx.send((capped_downloaded(start_size, total), total, via.clone()));
                 }
                 let mut args: Vec<String> = vec!["curl".into(), "-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
                 if start_size > 0 {
                     args.push("-C".into());
                     args.push("-".into());
+                }
+                // 本次传输上限=剩余字节：镜像忽略 Range 回整包时 curl 立即
+                // 中止（退出码 63），不再把整包追加到已下部分后面混拼超量
+                if total > start_size {
+                    args.push("--max-filesize".into());
+                    args.push((total - start_size).to_string());
                 }
                 args.extend(win_curl_extra());
                 args.extend(extra.iter().cloned());
@@ -8028,8 +8048,13 @@ async fn download_file_resumable(
                     if size != last_sent {
                         last_sent = size;
                         if let Some(tx) = &progress {
-                            let _ = tx.send((size, total, via.clone()));
+                            let _ = tx.send((capped_downloaded(size, total), total, via.clone()));
                         }
+                    }
+                    if is_overshoot(size, total) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break Err(format!("下载超量（{size}/{total} B，镜像可能忽略续传整包追加），已清除重下"));
                     }
                     let now = now_ms();
                     if watch.observe(now, size) {
@@ -8046,7 +8071,7 @@ async fn download_file_resumable(
                 };
                 let size = file_size(&tmp);
                 if let Some(tx) = &progress {
-                    let _ = tx.send((size, total, via.clone()));
+                    let _ = tx.send((capped_downloaded(size, total), total, via.clone()));
                 }
                 match outcome {
                     Ok(0) => {
@@ -8058,7 +8083,19 @@ async fn download_file_resumable(
                             errs.push(format!("{via}: 文件不完整（{size}/{total} B），换路线续传"));
                             break;
                         }
-                        if let Err(e) = std::fs::rename(&tmp, dest) {
+                        if is_overshoot(size, total) {
+                            if start_size > 0 && !retried_fresh {
+                                retried_fresh = true;
+                                let _ = std::fs::remove_file(&tmp);
+                                tmp_total = cand_total;
+                                log(app, format!("{via} 下载超量（{size}/{total} B），已清除混拼部分同路线重下: {url}")).await;
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(&tmp);
+                            errs.push(format!("{via}: 下载超量（{size}/{total} B），已清除"));
+                            break;
+                        }
+                        if let Err(e) = replace_file(&tmp, dest) {
                             let _ = std::fs::remove_file(&tmp);
                             return Err(format!("保存下载文件失败: {e}"));
                         }
@@ -8069,7 +8106,7 @@ async fn download_file_resumable(
                         let tail = std::fs::read_to_string(&err_file).unwrap_or_default();
                         let tail = tail.trim().chars().rev().take(160).collect::<String>().chars().rev().collect::<String>();
                         // 续传不被支持（33）或续传时服务器回 416（-f 下为 22）：删已下部分同路线重下一次
-                        if start_size > 0 && (code == 33 || code == 22) && !retried_fresh {
+                        if start_size > 0 && (code == 33 || code == 22 || code == 63) && !retried_fresh {
                             retried_fresh = true;
                             let _ = std::fs::remove_file(&tmp);
                             tmp_total = cand_total;
@@ -8080,6 +8117,18 @@ async fn download_file_resumable(
                         break;
                     }
                     Err(e) => {
+                        // 超量混拼：清掉同路线从零重下一次（镜像本身可用，
+                        // 只是不支持续传）；停滞等其他错误保留已下部分换路线
+                        if e.contains("下载超量") && start_size > 0 && !retried_fresh {
+                            retried_fresh = true;
+                            let _ = std::fs::remove_file(&tmp);
+                            tmp_total = cand_total;
+                            log(app, format!("{via} {e}: {url}")).await;
+                            continue;
+                        }
+                        if e.contains("下载超量") {
+                            let _ = std::fs::remove_file(&tmp);
+                        }
                         errs.push(format!("{via}: {e}"));
                         break;
                     }
@@ -8928,11 +8977,12 @@ async fn install_channel(app: &Shared) -> &'static str {
 }
 
 fn selfupdate_value(s: &SelfUpdateState, channel: &str) -> Value {
-    let percent = if s.total_bytes > 0 { (s.downloaded_bytes as f64 * 100.0 / s.total_bytes as f64).min(100.0) } else { 0.0 };
+    let downloaded = capped_downloaded(s.downloaded_bytes, s.total_bytes);
+    let percent = if s.total_bytes > 0 { (downloaded as f64 * 100.0 / s.total_bytes as f64).min(100.0) } else { 0.0 };
     json!({
         "phase": s.phase.as_str(),
         "targetVersion": s.target_version,
-        "downloadedBytes": s.downloaded_bytes,
+        "downloadedBytes": downloaded,
         "totalBytes": s.total_bytes,
         "percent": (percent * 10.0).round() / 10.0,
         "error": s.error,
@@ -9297,7 +9347,7 @@ async fn selfupdate_download_task(app: Shared) {
                 if selfupdate_advance(&app, UpdateEvent::DownloadOk).await.is_err() {
                     return;
                 }
-                if let Err(e) = std::fs::rename(&part, &dest) {
+                if let Err(e) = replace_file(&part, &dest) {
                     let _ = std::fs::remove_file(&part);
                     selfupdate_fail(&app, UpdateEvent::VerifyFail, format!("保存安装包失败: {e}")).await;
                     return;
@@ -9360,11 +9410,9 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, part: &std:
     let route_names: Vec<&str> = routes.iter().map(|r| r.label.as_str()).collect();
     log(app, format!("在线更新：下载路线依次尝试: {}", route_names.join(" -> "))).await;
     let mut last_err = String::new();
-    // 3.0.5 M15：断点续传——.part 跨路线/跨下载轮次保留，curl -C - 续下；
-    // .part 比资产还大说明不是同一文件，删掉重下。
-    if asset.size > 0 && file_size(part) > asset.size {
-        let _ = std::fs::remove_file(part);
-    }
+    // 断点续传：.part 跨路线/跨下载轮次保留，curl -C - 续下；
+    // .part 比资产还大说明已混拼，删掉重下（每条路线尝试前都查，
+    // 不只在入口查——上一条路线停滞/失败时也可能已超量）。
     for route in &routes {
         if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return DlOutcome::Cancelled;
@@ -9374,119 +9422,171 @@ async fn selfupdate_try_download(app: &Shared, asset: &ReleaseAsset, part: &std:
             let mut s = app.selfupdate.lock().await;
             s.download_via = label.clone();
         }
-        let mut downloaded = false;
-        if asset.size > 0 && file_size(part) == asset.size {
-            downloaded = true;
-            log(app, "在线更新：已下载部分完整，直接校验".into()).await;
-        }
-        if !downloaded {
-            let resume_from = file_size(part);
-            app.selfupdate.lock().await.downloaded_bytes = resume_from;
-            if resume_from > 0 {
-                log(app, format!("在线更新：断点续传（已下 {resume_from} B，经 {label}）")).await;
+        // 同路线清零重下只给一次：镜像忽略 Range（回 200 整包追加到
+        // 已下部分后，文件超量、进度曾显示 40.8/38.3 MB）或拒绝续传时，
+        // 镜像本身可用，清掉混拼部分从零下即可，不必换慢路线从头来。
+        let mut retried_fresh = false;
+        'attempt: loop {
+            if is_overshoot(file_size(part), asset.size) {
+                let _ = std::fs::remove_file(part);
             }
-            let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into()];
-            if resume_from > 0 {
-                args.push("-C".into());
-                args.push("-".into());
+            let mut downloaded = false;
+            if asset.size > 0 && file_size(part) == asset.size {
+                downloaded = true;
+                log(app, "在线更新：已下载部分完整，直接校验".into()).await;
             }
-            args.extend(win_curl_extra());
-            args.extend(route.extra.iter().cloned());
-            args.push("-o".into());
-            args.push(part.to_string_lossy().to_string());
-            args.push(route.url.clone());
-            let mut cmd = tokio::process::Command::new("curl");
-            cmd.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-            hapfq_core::no_window_tokio(&mut cmd);
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = format!("{label}: 启动 curl 失败 {e}");
-                    continue;
+            if !downloaded {
+                let resume_from = file_size(part);
+                app.selfupdate.lock().await.downloaded_bytes = capped_downloaded(resume_from, asset.size);
+                if resume_from > 0 {
+                    log(app, format!("在线更新：断点续传（已下 {resume_from} B，经 {label}）")).await;
                 }
-            };
-            // 进度轮询 + 停滞看门狗（3.0.5 M15）：启动 15 秒宽限后，
-            // 10 秒无新增字节判死换路线（保留已下部分续传）；
-            // 取消标记置位则杀掉 curl。
-            let mut cancelled = false;
-            let mut stalled = false;
-            let spawn_at = std::time::Instant::now();
-            let mut last_size = resume_from;
-            let mut last_growth = std::time::Instant::now();
-            let status = loop {
-                if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = child.kill().await;
-                    cancelled = true;
-                    break None;
+                let mut args: Vec<String> = vec!["-sS".into(), "-fL".into(), "--http1.1".into(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "1800".into(), "--speed-limit".into(), "10240".into(), "--speed-time".into(), "30".into()];
+                if resume_from > 0 {
+                    args.push("-C".into());
+                    args.push("-".into());
                 }
-                match child.try_wait() {
-                    Ok(Some(st)) => break Some(st),
-                    Ok(None) => {
-                        let n = file_size(part);
-                        app.selfupdate.lock().await.downloaded_bytes = n;
-                        if n > last_size {
-                            last_size = n;
-                            last_growth = std::time::Instant::now();
-                        } else if spawn_at.elapsed() > Duration::from_secs(15) && last_growth.elapsed() > Duration::from_secs(10) {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            stalled = true;
-                            last_err = format!("{label}: 下载停滞（10 秒无新增字节），已换路线续传");
-                            break None;
-                        }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
+                // 本次传输上限=剩余字节：镜像忽略 Range 回整包时 curl
+                // 立即中止（退出码 63），不把整包追加混拼到超量才发现；
+                // 速度下限同 Geo 路径，涓流路线 30 秒判死换路线续传。
+                if asset.size > resume_from {
+                    args.push("--max-filesize".into());
+                    args.push((asset.size - resume_from).to_string());
+                }
+                args.extend(win_curl_extra());
+                args.extend(route.extra.iter().cloned());
+                args.push("-o".into());
+                args.push(part.to_string_lossy().to_string());
+                args.push(route.url.clone());
+                let mut cmd = tokio::process::Command::new("curl");
+                cmd.args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+                hapfq_core::no_window_tokio(&mut cmd);
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
                     Err(e) => {
+                        last_err = format!("{label}: 启动 curl 失败 {e}");
+                        break 'attempt;
+                    }
+                };
+                // 进度轮询 + 停滞看门狗 + 超量早停：启动 15 秒宽限后
+                // 10 秒无新增字节判死换路线（保留已下部分续传）；
+                // 文件一超资产大小立即杀掉，不等整包下完再校验失败。
+                let mut cancelled = false;
+                let mut stalled = false;
+                let mut overshoot = false;
+                let spawn_at = std::time::Instant::now();
+                let mut last_size = resume_from;
+                let mut last_growth = std::time::Instant::now();
+                let status = loop {
+                    if app.selfupdate_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        last_err = format!("{label}: {e}");
+                        cancelled = true;
                         break None;
                     }
-                }
-            };
-            if cancelled {
-                return DlOutcome::Cancelled;
-            }
-            if stalled {
-                log(app, format!("在线更新：{last_err}")).await;
-                continue;
-            }
-            match status {
-                Some(st) if st.success() && file_size(part) > 0 => {
-                    downloaded = true;
-                    log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
-                }
-                Some(st) => {
-                    last_err = format!("{label}: {}（curl 退出码 {:?}）", curl_exit_human(st.code()), st.code());
-                    // 续传被服务端拒绝（416 等）：.part 与服务端不一致，删掉从零下
-                    if resume_from > 0 && st.code() == Some(33) {
-                        let _ = std::fs::remove_file(part);
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Some(st),
+                        Ok(None) => {
+                            let n = file_size(part);
+                            app.selfupdate.lock().await.downloaded_bytes = capped_downloaded(n, asset.size);
+                            if is_overshoot(n, asset.size) {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                overshoot = true;
+                                break None;
+                            }
+                            if n > last_size {
+                                last_size = n;
+                                last_growth = std::time::Instant::now();
+                            } else if spawn_at.elapsed() > Duration::from_secs(15) && last_growth.elapsed() > Duration::from_secs(10) {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                stalled = true;
+                                last_err = format!("{label}: 下载停滞（10 秒无新增字节），已换路线续传");
+                                break None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        Err(e) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            last_err = format!("{label}: {e}");
+                            break None;
+                        }
                     }
-                    continue;
+                };
+                if cancelled {
+                    return DlOutcome::Cancelled;
                 }
-                None => continue,
+                if overshoot || is_overshoot(file_size(part), asset.size) {
+                    let n = file_size(part);
+                    let _ = std::fs::remove_file(part);
+                    app.selfupdate.lock().await.downloaded_bytes = 0;
+                    last_err = format!("{label}: 下载超量（{n}/{} B，镜像忽略续传整包追加），已清除混拼部分", asset.size);
+                    log(app, format!("在线更新：{last_err}")).await;
+                    if resume_from > 0 && !retried_fresh {
+                        retried_fresh = true;
+                        log(app, format!("在线更新：同路线（{label}）从零重下")).await;
+                        continue 'attempt;
+                    }
+                    break 'attempt;
+                }
+                if stalled {
+                    log(app, format!("在线更新：{last_err}")).await;
+                    break 'attempt;
+                }
+                match status {
+                    Some(st) if st.success() && file_size(part) > 0 => {
+                        downloaded = true;
+                        log(app, format!("在线更新：下载完成（经 {label}，{} B），开始校验", file_size(part))).await;
+                    }
+                    Some(st) => {
+                        last_err = format!("{label}: {}（curl 退出码 {:?}）", curl_exit_human(st.code()), st.code());
+                        // 续传被拒绝（33）/区间无效 416（22）/超传输上限
+                        // （63，镜像回整包）：清掉已下部分同路线从零重下一次
+                        if resume_from > 0 && matches!(st.code(), Some(33) | Some(22) | Some(63)) {
+                            let _ = std::fs::remove_file(part);
+                            app.selfupdate.lock().await.downloaded_bytes = 0;
+                            if !retried_fresh {
+                                retried_fresh = true;
+                                log(app, format!("在线更新：{label} 不支持续传，已清除已下部分同路线从零重下")).await;
+                                continue 'attempt;
+                            }
+                        }
+                        break 'attempt;
+                    }
+                    None => break 'attempt,
+                }
             }
-        }
-        if !downloaded {
-            continue;
-        }
-        // 校验：流式 SHA-256（有 digest）+ 大小（3.0.5 M2）；失败删文件换路线重下
-        let part2 = part.to_path_buf();
-        let expected_sha = asset.digest.as_deref().map(|d| d.trim().trim_start_matches("sha256:").to_string()).unwrap_or_default();
-        let expected_size = asset.size;
-        let verify = tokio::task::spawn_blocking(move || {
-            let size = std::fs::metadata(&part2).map(|m| m.len()).unwrap_or(0);
-            (size, hapfq_core::selfupdate::verify_install_file(&part2, &expected_sha, expected_size))
-        })
-        .await
-        .unwrap_or((0, Err("校验任务异常".to_string())));
-        match verify.1 {
-            Ok(()) => return DlOutcome::Verified(verify.0),
-            Err(e) => {
-                let _ = std::fs::remove_file(part);
-                last_err = format!("{label}: 安装包校验失败：{e}");
-                log(app, format!("在线更新：{last_err}，换下一条路线重下")).await;
-                continue;
+            if !downloaded {
+                break 'attempt;
+            }
+            // 校验：精确大小 + 流式 SHA-256（有 digest）；失败删文件
+            // 换路线重下。大小不符且本次是续传拼出来的，先同路线清零
+            // 重下一次（混拼的另一形态），摘要不符直接换路线。
+            let part2 = part.to_path_buf();
+            let expected_sha = asset.digest.as_deref().map(|d| d.trim().trim_start_matches("sha256:").to_string()).unwrap_or_default();
+            let expected_size = asset.size;
+            let verify = tokio::task::spawn_blocking(move || {
+                let size = std::fs::metadata(&part2).map(|m| m.len()).unwrap_or(0);
+                (size, hapfq_core::selfupdate::verify_install_file(&part2, &expected_sha, expected_size))
+            })
+            .await
+            .unwrap_or((0, Err("校验任务异常".to_string())));
+            match verify.1 {
+                Ok(()) => return DlOutcome::Verified(verify.0),
+                Err(e) => {
+                    let size_mismatch = asset.size > 0 && verify.0 != asset.size;
+                    let _ = std::fs::remove_file(part);
+                    app.selfupdate.lock().await.downloaded_bytes = 0;
+                    last_err = format!("{label}: 安装包校验失败：{e}");
+                    if size_mismatch && !retried_fresh {
+                        retried_fresh = true;
+                        log(app, format!("在线更新：{last_err}，同路线从零重下")).await;
+                        continue 'attempt;
+                    }
+                    log(app, format!("在线更新：{last_err}，换下一条路线重下")).await;
+                    break 'attempt;
+                }
             }
         }
     }
@@ -15188,6 +15288,9 @@ mod tests {
         assert_eq!(super::resume_action(100, Some(100), false, Some(100)), Complete);
         assert_eq!(super::resume_action(100, None, true, Some(100)), Complete);
         assert_eq!(super::resume_action(100, Some(90), false, Some(100)), Discard);
+        // 超量（镜像忽略 Range 整包追加混拼）：同候选也丢弃，绝不当完成
+        assert_eq!(super::resume_action(108, Some(100), true, Some(100)), Discard);
+        assert_eq!(super::resume_action(108, Some(100), false, Some(100)), Discard);
     }
 
     #[test]

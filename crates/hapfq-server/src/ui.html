@@ -1031,7 +1031,7 @@ function renderSelfUpdate(d){
  const showProg=busy||su.phase==='ready'||su.phase==='failed'||su.phase==='done';
  progRow.classList.toggle('hidden',!showProg);
  prog.className='';
- if(su.phase==='downloading'){prog.className='st-info';prog.textContent='下载中：'+fmtBytes(su.downloadedBytes)+' / '+fmtBytes(su.totalBytes)+'（'+su.percent+'%）'+(su.downloadVia?('，经 '+su.downloadVia):'')+'…核心保持运行，下载完成后需点「重启并安装」';}
+ if(su.phase==='downloading'){prog.className='st-info';prog.textContent='下载中：'+fmtBytes(Math.min(su.downloadedBytes,su.totalBytes||su.downloadedBytes))+' / '+fmtBytes(su.totalBytes)+'（'+su.percent+'%）'+(su.downloadVia?('，经 '+su.downloadVia):'')+'…核心保持运行，下载完成后需点「重启并安装」';}
  else if(su.phase==='verifying'){prog.className='st-info';prog.textContent='下载完成，正在校验安装包（SHA-256）…校验通过后需点「重启并安装」';}
  else if(su.phase==='ready'){prog.className='st-ok';prog.textContent='新版本 v'+su.targetVersion+' 已下载并校验通过（'+fmtBytes(su.totalBytes)+(su.downloadVia?('，经 '+su.downloadVia):'')+'），点「重启并安装」完成升级；安装时核心与 TUN 会短暂关闭，装完自动恢复';}
  else if(su.phase==='installing'){prog.className='st-info';prog.textContent='安装中：核心与 TUN 已暂时关闭，正在安装 v'+su.targetVersion+'，新守护起来后自动恢复，页面将自动刷新…';}
