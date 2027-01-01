@@ -134,19 +134,10 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
-  Pv: String;
-  HasWebView2: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
     Exec(ExpandConstant('{sys}\ie4uinit.exe'), '-show', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    // WebView2 运行时检测：缺失只提示不阻断（应用窗口不可用时守护自动回退浏览器）。
-    // EdgeUpdate 客户端注册在 WOW6432Node（32 位注册表视图），64 位视图作兜底同查。
-    HasWebView2 := RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Pv) and (Pv <> '') and (Pv <> '0.0.0.0');
-    if not HasWebView2 then
-      HasWebView2 := RegQueryStringValue(HKEY_LOCAL_MACHINE, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Pv) and (Pv <> '') and (Pv <> '0.0.0.0');
-    if not HasWebView2 then
-      SuppressibleMsgBox('未检测到 WebView2 运行时，应用窗口将不可用（会自动回退浏览器打开），建议安装：https://developer.microsoft.com/microsoft-edge/webview2/', mbInformation, MB_OK, IDOK);
     // 装 TUN 计划任务：查退出码，失败明示步骤与日志路径。提示必须用
     // SuppressibleMsgBox：Code 段 MsgBox 不受 /SUPPRESSMSGBOXES 抑制，
     // 在线更新时 setup 以 SYSTEM 在会话 0 运行，弹框无人点会挂死并占

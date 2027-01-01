@@ -150,7 +150,9 @@ table.nodes td.addr{color:var(--muted);max-width:260px;overflow:hidden;text-over
 #statusBar select{width:auto;background:#ffffff;color:#1e293b;border:1px solid #cbd5e1;padding:4px 6px;font-size:12px}
 #statusBar .dim{color:#64748b}
 #sbNode{flex:1 1 auto;min-width:220px}
-#sbTraffic{font-variant-numeric:tabular-nums}
+#sbSpeed,#sbTotal{font-variant-numeric:tabular-nums}
+#sbDot{width:10px;height:10px;border-radius:50%;background:#94a3b8;flex:none}
+#sbDot.blue{background:#2563eb}#sbDot.green{background:#16a34a}#sbDot.yellow{background:#eab308}#sbDot.gray{background:#94a3b8}
 body{padding-bottom:46px;overflow-x:hidden}
 .helpbtn{width:26px;height:26px;padding:0;border-radius:50%;background:#fff;color:var(--accent);border:1px solid var(--border-strong);font-weight:700;font-size:14px;flex:none}
 .helpbtn:hover{background:var(--accent-bg);border-color:var(--accent)}
@@ -243,7 +245,7 @@ input,textarea{max-width:100%}
  .toolbar input[type=search]{width:100%}
  .geofiles .gf .gname{min-width:0}
  /* 窄屏状态栏：端口与流量让位给节点名（状态栏仍 right:0、仅节点页，定案不变） */
- #sbPorts,#sbTraffic{display:none}
+ #sbPorts,#sbSpeed,#sbTotal{display:none}
  #sbNode{min-width:0}
 }
 </style></head>
@@ -354,12 +356,12 @@ input,textarea{max-width:100%}
  <button id="tunReinstallBtn" class="hidden" onclick="withBusy(this,installTun)">一键重装辅助服务（更新 TUN 内 sing-box）</button>
  <button id="tunBtn" class="primary hidden" onclick="toggleTun()">开启 TUN</button></div>
  <div class="muted hidden" id="tunRetryInfo" style="margin-top:6px;color:#92400e"></div>
- <div class="desc" style="margin-top:6px">开启后全机流量进代理（终端、Docker、不认系统代理的软件也走），国内与内网直连。TUN 与系统代理互斥；停止核心时 TUN 自动关闭并恢复路由。安装需下载 sing-box 时会依次尝试 HapFQ 核心、系统代理、直连；开启 TUN 前请关闭其他 VPN 的 TUN/全局模式，避免双 TUN 冲突。</div></div>
+ <div class="desc" style="margin-top:6px">开启后全机流量进代理（终端、Docker、不认系统代理的软件也走），国内与内网直连。核心、TUN、系统代理是三个独立开关：开 TUN 时核心没开会自动先开核心；TUN 与系统代理可同时开（流量实际由 TUN 捕获，系统代理设置保留，关 TUN 后立即接续）；停止核心时先关 TUN、再关系统代理、最后停核心。安装需下载 sing-box 时会依次尝试 HapFQ 核心、系统代理、直连；开启 TUN 前请关闭其他 VPN 的 TUN/全局模式，避免双 TUN 冲突。</div></div>
 <div class="card"><h3>系统代理</h3>
 <p class="row"><span class="flabel">系统代理</span><span class="muted" id="sysproxyState">读取中…</span>
 <select id="sysproxyMode" style="width:auto"><option value="global">全局（SOCKS 19490）</option><option value="rule">规则（规则口 19492，国内直连）</option></select>
 <button onclick="withBusy(this,toggleSysProxy)" id="sysproxyBtn">开启系统代理</button>
-<span class="desc">停止核心时自动关闭；与 TUN 二选一</span></p></div>
+<span class="desc">独立开关：核心没开时开系统代理会自动先开核心；可与 TUN 同时开（TUN 捕获流量时系统代理保留在位）；停止核心时自动关闭</span></p></div>
 <div class="card"><h3>IP 转发网关模式</h3>
  <div class="row"><span>状态：</span><span class="muted" id="gwState">读取中…</span>
  <button id="gwBtn" onclick="toggleGateway()">开启网关模式</button></div>
@@ -402,10 +404,8 @@ HTTP <input id="portHttp" type="number" min="1024" max="65535" style="width:90px
 <p class="row"><button onclick="withBusy(this,changePassword)">修改密码</button> <span class="desc">修改成功后全部设备需重新登录</span></p></div>
 <div class="card"><h3>菜单栏/托盘快捷控制</h3>
 <p class="row"><span class="flabel">托盘图标</span><select id="advTrayEnabled" style="width:auto"><option value="true">开（菜单栏/系统托盘常驻）</option><option value="false">关</option></select>
-<span class="desc">Mac 菜单栏 / Windows 系统托盘的 FQ 图标：灰=核心关、蓝=核心开、绿=TUN 开、黄=TUN 恢复中；点开可开关核心/TUN/系统代理、切换节点、重启守护。保存后立即生效，不重启核心</span></p>
+<span class="desc">Mac 菜单栏 / Windows 系统托盘的 FQ 图标：灰=核心关、蓝=核心开、绿=核心+TUN、黄=核心+系统代理（启动中/异常也黄）；点图标弹菜单，可独立开关核心/TUN/系统代理、切换节点、重启守护，「打开 HapFQ 页面」用系统浏览器打开页面。保存后立即生效，不重启核心</span></p>
 <p class="desc">在托盘菜单点「退出托盘」等于关这里的开关；想恢复图标时回到这里重新打开。守护重启/在线更新后托盘按此开关自动恢复</p>
-<p class="row"><span class="flabel">页面打开方式</span><select id="advPageOpenMode" style="width:auto"><option value="window">应用窗口</option><option value="browser">浏览器</option></select>
-<span class="desc">应用窗口：托盘菜单、桌面图标打开独立 HapFQ 窗口（无地址栏）；浏览器：回到旧行为，点开系统浏览器标签。保存后立即生效，不重启核心</span></p>
 <p class="row"><button onclick="withBusy(this,saveAdvSettings)">保存并生效</button></p></div>
 <div class="card"><h3>紧急恢复</h3>
 <p class="desc" id="rescueIntro">页面打不开时双击桌面上的「HapFQ紧急恢复」即可（停 TUN、停核心、关系统代理、拉起守护并打开页面）。也可以在终端执行下面这条命令，效果相同。</p>
@@ -482,12 +482,14 @@ DNS 劫持 <select id="advDnsHijack" style="width:auto"><option value="yes">开<
 <div id="tourShade"><div id="tourSpot"></div><div id="tourTip"><h4 id="tourTitle"></h4><p id="tourText"></p><div class="row"><span class="step" id="tourStep"></span><button class="ghost" onclick="endTour()">跳过</button><button class="ghost" id="tourPrev" onclick="tourGo(-1)">上一步</button><button id="tourNext" onclick="tourGo(1)">下一步</button></div></div></div>
 <footer id="statusBar">
 <span class="sb dim" id="sbPorts">本地端口读取中…</span>
+<span class="sb"><span id="sbDot" class="gray" title="灰=核心关、蓝=核心开、绿=核心+TUN、黄=核心+系统代理"></span><button id="sbCoreBtn" onclick="sbCoreClick()">核心 读取中…</button></span>
 <span class="sb"><button id="sbTunBtn" onclick="sbTunClick()">TUN 读取中…</button></span>
 <span class="sb">系统代理 <select id="sbSysMode" onchange="sbSysChange()"><option value="off">关</option><option value="rule">规则</option><option value="global">全局</option></select></span>
 <span class="sb">分流 <select id="sbRuleMode" onchange="sbRuleChange()"><option value="whitelist">白名单</option><option value="blacklist">黑名单</option><option value="gfwlist">GFWList</option><option value="global">全局</option><option value="rules">自定义</option></select></span>
 <span class="sb" id="sbNode">未连接节点</span>
 <span class="sb hidden" id="sbGateway"></span>
-<span class="sb" id="sbTraffic"></span>
+<span class="sb" id="sbSpeed">速度 ↑0 B/s ↓0 B/s</span>
+<span class="sb" id="sbTotal">累计 ↑0 B ↓0 B</span>
 </footer>
 </div>
 <div id="shareModal" style="position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;z-index:50">
@@ -565,45 +567,6 @@ const toastCore=createToastCore({max:3,onChange:renderToasts});
 function toast(msg,kind='info',ms,opts){
  const e=toastCore.show(msg,kind,ms,opts&&opts.key);
  return {update:(m,k='ok',ms2)=>{toastCore.update(e,m,k,ms2);},setText:(m)=>toastCore.setText(e,m),close:()=>toastCore.close(e)};}
-/*DOWNLOAD-TOAST-BEGIN*/
-// 下载提示状态机（3.0.0-rc.5 建、3.0.5 多条目化，与 hapfq-core
-// download_toast_transition 逐条目同构）：每个下载一条提示——开始建、
-// 进度更新同一元素、完成变「已下载到 <路径>」3 秒消失、失败 5 秒消失；
-// 60 秒无回调转「下载状态未知」（finishedStale 非终态，迟到完成仍显示
-// 已下载路径）；点 × 后该条目回调全忽略。原生事件不带下载 ID，按路径
-// 匹配、无路径按 FIFO 取最旧进行中条目（与核心 resolve_download_path
-// 同口径）。条目上限 3 条，超出合并最旧（关闭其提示并移除）。
-let dlToasts=[],dlSeq=0;
-function dlNewEntry(){while(dlToasts.length>=3){const old=dlToasts.shift();if(old.timer)clearTimeout(old.timer);if(old.entry)toastCore.close(old.entry);}const d={state:'active',entry:null,path:'',timer:null,key:'download:'+(++dlSeq)};dlToasts.push(d);return d;}
-function dlArmStale(d){if(d.timer)clearTimeout(d.timer);d.timer=setTimeout(()=>{if(d.state==='active'){d.state='finishedStale';if(d.entry&&!d.entry.dead)toastCore.update(d.entry,'下载状态未知，请到下载目录确认','info',4000);}},60000);}
-function dlMatchDone(path){
- if(path){const m=dlToasts.find(d=>d.path===path&&(d.state==='active'||d.state==='finishedStale'));if(m)return m;
-  const done=dlToasts.find(d=>d.path===path&&(d.state==='finished'||d.state==='dismissed'));if(done)return done;}
- return dlToasts.find(d=>d.state==='active')||dlToasts.find(d=>d.state==='finishedStale')||null;}
-window.__hapfqDownloadEvent=function(kind,text){
- // 用户点 × 关闭的进行中条目转 dismissed（toastCore.update 对 dead 条目会复活，故先查 dead 再动作）
- dlToasts.forEach(d=>{if(d.state==='active'&&d.entry&&d.entry.dead){d.state='dismissed';if(d.timer)clearTimeout(d.timer);}});
- if(kind==='started'){const d=dlNewEntry();d.entry=toastCore.show('正在下载…','info',undefined,d.key);dlArmStale(d);return;}
- if(kind==='progress'){
-  if(text&&dlToasts.some(d=>d.state==='dismissed'&&d.path===text))return;
-  let d=null;if(text)d=dlToasts.find(x=>x.state==='active'&&x.path===text);if(!d)d=dlToasts.find(x=>x.state==='active');
-  const msg=text?('正在下载到：'+text):'正在下载…';
-  if(!d){d=dlNewEntry();d.entry=toastCore.show(msg,'info',undefined,d.key);}else toastCore.setText(d.entry,msg);
-  if(text)d.path=text;dlArmStale(d);return;}
- if(kind==='done'||kind==='failed'){const ok=kind==='done';
-  const msg=ok?(text?('已下载到：'+text):'下载已完成'):(text?('下载失败：'+text):'下载失败，请重试');
-  const k=ok?'ok':'err',ms=ok?3000:5000;
-  const d=dlMatchDone(text||'');
-  if(!d){if(dlToasts.length)return;const nd=dlNewEntry();nd.state='finished';nd.path=text||'';nd.entry=toastCore.show(msg,k,ms,nd.key);return;}
-  if(d.state==='finished'||d.state==='dismissed')return;
-  if(d.timer)clearTimeout(d.timer);
-  // finishedStale 的提示可能已自动消失（dead）：迟到完成新建提示报路径
-  if(d.entry&&!d.entry.dead)toastCore.update(d.entry,msg,k,ms);else d.entry=toastCore.show(msg,k,ms,d.key);
-  if(text)d.path=text;d.state='finished';return;}
- if(kind==='stale'){const d=dlToasts.find(x=>x.state==='active');if(d){if(d.timer)clearTimeout(d.timer);d.state='finishedStale';if(d.entry&&!d.entry.dead)toastCore.update(d.entry,'下载状态未知，请到下载目录确认','info',4000);}}};
-// 页面触发下载（导出类）：应用窗口走状态机建提示，浏览器保持原生下载+原提示
-function hapfqDownloadBegin(){if(window.ipc)window.__hapfqDownloadEvent('started','');}
-/*DOWNLOAD-TOAST-END*/
 /*DIALOG-CORE-BEGIN*/
 // 自定义弹窗核心（纯逻辑，可单测）：FIFO 队列一次只显示一个；
 // 同 key 的弹窗去重（连点只出一个）；取消值按类型：confirm→false、input→null、alert→undefined。
@@ -657,14 +620,7 @@ let token=localStorage.getItem('hapfq_token')||'';
 let lastBootId='';let serverAllowLanUi=null;let envOverrideFlag=false;
 let stateData=null;
 async function api(path,opt={}){const{timeoutMs,...rest}=opt;let ctrl=null,timer=null;if(timeoutMs&&window.AbortController){ctrl=new AbortController();timer=setTimeout(()=>ctrl.abort(),timeoutMs);}
- let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token,...(window.ipc?{'X-HapFQ-Surface':'window'}:{})},...rest,...(ctrl?{signal:ctrl.signal}:{})});}catch(e){if(timer)clearTimeout(timer);throw new Error(ctrl&&ctrl.signal.aborted?'守护响应超时，稍后重试':'连不上守护（页面或守护可能正在重启），稍后重试');}if(timer)clearTimeout(timer);let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
- // 页面面互斥自愈（3.0.5）：打开方式被切换后旧页面面（浏览器残留标签/
- // 残留应用窗口）API 被 403 拒绝，刷新页面落到当前模式的提示页/正常页；
- // sessionStorage 记上次重载时刻，3 秒内不重复，防刷新循环
- if(r.status===403&&j&&(j.code==='app-window-mode'||j.code==='browser-mode')){
-  let last=0;try{last=+sessionStorage.getItem('hapfq_surface_reload_at')||0;}catch(e){}
-  if(Date.now()-last>3000){try{sessionStorage.setItem('hapfq_surface_reload_at',String(Date.now()));}catch(e){}location.reload();}
-  throw new Error(j.error||'页面打开方式已切换，正在刷新…');}
+ let r;try{r=await fetch('/api/'+path,{headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},...rest,...(ctrl?{signal:ctrl.signal}:{})});}catch(e){if(timer)clearTimeout(timer);throw new Error(ctrl&&ctrl.signal.aborted?'守护响应超时，稍后重试':'连不上守护（页面或守护可能正在重启），稍后重试');}if(timer)clearTimeout(timer);let j;try{j=await r.json();}catch(e){throw new Error('守护返回了无法识别的响应（HTTP '+r.status+'）');}
  if(r.status===401){if(path==='login'||path==='account')throw new Error(j.error||'登录失败');
   token='';localStorage.removeItem('hapfq_token');$('app').classList.add('hidden');$('loginCard').classList.remove('hidden');throw new Error('登录已失效，请重新登录');}
  if(!j.ok){const err=new Error(j.error||'error');err.code=j.code;err.errors=j.errors;err.status=r.status;throw err;}return j.data;}
@@ -737,7 +693,7 @@ const TOUR=[
  {sel:'.importcard',title:'一、导入节点',text:'把机场订阅链接或节点链接粘贴到这里，点「导入」。也可以用二维码图片导入。'},
  {sel:'#subTabs',fallback:'.tablewrap',title:'二、选择节点',text:'点任意节点即可固定使用该节点；切到某个分组标签页，点「自动选最快」可让程序实时探测候选节点、自动用当前最快的出口。'},
  {sel:'.coreswitch',title:'三、打开核心开关',text:'打开顶部的核心开关，代理核心开始运行。关掉它会一步关掉核心、TUN 和系统代理。'},
- {sel:'#sbTunBtn',selEnd:'#sbRuleMode',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'在底部状态栏二选一：开 TUN 让全机流量走代理，或开系统代理（规则/全局）。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
+ {sel:'#sbTunBtn',selEnd:'#sbRuleMode',fallback:'#statusBar',title:'四、开 TUN 或系统代理',text:'底部状态栏是核心、TUN、系统代理三个独立开关：开 TUN 让全机流量走代理，或开系统代理（规则/全局），也可以都开（流量由 TUN 捕获）。核心没开时开 TUN/系统代理会自动先开核心。旁边的「分流」选择白名单、黑名单等分流方式。到这里就可以正常上网了。'}];
 let tourIdx=0;
 function startTour(){switchTab('nodes');tourIdx=0;$('tourShade').classList.add('on');tourShow();}
 function endTour(){$('tourShade').classList.remove('on');}
@@ -866,6 +822,25 @@ function renderNodes(){if(!stateData)return;closeAllMenus();let conn=(stateData.
  const newTw=document.querySelector('.tablewrap');if(newTw){newTw.scrollTop=keepSt;newTw.scrollLeft=keepSl;}fitTable();
  updateStatusBits(conn);
 }
+// 三开关独立状态机渲染（3.1.0）：圆点颜色与托盘图标同源
+// （守护 switches/icon 单一派生）；核心按钮反映核心开关态，
+// TUN/系统代理各自独立（starting/failed 明示，不冒充已开）
+function switchLabel(name,st){
+ if(!st)return name+' 读取中…';
+ if(st.state==='on')return name+' 已开启';
+ if(st.state==='starting')return name+' 启动中…';
+ if(st.state==='stopping')return name+' 停止中…';
+ if(st.state==='failed')return name+' 失败';
+ return name+' 已关闭';}
+function renderSwitches(d){
+ const sw=d&&d.switches;const dot=$('sbDot');
+ if(dot&&d&&d.icon){dot.className=d.icon;dot.title='灰=核心关、蓝=核心开、绿=核心+TUN、黄=核心+系统代理（启动中/异常也黄）';}
+ const cb=$('sbCoreBtn');
+ if(cb&&sw&&sw.core){cb.textContent=switchLabel('核心',sw.core);cb.classList.toggle('on',sw.core.state==='on');cb.classList.toggle('retrying',sw.core.state==='starting'||sw.core.state==='stopping'||sw.core.state==='failed');cb.title=sw.core.state==='failed'?('核心失败：'+(sw.core.reason||'未知')):(sw.core.state==='on'?'点此停止核心（先关 TUN、再关系统代理、最后停核心）':'点此启动核心');}
+ const sb=$('sbTunBtn');
+ if(sb&&sw&&sw.tun&&sw.tun.state==='failed'){sb.textContent='TUN 失败';sb.title='TUN 失败：'+(sw.tun.reason||'未知');}
+}
+async function sbCoreClick(){const on=!!(stateData&&stateData.running);if(on){await stopCore();}else{await startCore();}refresh();}
 function updateStatusBits(conn){
  const curNode=findNode(conn||(connInfo()||{}).locator);
  const autoName=(stateData.connectedServer&&stateData.connectedServer[0]&&stateData.connectedServer[0].name)||'';
@@ -886,7 +861,7 @@ let coreNoticeSeq=0;
 function renderCoreNotice(d){const n=d&&d.coreNotice;if(!n||!n.seq||n.seq===coreNoticeSeq)return;coreNoticeSeq=n.seq;if(n.text)toast(n.text,n.kind==='ok'?'ok':'err',9000,{key:'core-notice'});}
 function renderRulesetWarnings(d){const p=$('rsWarnPill');if(!p)return;const w=(d&&d.rulesetWarnings)||[];if(!w.length){p.classList.add('hidden');return;}p.classList.remove('hidden');p.textContent='规则集部分生效（'+w.length+'）';p.title=w.join('\n')+'\n点此去分流规则页看详情';}
 function renderTrayPill(d){const p=$('trayPill');if(!p)return;if(d&&d.trayEnabled===false)p.classList.remove('hidden');else p.classList.add('hidden');}
-async function restoreTray(){try{const d=await api('page/restore-tray',{method:'POST',body:'{}'});const el=$('advTrayEnabled');if(el)el.value='true';toast(d&&d.openMode==='browser'?'托盘已重新打开，图标马上出现':'托盘已重新打开，窗口马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
+async function restoreTray(){try{const d=await api('page/restore-tray',{method:'POST',body:'{}'});const el=$('advTrayEnabled');if(el)el.value='true';toast('托盘已重新打开，图标马上出现','ok');refresh();}catch(e){toast('恢复托盘失败：'+e.message,'err');}}
 async function pollStatus(){
  if(!token||pollInFlight)return;pollInFlight=true;
  try{await pollStatusInner();}finally{pollInFlight=false;}}
@@ -896,7 +871,7 @@ async function pollStatusInner(){
  try{
   const d=await api('state',{timeoutMs:10000});
   const was=lastRunning;lastRunning=!!d.running;
-  stateData=d;renderRescueEntry(d.rescueEntry);renderSaveError(d);renderCoreNotice(d);renderRulesetWarnings(d);renderTrayPill(d);
+  stateData=d;renderRescueEntry(d.rescueEntry);renderSaveError(d);renderCoreNotice(d);renderRulesetWarnings(d);renderTrayPill(d);renderSwitches(d);
   daemonUpUI(); // 守护已恢复：显式清宕机标记，不等整页刷新（D7）
   if(was!==null&&was!==lastRunning){refresh();return;}
   updateStatusBits();loadTun();loadSysProxy();pollSpeedtest();loadPorts();
@@ -938,7 +913,7 @@ function copyRescue(){const t=$('rescueCmd').textContent;const done=()=>{$('resc
 function toggleLogPanel(){logOpen=!logOpen;$('logs').style.display=logOpen?'':'none';$('logToggle').classList.toggle('closed',!logOpen);fitTableSoon();}
 let portsDirty=false;
 function markPortsDirty(){portsDirty=true;const m=$('portsMsg');if(m)m.textContent='有未保存的修改';}
-async function loadPorts(){try{const p=await api('ports');$('sbPorts').textContent='本地 socks:'+p.socks5+' http:'+p.http+' 规则:'+p.httpWithPac;
+async function loadPorts(){try{const p=await api('ports');const sbp=$('sbPorts');sbp.textContent='本地 socks:'+p.socks5+' http/https:'+p.http+' 规则:'+p.httpWithPac;sbp.title='https 走 http 口的 CONNECT 隧道，同一端口';
  const ps=$('portSocks');if(ps&&!portsDirty){ps.value=p.socks5;$('portHttp').value=p.http;$('portRule').value=p.httpWithPac;const pu=$('portUi');if(pu)pu.value=p.uiPort;}
  const sm=$('sysproxyMode');if(sm&&sm.options.length>=2){sm.options[0].text='全局（SOCKS '+p.socks5+'）';sm.options[1].text='规则（规则口 '+p.httpWithPac+'，国内直连）';syncCselLabels();}}catch(e){const sb=$('sbPorts');if(sb&&sb.textContent.includes('读取中'))sb.textContent='本地端口读取失败，自动重试中…';}}
 async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp').value,httpWithPac=+$('portRule').value,uiPort=+$('portUi').value;
@@ -956,7 +931,7 @@ async function savePorts(){const socks5=+$('portSocks').value,http=+$('portHttp'
 // （最多约 25 秒）：bootId 变化且 bindAddr 口==旧口 → 回退已发生，
 // 不跳转、明说并刷新（coreNotice 也会弹）；同源连续 3 次无应答 →
 // 守护已迁走，跳 http://<当前 hostname>:<新口>/（局域网访问保留
-// hostname，不写死 127.0.0.1；应用窗口内走窗口内导航）；超时仍
+// hostname，不写死 127.0.0.1）；超时仍
 // 同 bootId 应答 → 提示稍候刷新、留在原页。
 async function pollUiPortMigration(newPort,oldPort,oldBoot,t){const host=location.hostname||'127.0.0.1';
  const bindPortOf=a=>{const m=/:(\d+)\s*$/.exec(a||'');return m?+m[1]:0;};
@@ -994,8 +969,8 @@ async function downloadRescueEntry(){try{const r=await fetch('/api/rescue/entry'
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('下载失败');
  const cd=r.headers.get('Content-Disposition')||'';const m8=/filename\*=UTF-8''([^;]+)/.exec(cd);const m=/filename="?([^";]+)"?/.exec(cd);const fname=m8?decodeURIComponent(m8[1]):(m?m[1]:'HapFQ紧急恢复.command');
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);if(window.ipc)hapfqDownloadBegin();else toast('已下载，把文件移到桌面后双击即可恢复','ok',6000);}catch(e){toast(e.message,'err')}}
-async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderSaveError(stateData);renderCoreNotice(stateData);renderRulesetWarnings(stateData);renderTrayPill(stateData);renderNodes();renderRulesets();renderProcessRules();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);toast('已下载，把文件移到桌面后双击即可恢复','ok',6000);}catch(e){toast(e.message,'err')}}
+async function refresh(){try{stateData=await api('state');renderRescueEntry(stateData.rescueEntry);renderSaveError(stateData);renderCoreNotice(stateData);renderRulesetWarnings(stateData);renderTrayPill(stateData);renderSwitches(stateData);renderNodes();renderRulesets();renderProcessRules();loadSysProxy();loadTun();loadSubAuto();loadLogs();loadPorts();loadNet();if(!advLoaded)loadAdvSettings();
  const r=await api('rules');applyRulesMeta(r);if(!coreUpdLoaded)loadCoreUpdates();}catch(e){if(/登录已失效/.test(e.message))return;$('groups').innerHTML='<div class="card">'+esc(e.message)+'</div>';loadSysProxy();loadSubAuto();}}
 // 页面自愈：守护更新/重启后 bootId 变化，说明内存里跑的可能是旧前端 JS，
 // 自动刷新一次拿新页面（同 bootId 只刷一次防循环；更新安装流程进行中不抢刷，
@@ -1180,7 +1155,7 @@ async function downloadDiagnostics(){try{const r=await fetch('/api/diagnostics',
  if(r.status===401){token='';localStorage.removeItem('hapfq_token');location.reload();return;}
  if(!r.ok)throw new Error('导出失败');
  const cd=r.headers.get('Content-Disposition')||'';const m=/filename="?([^";]+)"?/.exec(cd);const fname=m?m[1]:'hapfq-diagnostics.md';
- const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);if(window.ipc)hapfqDownloadBegin();else toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
+ const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);toast('诊断报告已导出（已脱敏）','ok');}catch(e){toast(e.message,'err')}}
 const CARET_SVG='<svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>';
 function syncCselLabels(){document.querySelectorAll('select[data-csel]').forEach(sel=>{if(sel._cselSync)sel._cselSync();});}
 function closeCselMenus(){document.querySelectorAll('.cselmenu.open').forEach(m=>m.classList.remove('open'));}
@@ -1347,7 +1322,6 @@ async function loadAdvSettings(){if(advDirty&&advLoaded)return;try{const s=await
  $('advPortSharing').value=s.portSharing?'true':'false';
  $('advAllowLanUi').value=s.allowLanUi?'true':'false';
  const trayEl=$('advTrayEnabled');if(trayEl&&document.activeElement!==trayEl)trayEl.value=s.trayEnabled===false?'false':'true';
- const omEl=$('advPageOpenMode');if(omEl&&document.activeElement!==omEl)omEl.value=s.pageOpenMode==='browser'?'browser':'window';
  $('advAutoSpeedtest').value=String([1,3,6,12,24].includes(s.autoSpeedtestIntervalHours)?s.autoSpeedtestIntervalHours:0);
  $('advTunExclude').value=s.tunExcludeProcesses||'';
  $('advSubRoute').value=s.proxyModeWhenSubscribe==='direct'?'direct':'proxy';
@@ -1375,19 +1349,14 @@ async function saveAdvSettings(){try{const s=await api('settings');
  s.dnsHijack=$('advDnsHijack').value;
  s.autoStrategy=$('advAutoStrategy').value;
  const trayEl=$('advTrayEnabled');if(trayEl)s.trayEnabled=trayEl.value==='true';
- const omEl=$('advPageOpenMode');const prevOpenMode=s.pageOpenMode==='browser'?'browser':'window';if(omEl)s.pageOpenMode=omEl.value==='browser'?'browser':'window';
  const sd=await api('settings',{method:'PUT',body:JSON.stringify(s)});
  advDirty=false;
- // 一次保存只出一条提示：打开方式切换说明并入结尾提示，不再叠两条
- let modeNote='';
- if(window.ipc&&prevOpenMode!=='browser'&&s.pageOpenMode==='browser')modeNote='正在切换到浏览器页面…';
- if(!window.ipc&&prevOpenMode==='browser'&&s.pageOpenMode!=='browser')modeNote='应用窗口正在打开…';
  const v=await loadVersion();
  const setMsg=m=>{['advMsg','advMsg2'].forEach(id=>{const e=$(id);if(e)e.textContent=m;});};
- if(sd&&sd.warning){setMsg('已保存');toast(sd.warning+(modeNote?'；'+modeNote:''),'info',8000);}
- else if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效'+(modeNote?'；'+modeNote:''),'info',8000);}
- else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效'+(modeNote?'；'+modeNote:''),'info',8000);}
- else{setMsg('已保存');toast('设置已保存并生效'+(modeNote?'，'+modeNote:''),'ok',modeNote?6000:undefined);}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});toast('设置保存失败：'+e.message,'err',9000);}}
+ if(sd&&sd.warning){setMsg('已保存');toast(sd.warning,'info',8000);}
+ else if(v&&v.envOverride&&lanChanged){setMsg('已保存，但监听地址由 HAPFQ_ADDR 环境变量决定，改设置不生效');toast('已保存，但监听地址由 HAPFQ_ADDR 决定，改设置不生效','info',8000);}
+ else if(v&&v.restartNeeded){setMsg('已保存：局域网访问设置需重启守护生效');toast('已保存，点「立即重启守护」后生效','info',8000);}
+ else{setMsg('已保存');toast('设置已保存并生效','ok');}}catch(e){['advMsg','advMsg2'].forEach(id=>{const el=$(id);if(el)el.textContent=e.message;});toast('设置保存失败：'+e.message,'err',9000);}}
 async function shareNode(loc){return busyGuard('share:'+loc,async()=>{try{const d=await api('nodes/qr?locator='+encodeURIComponent(loc));
  $('shareTitle').textContent='分享节点：'+(d.name||'');
  $('shareQr').innerHTML=d.svg;$('shareLink').value=d.link||'';
@@ -1586,7 +1555,12 @@ setInterval(()=>{if(token&&!document.hidden&&$('logAuto').checked)loadLogs();},5
 // 自动组运行中时每 15 秒轻量刷新状态，让「当前出口」跟上 observatory 探测（不刷分流规则/日志，不打扰编辑）
 function fmtBytes(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';if(b<1073741824)return (b/1048576).toFixed(1)+' MB';return (b/1073741824).toFixed(2)+' GB'}
 let trafficSeq=0;
-async function pollTraffic(){if(!token||document.hidden)return;const seq=++trafficSeq;try{const t=await api('traffic',{timeoutMs:8000});if(seq!==trafficSeq)return;const sb=$('sbTraffic');if(sb)sb.textContent=t.running?('↑ '+fmtBytes(t.upRate)+'/s ↓ '+fmtBytes(t.downRate)+'/s · 本次 ↑'+fmtBytes(t.up)+' ↓'+fmtBytes(t.down)):('累计 ↑'+fmtBytes(t.totalUp)+' ↓'+fmtBytes(t.totalDown));}catch(e){}}
+async function pollTraffic(){if(!token||document.hidden)return;const seq=++trafficSeq;try{const t=await api('traffic',{timeoutMs:8000});if(seq!==trafficSeq)return;
+ // 速度与累计分开两组（用户 2026-12-31 红字）：速度是当前速率，
+ // 累计是历史总量（含本次），不再混在一行
+ const sp=$('sbSpeed'),tot=$('sbTotal');
+ if(sp)sp.textContent='速度 ↑'+fmtBytes(t.upRate||0)+'/s ↓'+fmtBytes(t.downRate||0)+'/s';
+ if(tot){tot.textContent='累计 ↑'+fmtBytes(t.totalUp||0)+' ↓'+fmtBytes(t.totalDown||0);tot.title='本次运行 ↑'+fmtBytes(t.up||0)+' ↓'+fmtBytes(t.down||0);}}catch(e){}}
 // ---------- 网关模式 ----------
 let gwState={enabled:false,active:false};
 async function loadGateway(){try{const d=await api('gateway');gwState=d;
@@ -1678,7 +1652,7 @@ function drawNodeBars(byNode){const cv=$('nodeCanvas');if(!cv)return;const {ctx,
   ctx.fillStyle='#16a34a';ctx.fillRect(padL+dw,y,uw,bh);
   ctx.fillStyle='#64748b';ctx.textAlign='left';ctx.fillText(fmtBytes(total),padL+dw+uw+6,y+bh-6);});}
 setInterval(pollTraffic,3000);
-async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);if(window.ipc)hapfqDownloadBegin();else toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
+async function downloadBackup(){try{const r=await fetch('/api/backup',{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw new Error('导出失败');const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='hapfq-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);toast('备份已导出','ok');}catch(e){toast(e.message,'err')}}
 async function restoreBackup(input){const f=input.files[0];input.value='';if(!f)return;if(!await confirmDialog({key:'restore-backup',title:'恢复备份',message:'恢复备份将覆盖当前全部节点、订阅、规则与设置（账号保留），且不可撤销。',confirmText:'恢复备份',danger:true}))return;return busyGuard('restore',()=>restoreBackupInner(f));}
 async function restoreBackupInner(f){const t=toast('正在恢复备份…','info',undefined,{key:'restore'});try{const text=await f.text();const r=await api('backup/restore',{method:'POST',body:text});t.update('恢复成功：'+r.nodes+' 个节点、'+r.subscriptions+' 个订阅','ok');if(r&&r.warning)toast(r.warning,'info',9000);refresh();}catch(e){t.update('恢复失败：'+e.message,'err',10000)}}
 setInterval(async()=>{if(document.hidden||!token||!stateData||!stateData.running)return;const cs=connInfo();if(!cs||!(cs.locator||'').startsWith('auto:'))return;
@@ -1687,103 +1661,15 @@ function syncBarHeight(){const bar=$('statusBar');if(!bar)return;const h=bar.off
 if(window.ResizeObserver)new ResizeObserver(syncBarHeight).observe($('statusBar'));
 window.addEventListener('resize',syncBarHeight);syncBarHeight();
 if(token){showApp();loadVersion();refresh();try{const t=sessionStorage.getItem('hapfq_tab');if(t){sessionStorage.removeItem('hapfq_tab');if(t!=='nodes')switchTab(t);}}catch(e){}}else{$('loginCard').classList.remove('hidden');}
-// 应用窗口中文右键菜单（3.0.0-rc.1）：wry 环境（window.ipc 存在）
-// 替代 WKWebView/WebView2 英文默认菜单；浏览器内保持原生菜单不动。
-// 复制走 clipboard API 兜底 execCommand；粘贴读剪贴板需权限，
-// 失败时提示用 ⌘V/Ctrl+V（与编辑菜单同路）
-(function(){
- if(!window.ipc)return;
- let menu=null;
- function closeMenu(){if(menu){menu.remove();menu=null;}}
- function editableOf(el){return el&&(/INPUT|TEXTAREA/.test(el.tagName)||el.isContentEditable)?el:null;}
- async function doCopy(selText){
-  const sel=selText||String(window.getSelection()||'');
-  if(!sel)return;
-  try{await navigator.clipboard.writeText(sel);toast('已复制','ok',2000);}
-  catch(e){document.execCommand('copy');toast('已复制','ok',2000);}
- }
- async function doPaste(target){
-  if(!target)return;
-  target.focus();
-  // 原生剪贴板优先（rc.2）：WKWebView/WebView2 的 readText 无宿主
-  // 授权大概率被拒；经 ipc 让托盘进程读系统剪贴板后回填
-  // __hapfqPaste。800ms 无回填再走 readText 与 ⌘V 提示兜底
-  const nativeText=await new Promise(resolve=>{
-   let done=false;
-   window.__hapfqPaste=t=>{if(!done){done=true;resolve(t);}};
-   try{window.ipc.postMessage('clipboard-read');}catch(e){}
-   setTimeout(()=>{if(!done){done=true;resolve(null);}},800);
-  });
-  if(nativeText!==null&&nativeText!==''){insertPasteText(target,nativeText);return;}
-  if(nativeText===''){toast('剪贴板是空的','info',3000);return;}
-  try{
-   const text=await navigator.clipboard.readText();
-   if(!text){toast('剪贴板是空的','info',3000);return;}
-   insertPasteText(target,text);
-  }catch(e){toast('读不到剪贴板，请按 ⌘V / Ctrl+V 粘贴','info',5000);}
- }
- function insertPasteText(target,text){
-  target.focus();
-  if(target.isContentEditable){document.execCommand('insertText',false,text);return;}
-  // number 等不支持选区的类型 setRangeText 会抛错（rc.2）：降级
-  // 直接赋值并派发 input，脏标记监听照样收到
-  try{
-   const s=target.selectionStart??target.value.length,e=target.selectionEnd??s;
-   target.setRangeText(text,s,e,'end');
-  }catch(err){target.value=text;}
-  target.dispatchEvent(new Event('input',{bubbles:true}));
- }
- function doSelectAll(target){
-  if(target){target.focus();target.select&&target.select();return;}
-  const r=document.createRange();r.selectNodeContents(document.body);
-  const s=window.getSelection();s.removeAllRanges();s.addRange(r);
- }
- document.addEventListener('contextmenu',e=>{
-  e.preventDefault();
-  closeMenu();
-  const target=editableOf(e.target);
-  // 右键当刻捕获选区文本：菜单点击的 mousedown 会清掉选区，复制必须用捕获值。
-  // 控件内选区不在 window.getSelection 里（rc.2）：input/textarea 改用
-  // selectionStart/selectionEnd 取值，否则输入框内「复制」恒灰
-  let selText=String(window.getSelection()||'');
-  if(!selText&&target&&typeof target.selectionStart==='number'&&target.selectionEnd>target.selectionStart){
-   selText=String(target.value||'').substring(target.selectionStart,target.selectionEnd);
-  }
-  const hasSel=!!selText;
-  const items=[
-   {label:'复制',enabled:hasSel,fn:()=>doCopy(selText)},
-   {label:'粘贴',enabled:!!target,fn:()=>doPaste(target)},
-   {label:'全选',enabled:true,fn:()=>doSelectAll(target)},
-   {label:'刷新页面',enabled:true,fn:()=>location.reload()},
-  ];
-  menu=document.createElement('div');
-  menu.onmousedown=ev=>ev.preventDefault(); // 保住选区与焦点，click 仍正常触发
-  menu.style.cssText='position:fixed;z-index:10000;background:#fff;color:#1e293b;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,.18);padding:4px;min-width:140px;font-size:14px';
-  items.forEach(it=>{
-   const d=document.createElement('div');d.textContent=it.label;
-   d.style.cssText='padding:7px 12px;border-radius:6px;'+(it.enabled?'cursor:pointer':'color:#94a3b8');
-   if(it.enabled){d.onmouseenter=()=>d.style.background='#f1f5f9';d.onmouseleave=()=>d.style.background='';d.onclick=()=>{closeMenu();it.fn();};}
-   menu.appendChild(d);
-  });
-  document.body.appendChild(menu);
-  const mw=menu.offsetWidth,mh=menu.offsetHeight;
-  menu.style.left=Math.min(e.clientX,window.innerWidth-mw-8)+'px';
-  menu.style.top=Math.min(e.clientY,window.innerHeight-mh-8)+'px';
- });
- document.addEventListener('click',e=>{if(menu&&!menu.contains(e.target))closeMenu();});
- document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu();});
- window.addEventListener('scroll',closeMenu,true);
-})();
-// 重复标签守护（3.0.0-rc.6，仅浏览器模式）：localStorage 单键心跳
+// 重复标签守护：localStorage 单键心跳
 // {tabId,bootId,at}，持有标签 1.5 秒续约、15 秒过期（3.0.5 放宽，
 // 后台标签定时器被节流时 5 秒易误接管）；持有者 bootId 与本标签
 // 不同（守护重启过）直接接管。判定与核心
 // hapfq_core::tray::tab_guard_action 同构（改判定两边同改）。
-// 应用窗口（window.ipc）不启用、不写心跳。检测到他人新鲜持有时
+// 检测到他人新鲜持有时
 // 本标签全屏提示，可点「继续在此标签使用」强制接管（旧标签下次
 // 续约反显提示）；不自动关标签（脚本关不了非脚本开的标签）。
 (function(){
- if(window.ipc)return;
  const KEY='hapfq_tab_heartbeat',RENEW=1500,STALE=15000;
  let tabId=sessionStorage.getItem('hapfq_tab_id');
  if(!tabId){tabId=Math.random().toString(36).slice(2)+Date.now().toString(36);sessionStorage.setItem('hapfq_tab_id',tabId);}

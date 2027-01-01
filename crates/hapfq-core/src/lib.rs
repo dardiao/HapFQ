@@ -24,6 +24,7 @@ pub mod singbox_gen;
 pub mod speedtest;
 pub mod state;
 pub mod subscription;
+pub mod switches;
 pub mod traffic;
 pub mod tray;
 pub mod unlock;

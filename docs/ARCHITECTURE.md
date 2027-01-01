@@ -1,6 +1,6 @@
 # HapFQ 架构
 
-HapFQ 是 macOS 上的代理客户端管理面：守护服务 + 内嵌 Web UI + 外部核心子进程。
+HapFQ 是 macOS / Windows 上的代理客户端管理面：守护服务 + 浏览器页面（内嵌 Web UI）+ 托盘 + 外部核心子进程。3.1.0 起不再内嵌应用窗口，页面只在系统浏览器打开。
 协议握手不自研，Xray（vmess/vless/trojan/ss 等）与 sing-box（anytls/hysteria2/tuic、TUN）
 以独立二进制子进程运行，HapFQ 只负责节点与订阅管理、配置生成、进程与系统代理/TUN 编排。
 
@@ -12,9 +12,12 @@ HapFQ 是 macOS 上的代理客户端管理面：守护服务 + 内嵌 Web UI + 
   - `xray_gen` / `singbox_gen`：把状态与规则翻译成核心 JSON 配置（纯函数，可单测）
   - `state` / `setting`：持久状态（SQLite 单行 JSON）与端口设置
   - `core_mgr` / `speedtest`：核心子进程管理与延迟探测
+  - `switches`：核心/TUN/系统代理三开关独立状态机（纯函数：开 TUN/系统代理自动先开核心、关核心按 TUN→系统代理→核心顺序、双开允许；托盘图标/页面圆点/API icon 同一派生）
+  - `tray`：托盘快照类型与纯逻辑（菜单可用态、状态行、TUN 分类）
 - `hapfq-server`（守护）
   - axum API（自有命名，信封 `{ok,data}` / `{ok:false,error}`，Bearer 鉴权）
-  - 核心生命周期、sing-box/规则集下载、macOS 系统代理、TUN 客户端、存活巡检与启动对账
+  - 核心生命周期、sing-box/规则集下载、系统代理、TUN 客户端、存活巡检与启动对账
+  - `tray_client.rs`：托盘子进程（菜单与四色图标；打开页面开系统浏览器，不内嵌窗口）
   - `helper.rs`：独立特权进程（Unix socket），只负责以 root 拉起 sing-box TUN 并看守
   - `ui.html`：内嵌单文件 Web UI
 

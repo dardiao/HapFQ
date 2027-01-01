@@ -1,7 +1,13 @@
-//! 托盘快捷控制（2.6.0）：守护与托盘进程共用的状态类型与纯逻辑。
+//! 托盘快捷控制：守护与托盘进程共用的状态类型与纯逻辑。
 //! 守护经 /api/tray/* 提供状态与开关操作，托盘进程轮询渲染菜单与图标。
+//! 3.1.0 起页面只在系统浏览器打开，托盘不再内嵌任何窗口；
+//! 核心/TUN/系统代理三开关的状态机在 switches 模块。
 
 use serde::{Deserialize, Serialize};
+
+fn default_icon_state() -> crate::switches::IconState {
+    crate::switches::IconState::Gray
+}
 
 /// TUN 状态（与页面状态栏 displayState 同口径同优先级）：
 /// 关 / 运行中 / 恢复中（守护重启恢复进行中）/ 恢复重试中（看门狗退避重试）/
@@ -48,25 +54,14 @@ pub fn tun_effective_on(enabled: bool, state: TunState) -> bool {
     enabled && state != TunState::Suppressed
 }
 
-/// 托盘图标状态：核心关=灰、核心开 TUN 关/待启动=蓝、TUN 恢复中/恢复重试中=黄、TUN 开=绿。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayIconState {
-    Gray,
-    Blue,
-    Yellow,
-    Green,
-}
+/// 托盘图标四态：与 switches::IconState 同一类型同一派生
+/// （灰=核心关、蓝=核心开、绿=核心+TUN、黄=核心+系统代理或
+/// 任一开关过渡/失败），托盘图标、核心圆点、页面状态栏圆点、
+/// API icon 字段共用 switches::icon_state，不再各算各的。
+pub use crate::switches::IconState as TrayIconState;
 
-pub fn tray_icon_state(core_running: bool, tun: TunState) -> TrayIconState {
-    if !core_running {
-        return TrayIconState::Gray;
-    }
-    match tun {
-        TunState::Running => TrayIconState::Green,
-        TunState::Restoring | TunState::Recovering => TrayIconState::Yellow,
-        // 已停（救援后）/待启动与关同色：核心开、TUN 未运行且无恢复动作在进行，不黄着假装恢复中
-        TunState::Off | TunState::Suppressed | TunState::PendingStart => TrayIconState::Blue,
-    }
+pub fn tray_icon_state(core_running: bool, tun: TunState, sys_proxy_on: bool) -> TrayIconState {
+    crate::switches::icon_state(&crate::switches::Switches::from_probed(core_running, tun, sys_proxy_on))
 }
 
 /// 「核心」菜单项圆点图标边长（像素）：菜单图标槽约 16pt，32px 适配 Retina/高 DPI。
@@ -224,169 +219,7 @@ pub fn menu_image_should_show(has_image: bool, api_available: bool) -> bool {
     has_image && api_available
 }
 
-/// 桌面入口（`hapfq open`）等窗口确认的判定（纯函数，3.0.0-alpha）：
-/// 置 show_window 待办后轮询守护的窗口确认状态。必须区分「托盘已
-/// 回退浏览器」与「等确认超时」：前者桌面入口不能再开第二个标签，
-/// 后者才由桌面入口回退浏览器。旧确认（时刻早于本次请求）不算数，
-/// 防上一次打开的残留误判。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenAckDecision {
-    /// 窗口已显示，桌面入口完成
-    Shown,
-    /// 托盘创建窗口失败且已回退浏览器，桌面入口不要重复打开
-    TrayFallback,
-    /// 等确认超时，桌面入口回退浏览器
-    Timeout,
-    /// 继续等
-    Wait,
-}
-
-pub fn open_ack_decision(ack_at_ms: u64, ack_shown: bool, requested_at_ms: u64, waited_ms: u64, timeout_ms: u64) -> OpenAckDecision {
-    if ack_at_ms >= requested_at_ms && ack_at_ms > 0 {
-        return if ack_shown { OpenAckDecision::Shown } else { OpenAckDecision::TrayFallback };
-    }
-    if waited_ms >= timeout_ms {
-        return OpenAckDecision::Timeout;
-    }
-    OpenAckDecision::Wait
-}
-
-/// show_window 待办时效（3.0.0-alpha.3）：桌面入口等确认上限 8 秒，
-/// 托盘轮询与守护启动再留 4 秒余量；超过 12 秒的待办视为过期，
-/// 守护消费时直接丢弃，避免托盘迟到启动后与已回退的浏览器双开。
-pub const SHOW_WINDOW_TTL_MS: u64 = 12_000;
-
-pub fn show_window_fresh(requested_at_ms: u64, now_ms: u64) -> bool {
-    requested_at_ms > 0 && now_ms.saturating_sub(requested_at_ms) <= SHOW_WINDOW_TTL_MS
-}
-
-/// 探活去抖（3.0.5）：守护探活单次失败（瞬时连接抖动/守护忙）
-/// 不再立即落 ready=false 触发页面重载风暴；连续 3 次失败才
-/// 判定守护不可达，一次成功立即恢复就绪。初始未就绪：首次
-/// 成功前恒 false，不误报就绪。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ProbeDebounce {
-    ready: bool,
-    consecutive_failures: u32,
-}
-
-/// 连续失败判定不可达的阈值（探活 500ms 一轮，3 次约 1.5 秒）。
-pub const PROBE_DEBOUNCE_FAILURES: u32 = 3;
-
-impl ProbeDebounce {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 喂一轮探活结果，返回去抖后的就绪状态。
-    pub fn observe(&mut self, ok: bool) -> bool {
-        if ok {
-            self.consecutive_failures = 0;
-            self.ready = true;
-        } else {
-            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            if self.consecutive_failures >= PROBE_DEBOUNCE_FAILURES {
-                self.ready = false;
-            }
-        }
-        self.ready
-    }
-}
-
-/// 接管恢复待办重投判定（纯函数，3.0.5）：守护置恢复显示待办
-/// 后托盘未在 10 秒内回窗口确认（ack），判定应重投一次；最多
-/// 重投 2 次防无限循环。sent_at_ms=0（未投递）/已确认/重投
-/// 耗尽均不重投。时钟回拨按 0 间隔处理，不误重投。
-pub fn restore_redelivery_due(sent_at_ms: u64, now_ms: u64, acked: bool, redeliveries: u32) -> bool {
-    sent_at_ms > 0 && !acked && redeliveries < 2 && now_ms.saturating_sub(sent_at_ms) >= 10_000
-}
-
-/// 窗口显示确认（ack(true)）兜底时限（3.0.5 M22④）：窗口
-/// 可见满 8 秒仍无守护页加载完成事件，也发 ack(true) 兜底，
-/// 防守护页加载事件丢失时桌面入口永远等不到确认。
-pub const ACK_VISIBLE_FALLBACK_MS: u64 = 8_000;
-
-/// 窗口显示确认时机判定（纯函数，3.0.5 M22④）：窗口显示后
-/// 不立即 ack(true)——守护页（守护源 URL）首次加载完成才
-/// 确认，确认的语义是「守护页面已真正显示」而非「窗口框已
-/// 弹出」；窗口可见满兜底时限仍无加载完成事件也确认。
-pub fn ack_decision(page_loaded: bool, visible_ms: u64) -> bool {
-    page_loaded || visible_ms >= ACK_VISIBLE_FALLBACK_MS
-}
-
-/// URL 的 host:port 拆分（纯函数）：http/https 才返回，
-/// host 小写化、port 为字符串（无端口为空串）；IPv6 字面量
-/// 保留方括号形态。解析失败返回 None。
-fn url_host_port(url: &str) -> Option<(String, String)> {
-    let rest = url.trim().strip_prefix("http://").or_else(|| url.trim().strip_prefix("https://"))?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    // 去掉可能的 userinfo（守护地址不会带，防御性处理）
-    let host_port = host_port.rsplit('@').next().unwrap_or(host_port);
-    if let Some(stripped) = host_port.strip_prefix('[') {
-        let (host, after) = stripped.split_once(']')?;
-        let port = after.strip_prefix(':').unwrap_or("");
-        return Some((format!("[{}]", host.to_ascii_lowercase()), port.to_string()));
-    }
-    match host_port.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => Some((h.to_ascii_lowercase(), p.to_string())),
-        _ => Some((host_port.to_ascii_lowercase(), String::new())),
-    }
-}
-
-/// URL 是否守护源（纯函数，3.0.5）：host:port 与守护地址
-/// 完全一致才算守护页加载完成（ack 时机判定用）。守护地址
-/// 恒带端口；URL 无端口不算同源。
-pub fn daemon_origin_matches(url: &str, base_url: &str) -> bool {
-    match (url_host_port(url), url_host_port(base_url)) {
-        (Some((uh, up)), Some((bh, bp))) => !bp.is_empty() && up == bp && uh == bh,
-        _ => false,
-    }
-}
-
-/// 回环异端口导航是否守护改口候选（纯函数，3.0.5）：页面
-/// 改页面口后在应用窗口内跳新口，导航拦截看到回环地址但
-/// 端口与守护现地址不同——可能是守护已迁到新口（应采纳
-/// 新口并在窗口内加载），也可能是本机其他服务（应交系统
-/// 浏览器）。本判定只圈候选，是否真是守护由探活 /api/version
-/// 确认后采纳。非回环/同端口/无端口均不是候选。
-pub fn loopback_daemon_move_candidate(url: &str, base_url: &str) -> bool {
-    let (Some((uh, up)), Some((_, bp))) = (url_host_port(url), url_host_port(base_url)) else {
-        return false;
-    };
-    let loopback = matches!(uh.as_str(), "127.0.0.1" | "localhost" | "[::1]");
-    loopback && !up.is_empty() && up != bp
-}
-
-/// webview 导航恢复判定（纯函数，3.0.0-alpha.3）：探活持续上报守护
-/// 就绪状态；真实页面已请求加载后守护由不可达恢复可达时重载，修
-/// 导航途中守护死掉留下的 WebKit 错误页。内容进程被回收时，守护
-/// 可达直接重载真实页，不可达先回本地加载页等下一次就绪上升沿。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebviewRecovery {
-    None,
-    LoadReal,
-    ReloadReal,
-    ShowLoading,
-}
-
-pub fn webview_recovery(prev_ready: bool, ready: bool, loaded_real: bool, content_terminated: bool) -> WebviewRecovery {
-    if content_terminated {
-        return match (ready, loaded_real) {
-            (true, true) => WebviewRecovery::ReloadReal,
-            (true, false) => WebviewRecovery::LoadReal,
-            (false, _) => WebviewRecovery::ShowLoading,
-        };
-    }
-    if ready && !loaded_real {
-        return WebviewRecovery::LoadReal;
-    }
-    if ready && loaded_real && !prev_ready {
-        return WebviewRecovery::ReloadReal;
-    }
-    WebviewRecovery::None
-}
-
-/// 外链 scheme 白名单（纯函数，3.0.0-alpha.3）：应用窗口拦截到的
+/// 外链 scheme 白名单（纯函数，3.0.0-alpha.3）：托盘打开页面/外链入口拿到的
 /// 外链只允许 http/https/mailto 交系统打开。订阅 profileUrl 等
 /// 可控字符串不能借外链入口触发任意本地协议。
 pub fn external_url_allowed(url: &str) -> bool {
@@ -397,130 +230,6 @@ pub fn external_url_allowed(url: &str) -> bool {
 /// 下载 started 条目保留时限（3.0.5）：开始后 10 分钟仍无
 /// 完成回调的条目视为已死（下载被取消/回调丢失），归并前
 /// 先清掉，防陈旧条目把新下载的完成路径错配到旧路径。
-pub const DOWNLOAD_STARTED_TTL_MS: u64 = 600_000;
-/// 下载 started 条目总量封顶（3.0.5）：超限丢最旧，
-/// 防回调丢失时队列无界增长。
-pub const DOWNLOAD_STARTED_MAX: usize = 16;
-
-/// 下载 started 队列清理（纯函数，3.0.5）：条目带开始时刻
-/// （epoch 毫秒）；先丢超过保留时限的条目，再按总量封顶
-/// 从最旧开始丢。时钟回拨的条目（时刻在未来）保留。
-pub fn prune_download_started(started: &mut Vec<(String, std::path::PathBuf, u64)>, now_ms: u64) {
-    started.retain(|(_, _, at)| now_ms.saturating_sub(*at) <= DOWNLOAD_STARTED_TTL_MS);
-    while started.len() > DOWNLOAD_STARTED_MAX {
-        started.remove(0);
-    }
-}
-
-/// 下载完成路径归并（纯函数，3.0.0-alpha.3；3.0.5 条目带
-/// 时刻）：macOS 完成回调不带路径，用 started 阶段按 URL
-/// 捕获的目标路径补齐；Windows 完成回调自带路径时优先用
-/// 它。同 URL 多次下载按 FIFO 取最早一条。归并前先清理
-/// 过期/超限条目（见 prune_download_started）。
-pub fn resolve_download_path(started: &mut Vec<(String, std::path::PathBuf, u64)>, url: &str, completed_path: Option<std::path::PathBuf>, now_ms: u64) -> Option<std::path::PathBuf> {
-    prune_download_started(started, now_ms);
-    let captured = started.iter().position(|(u, _, _)| u == url).map(|i| started.remove(i).1);
-    completed_path.or(captured)
-}
-
-/// 原生剪贴板粘贴回填脚本（纯函数，3.0.0-rc.2）：托盘进程读
-/// 系统剪贴板文本后注入页面 __hapfqPaste；文本经 JSON 字符串
-/// 转义，页面无该函数时静默跳过。空串表示剪贴板无文本。
-pub fn paste_text_script(text: &str) -> String {
-    let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
-    format!("if (typeof window.__hapfqPaste === 'function') window.__hapfqPaste({t});")
-}
-
-/// 下载提示无回调兜底时限（3.0.0-rc.5）：开始后 60 秒无任何
-/// 进度/完成回调，提示转「下载状态未知」并消失，防永久残留。
-pub const DOWNLOAD_TOAST_STALE_MS: u64 = 60_000;
-/// 下载完成提示自动消失时限（3.0.0-rc.5）。
-pub const DOWNLOAD_TOAST_DONE_MS: u64 = 3_000;
-/// 下载失败提示自动消失时限（3.0.0-rc.5）。
-pub const DOWNLOAD_TOAST_FAIL_MS: u64 = 5_000;
-
-/// 下载提示状态机（纯函数，3.0.0-rc.5）：单一提示元素全生命周期
-/// ——开始建提示、进度更新同一元素、完成/失败/超时在同一元素上
-/// 收尾自动消失；× 关闭后本轮后续回调一律忽略（防复活），新一轮
-/// 用户触发的 Started 才重新建提示。3.0.5：60 秒 stale 兜底进入
-/// FinishedStale（提示转「下载状态未知」）而非终态 Finished——
-/// stale 后迟到的 Done/Failed 仍要报真实结果（迟到完成显示
-/// 已下载路径），只有正常 Finished 后的迟到事件才忽略。
-/// 页面 JS 同构实现（ui.html __hapfqDownloadEvent），改判定两边一起改。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadToastState {
-    Idle,
-    Active,
-    Finished,
-    /// stale 兜底已触发（「下载状态未知」）：非终态，迟到
-    /// Done/Failed 仍收尾报真实结果
-    FinishedStale,
-    Dismissed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadToastEvent {
-    /// 用户在页面触发下载（新一轮）
-    Started,
-    /// 原生 started/进度回调（带目标路径文案）
-    Progress,
-    Done,
-    Failed,
-    /// 60 秒无回调兜底
-    Stale,
-    /// 用户点 × 关闭
-    ClosedByUser,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DownloadToastAction {
-    Show,
-    Update,
-    FinishOk,
-    FinishErr,
-    FinishStale,
-    Ignore,
-}
-
-pub fn download_toast_transition(state: DownloadToastState, event: DownloadToastEvent) -> (DownloadToastState, DownloadToastAction) {
-    use DownloadToastAction::*;
-    use DownloadToastEvent::*;
-    use DownloadToastState::*;
-    match (state, event) {
-        (_, ClosedByUser) => (Dismissed, Ignore),
-        (Dismissed, Started) => (Active, Show),
-        (Dismissed, _) => (Dismissed, Ignore),
-        (Idle, Started) | (Idle, Progress) => (Active, Show),
-        (Idle, Done) => (Finished, FinishOk),
-        (Idle, Failed) => (Finished, FinishErr),
-        (Idle, Stale) => (Idle, Ignore),
-        (Active, Started) | (Active, Progress) => (Active, Update),
-        (Active, Done) => (Finished, FinishOk),
-        (Active, Failed) => (Finished, FinishErr),
-        (Active, Stale) => (FinishedStale, FinishStale),
-        // stale 后迟到完成/失败：报真实结果（已下载路径/失败），
-        // 不被「下载状态未知」吞掉；再次 Stale 无动作；新一轮
-        // Started/原生 Progress 重新建提示
-        (FinishedStale, Done) => (Finished, FinishOk),
-        (FinishedStale, Failed) => (Finished, FinishErr),
-        (FinishedStale, Started) | (FinishedStale, Progress) => (Active, Show),
-        (FinishedStale, Stale) => (FinishedStale, Ignore),
-        (Finished, Started) | (Finished, Progress) => (Active, Show),
-        (Finished, _) => (Finished, Ignore),
-    }
-}
-
-/// 下载事件注入脚本（纯函数，3.0.0-rc.5）：原生下载回调不再直
-/// 接新建 toast，改把事件喂给页面下载提示状态机
-/// __hapfqDownloadEvent（单一提示元素）；kind 取
-/// progress/done/failed，text 为路径或失败原因（可空）。文本经
-/// JSON 字符串转义，页面无该函数时静默跳过。
-pub fn download_event_script(kind: &str, text: Option<&str>) -> String {
-    let k = serde_json::to_string(kind).unwrap_or_else(|_| "\"progress\"".to_string());
-    let t = serde_json::to_string(text.unwrap_or("")).unwrap_or_else(|_| "\"\"".to_string());
-    format!("if (typeof window.__hapfqDownloadEvent === 'function') window.__hapfqDownloadEvent({k}, {t});")
-}
-
 /// 浏览器打开防抖窗口（3.0.0-rc.6）：浏览器模式下连点托盘
 /// 「打开 HapFQ 页面」会重复堆标签（真机证据 2026-12-20
 /// 21:19）；上次打开后 5 秒内的重复触发直接忽略。判定收敛
@@ -583,46 +292,6 @@ pub fn macos_launch_agent_plist_path(home: &str, library_exists: bool) -> String
     }
 }
 
-/// 应用窗口导航判定（纯函数，3.0.0-alpha.2）：webview 只承载守护
-/// 页面本身——守护同源（回环 + 守护端口）放行；本地加载页的
-/// about:/data: 放行；其余（外链、mailto 等）一律交系统浏览器，
-/// 窗口不被外链带走困死（窗口无前进/后退按钮）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavDecision {
-    /// 窗口内导航
-    Allow,
-    /// 拦截并交系统浏览器打开
-    External,
-}
-
-pub fn webview_nav_decision(url: &str, base_url: &str) -> NavDecision {
-    if url.starts_with("about:") || url.starts_with("data:") {
-        return NavDecision::Allow;
-    }
-    let base_port = base_url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .and_then(|hp| hp.rsplit(':').next())
-        .unwrap_or("");
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"));
-    if let Some(rest) = rest {
-        let host_port = rest.split('/').next().unwrap_or("");
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (h, p),
-            None => (host_port, ""),
-        };
-        let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
-        if loopback && !base_port.is_empty() && port == base_port {
-            return NavDecision::Allow;
-        }
-    }
-    NavDecision::External
-}
-
 /// 托盘状态快照（守护 GET /api/tray/status 的 data）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -643,524 +312,14 @@ pub struct TrayStatus {
     pub busy: bool,
     /// 守护重启恢复进行中（TUN 黄态来源之一）
     pub restoring: bool,
-    /// 待办动作（3.0.0-alpha）：显示应用窗口。守护在 GET /api/tray/status
-    /// 时取走（取后清零），托盘轮询拿到即显示 webview 窗口；动作接口
-    /// 返回的快照里恒为 false，不消费待办。
+    /// 三开关独立状态机快照（3.1.0）：实测派生，托盘勾选/页面
+    /// 状态栏/API 共用。旧守护快照无此字段时默认全关，托盘随即
+    /// 用 core_running/tun_state/sys_proxy_on 自行派生兜底。
     #[serde(default)]
-    pub show_window: bool,
-    /// 页面打开方式（3.0.0-rc.1）：window（应用窗口，默认）| browser。
-    /// 托盘菜单/桌面入口/恢复 pill 三入口统一按此判定；旧守护快照
-    /// 无此字段时默认 window。
-    #[serde(default = "default_page_open_mode")]
-    pub open_mode: String,
-    /// 隐藏应用窗口待办（3.0.0-rc.4）：守护在 GET /api/tray/status
-    /// 时取走（取后清零），托盘拿到即隐藏应用窗口（隐藏前落盘
-    /// 几何并上报显隐）；动作接口返回的快照里恒为 false。
-    #[serde(default)]
-    pub hide_window: bool,
-    /// 开浏览器页面待办（3.0.0-rc.4）：守护在 GET /api/tray/status
-    /// 时取走，托盘拿到即隐藏应用窗口并开系统浏览器标签（设置里
-    /// 从应用窗口切到浏览器模式保存后让用户落到浏览器页面）。
-    #[serde(default)]
-    pub open_browser: bool,
-    /// 本轮 show_window 来自更新/重启接管恢复（3.0.1）：守护把
-    /// 恢复待办并入 show_window 交付时同步置位，托盘据此把带前
-    /// 日志来源标 restore（与桌面入口/.app 的 app 区分）；旧守护
-    /// 快照无此字段时默认 false。
-    #[serde(default)]
-    pub restore_window: bool,
-}
-
-fn default_page_open_mode() -> String {
-    "window".to_string()
-}
-
-/// 页面打开方式归一化（纯函数）：只有显式 browser 走浏览器，
-/// 其余（window/空/非法旧值）一律应用窗口——打开方式写坏不能
-/// 让桌面入口落空。
-pub fn normalized_page_open_mode(mode: &str) -> &'static str {
-    if mode.trim() == "browser" {
-        "browser"
-    } else {
-        "window"
-    }
-}
-
-/// 三条打开入口是否走应用窗口（纯判定）：浏览器模式下托盘菜单、
-/// 桌面入口、恢复 pill 都改开系统浏览器，行为回到 2.6.x。
-pub fn open_entry_uses_window(mode: &str) -> bool {
-    normalized_page_open_mode(mode) == "window"
-}
-
-/// 应用窗口专属标记（3.0.3 严格互斥）：wry 建窗时以 with_user_agent
-/// 注入（主文档与子资源请求都带，浏览器没有）；页面 JS 的 API
-/// 请求另带 X-HapFQ-Surface: window 头（window.ipc 存在时才带，
-/// rc.4 起）。两者任一命中即视为应用窗口来源。
-pub const APP_WINDOW_UA_MARKER: &str = "HapFQAppWindow/1";
-pub const APP_WINDOW_USER_AGENT: &str = "Mozilla/5.0 (compatible; HapFQAppWindow/1)";
-
-pub fn has_app_marker(user_agent: Option<&str>, surface_header: Option<&str>) -> bool {
-    user_agent.map(|ua| ua.contains(APP_WINDOW_UA_MARKER)).unwrap_or(false) || surface_header == Some("window")
-}
-
-/// 页面访问判定（3.0.3 严格互斥，3.0.4 双向对称）：应用窗口
-/// 模式下无标记来源（浏览器）只给提示页；回退状态（应用窗口
-/// 创建失败已回退浏览器）期间浏览器放行，不能把人锁死。
-/// 浏览器模式下带应用标记的来源（残留未收起的应用窗口）同样
-/// 只给反向提示页、API 拒绝——托盘在浏览器模式本就不开窗口、
-/// 切浏览器时窗口收起，残留窗口若仍可见不得继续可用；
-/// 浏览器来源（无标记）一律放行，用户永远能从浏览器进设置
-/// 切回，不存在锁死路径。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageAccess {
-    Allow,
-    /// 应用窗口模式 + 浏览器来源：给「当前为应用窗口模式」提示页
-    Notice,
-    /// 浏览器模式 + 应用窗口来源：给「当前为浏览器模式」提示页
-    BrowserNotice,
-}
-
-pub fn page_access(mode: &str, has_app_marker: bool, fallback_active: bool) -> PageAccess {
-    if normalized_page_open_mode(mode) != "window" {
-        return if has_app_marker { PageAccess::BrowserNotice } else { PageAccess::Allow };
-    }
-    if has_app_marker || fallback_active {
-        PageAccess::Allow
-    } else {
-        PageAccess::Notice
-    }
-}
-
-/// 更新/重启接管后是否恢复显示应用窗口（纯判定，3.0.0-rc.1）：
-/// 更新前窗口可见、托盘开着、打开方式为应用窗口、且没有更新的
-/// show_window 待办在途时才置恢复待办，防与桌面入口待办重复弹窗。
-pub fn window_restore_should_pend(intent_window_visible: bool, tray_enabled: bool, open_mode: &str, show_pending: bool) -> bool {
-    intent_window_visible && tray_enabled && open_entry_uses_window(open_mode) && !show_pending
-}
-
-/// 接管恢复的窗口显隐证据取较新者（纯判定，3.0.0-rc.2）：重启
-/// 意图快照在更新/重启流程开始时定格，安装数秒窗口内用户开关
-/// 窗口只更新 window-visible.json；取 at 较新的一份显隐，防接管
-/// 后恢复状态与实际相反。meta_at<=0（无证据文件）用意图值。
-pub fn window_evidence_newer(intent_visible: bool, intent_at: i64, meta_visible: bool, meta_at: i64) -> bool {
-    if meta_at > intent_at {
-        meta_visible
-    } else {
-        intent_visible
-    }
-}
-
-/// 应用窗口存在状态（3.0.0-rc.4 显隐决策输入）：未创建（托盘
-/// 还没建过窗口）/ 已创建但隐藏 / 已创建且可见。守护侧只知
-/// 可见与否（window_visible 上报），未创建与隐藏同按 Hidden
-/// 传入，隐藏动作对两者都是安全空转。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowPresence {
-    NotCreated,
-    Hidden,
-    Visible,
-}
-
-/// 窗口显隐决策的触发来源（3.0.0-rc.4）：同一打开方式下不同
-/// 来源动作不同——如接管恢复在浏览器模式只隐藏不弹窗，设置
-/// 保存切浏览器则要让用户落到浏览器页面。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowTrigger {
-    /// 托盘菜单「打开 HapFQ 页面」
-    TrayOpenPage,
-    /// 应用窗口加载页「用浏览器打开」按钮（窗口内明确选浏览器）
-    BrowserButton,
-    /// 设置保存：from_window=保存发生在应用窗口页面（页面凭
-    /// window.ipc 标识来源）；mode_changed=打开方式本次真的变了
-    SettingsSaved { from_window: bool, mode_changed: bool },
-    /// show_window 待办被托盘消费（桌面入口/托盘菜单置位）
-    ShowPending,
-    /// 接管恢复待办被托盘消费（更新/重启接管、恢复托盘 pill）
-    RestorePending,
-    /// 桌面入口（`hapfq open`）守护侧判定
-    DesktopOpen,
-}
-
-/// 窗口显隐动作（3.0.0-rc.4）：执行方（托盘/守护）据此隐藏、
-/// 显示或开浏览器。HideAndOpenBrowser 与 OpenBrowser 的差别只
-/// 在窗口是否需要隐藏（隐藏前落盘几何并上报显隐证据）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowAction {
-    /// 显示应用窗口（沿用既有 show 路径，创建失败回退浏览器）
-    Show,
-    /// 隐藏应用窗口并开系统浏览器标签（单页面面切换）
-    HideAndOpenBrowser,
-    /// 只开系统浏览器标签（窗口未创建/已隐藏，无需隐藏）
-    OpenBrowser,
-    /// 只隐藏应用窗口（确保隐藏，不开新页面）
-    HideOnly,
-    /// 无动作
-    None,
-}
-
-/// 窗口显隐决策（纯函数，3.0.0-rc.4）：打开方式 × 窗口状态 ×
-/// 触发来源 → 动作。核心不变式：浏览器模式下应用窗口不得与
-/// 浏览器页面同时开着（双开状态打架，rc.3 真机缺陷）——凡
-/// 浏览器模式的打开类触发都先隐藏窗口再开浏览器；设置保存
-/// 切到浏览器时，在应用窗口里保存的要落到浏览器页面，在
-/// 浏览器里保存的只需确保窗口隐藏；切回应用窗口模式才显示
-/// 窗口，无关保存不弹窗。接管恢复在浏览器模式只隐藏不弹窗
-/// （没人要求打开页面），切回应用模式后恢复逻辑照常显示。
-pub fn window_visibility_action(mode: &str, presence: WindowPresence, trigger: WindowTrigger) -> WindowAction {
-    let browser = normalized_page_open_mode(mode) == "browser";
-    let visible = presence == WindowPresence::Visible;
-    match trigger {
-        // 加载页按钮是窗口内明确选浏览器，与打开方式无关
-        WindowTrigger::BrowserButton => {
-            if visible { WindowAction::HideAndOpenBrowser } else { WindowAction::OpenBrowser }
-        }
-        WindowTrigger::TrayOpenPage | WindowTrigger::ShowPending | WindowTrigger::DesktopOpen => {
-            if !browser {
-                WindowAction::Show
-            } else if visible {
-                WindowAction::HideAndOpenBrowser
-            } else {
-                WindowAction::OpenBrowser
-            }
-        }
-        WindowTrigger::RestorePending => {
-            if !browser {
-                WindowAction::Show
-            } else if visible {
-                WindowAction::HideOnly
-            } else {
-                WindowAction::None
-            }
-        }
-        WindowTrigger::SettingsSaved { from_window, mode_changed } => {
-            if browser {
-                if from_window {
-                    // 在应用窗口里切到浏览器：隐藏窗口并开浏览器，
-                    // 让用户落到浏览器页面；方式没变（浏览器→浏览器）
-                    // 的无关保存不把人从窗口里赶走，双开残留由托盘
-                    // 打开页面/浏览器侧保存收敛
-                    if mode_changed { WindowAction::HideAndOpenBrowser } else { WindowAction::None }
-                } else if visible {
-                    // 在浏览器里保存：确保应用窗口隐藏（收敛双开）
-                    WindowAction::HideOnly
-                } else {
-                    WindowAction::None
-                }
-            } else if mode_changed {
-                // 切回应用窗口模式：显示应用窗口（既有 show 路径）
-                WindowAction::Show
-            } else {
-                WindowAction::None
-            }
-        }
-    }
-}
-
-/// 打开页面时对应用窗口的动作（纯函数，3.0.1）：窗口状态 →
-/// 建窗/显示/带前。已可见（含被其他应用埋住、最小化）必须走
-/// Raise 强制带前——3.0.0 真机：窗口开着被多个程序埋住后托盘
-/// 「打开 HapFQ 页面」带不回来（Accessory 应用不进 Cmd+Tab，
-/// 托盘是唯一找回入口），已可见不得短路跳过带前。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowOpenAction {
-    /// 窗口未创建：懒创建后显示并带前
-    Create,
-    /// 窗口已创建但隐藏：显示并带前
-    Show,
-    /// 窗口已可见：强制带前（激活应用 + 窗口置前获焦）
-    Raise,
-}
-
-/// 打开页面动作决策（纯函数，3.0.1）：见 WindowOpenAction。
-pub fn window_open_action(presence: WindowPresence) -> WindowOpenAction {
-    match presence {
-        WindowPresence::NotCreated => WindowOpenAction::Create,
-        WindowPresence::Hidden => WindowOpenAction::Show,
-        WindowPresence::Visible => WindowOpenAction::Raise,
-    }
-}
-
-/// 带前动作来源（3.0.1）：托盘日志 `window raised src=…` 用，
-/// 真机核对三条打开路径（托盘菜单/桌面入口与 .app/接管恢复）
-/// 是否都走了强带前。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowRaiseSource {
-    /// 托盘菜单「打开 HapFQ 页面」
-    Tray,
-    /// 桌面入口 / HapFQ.app（经守护 show 待办）
-    App,
-    /// 更新/重启接管恢复（经守护恢复待办）
-    Restore,
-}
-
-impl WindowRaiseSource {
-    /// 日志来源标识（纯函数）
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WindowRaiseSource::Tray => "tray",
-            WindowRaiseSource::App => "app",
-            WindowRaiseSource::Restore => "restore",
-        }
-    }
-}
-
-/// 托盘快照待办合并决策（纯函数，3.0.0-rc.4）：一轮状态轮询
-/// 可同时带 show/hide/open_browser 多个待办（模式切换与桌面
-/// 入口竞态），合并成单个动作防重复开浏览器标签。优先级：
-/// open_browser（设置切换已明确要落浏览器）> show（按
-/// ShowPending 判定，浏览器模式开浏览器并回确认）> hide。
-/// 桌面入口等确认超时后守护清 show 只留 hide，走 HideOnly。
-pub fn snapshot_window_action(mode: &str, presence: WindowPresence, show_pending: bool, hide_pending: bool, open_browser_pending: bool) -> WindowAction {
-    if open_browser_pending {
-        if presence == WindowPresence::Visible {
-            WindowAction::HideAndOpenBrowser
-        } else {
-            WindowAction::OpenBrowser
-        }
-    } else if show_pending {
-        window_visibility_action(mode, presence, WindowTrigger::ShowPending)
-    } else if hide_pending {
-        WindowAction::HideOnly
-    } else {
-        WindowAction::None
-    }
-}
-
-/// 应用窗口创建失败的页面明示文案（纯函数，3.0.0-rc.1）：窗口
-/// 创建失败已回退浏览器时经守护通知通道 toast 一次，说明原因
-/// 与出路，不让用户对着浏览器标签猜。Windows 最常见原因是缺
-/// WebView2 运行时（老 Win10），明说且不捆绑运行时。
-pub fn window_create_failure_notice(is_windows: bool) -> &'static str {
-    if is_windows {
-        "应用窗口打开失败（可能缺少 WebView2 运行时），已改用浏览器打开页面。可安装 Microsoft Edge WebView2 运行时后重试，或在设置里把打开方式固定为浏览器"
-    } else {
-        "应用窗口打开失败，已改用浏览器打开页面。可在设置里把打开方式固定为浏览器"
-    }
-}
-
-/// 应用窗口几何（逻辑坐标，3.0.0-rc.1 窗口记忆）：存
-/// ~/.hapfq/webview/window.json，托盘重启后恢复。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WindowGeometry {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-    pub maximized: bool,
-}
-
-pub const WINDOW_DEFAULT_WIDTH: f64 = 1100.0;
-pub const WINDOW_DEFAULT_HEIGHT: f64 = 760.0;
-pub const WINDOW_MIN_WIDTH: f64 = 900.0;
-pub const WINDOW_MIN_HEIGHT: f64 = 600.0;
-
-impl Default for WindowGeometry {
-    fn default() -> Self {
-        Self { x: 0.0, y: 0.0, width: WINDOW_DEFAULT_WIDTH, height: WINDOW_DEFAULT_HEIGHT, maximized: false }
-    }
-}
-
-/// 窗口几何钳制（纯函数）：把保存的几何钳回可见区。选与保存矩形
-/// 交集最大的显示器，尺寸钳到 [最小尺寸, 该显示器尺寸]、位置钳到
-/// 完全落在该显示器内（多屏拔掉后窗口不会丢到屏外）；无保存值或
-/// 与任何显示器都无交集时在主显示器居中；无显示器信息时回默认
-/// 尺寸原点。monitors 为逻辑坐标 (x, y, w, h)，首项为主显示器。
-pub fn clamp_window_geometry(saved: Option<WindowGeometry>, monitors: &[(f64, f64, f64, f64)]) -> WindowGeometry {
-    let centered = |m: (f64, f64, f64, f64), w: f64, h: f64, maximized: bool| WindowGeometry {
-        x: m.0 + ((m.2 - w) / 2.0).max(0.0),
-        y: m.1 + ((m.3 - h) / 2.0).max(0.0),
-        width: w,
-        height: h,
-        maximized,
-    };
-    let Some(primary) = monitors.first().copied() else {
-        return WindowGeometry::default();
-    };
-    let Some(g) = saved else {
-        return centered(primary, WINDOW_DEFAULT_WIDTH.min(primary.2), WINDOW_DEFAULT_HEIGHT.min(primary.3), false);
-    };
-    // 找交集最大的显示器；保存矩形退化（尺寸非正）按无交集处理
-    let mut best: Option<((f64, f64, f64, f64), f64)> = None;
-    if g.width > 0.0 && g.height > 0.0 {
-        for m in monitors {
-            let iw = (g.x + g.width).min(m.0 + m.2) - g.x.max(m.0);
-            let ih = (g.y + g.height).min(m.1 + m.3) - g.y.max(m.1);
-            if iw > 0.0 && ih > 0.0 {
-                let area = iw * ih;
-                if best.map(|(_, a)| area > a).unwrap_or(true) {
-                    best = Some((*m, area));
-                }
-            }
-        }
-    }
-    let Some((m, _)) = best else {
-        return centered(primary, WINDOW_DEFAULT_WIDTH.min(primary.2), WINDOW_DEFAULT_HEIGHT.min(primary.3), false);
-    };
-    let w = g.width.clamp(WINDOW_MIN_WIDTH.min(m.2), m.2);
-    let h = g.height.clamp(WINDOW_MIN_HEIGHT.min(m.3), m.3);
-    WindowGeometry {
-        x: g.x.clamp(m.0, (m.0 + m.2 - w).max(m.0)),
-        y: g.y.clamp(m.1, (m.1 + m.3 - h).max(m.1)),
-        width: w,
-        height: h,
-        maximized: g.maximized,
-    }
-}
-
-/// 窗口现读矩形（逻辑坐标，3.0.0-rc.7）：保存时从窗口句柄现读
-/// outer_size/outer_position 后换算成的内尺寸矩形（x/y 为外框
-/// 左上、width/height 为内容区尺寸，与 WindowGeometry 同口径）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LiveWindowRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// 几何合并（纯函数，rc.7）：事件只作触发，落盘值来自现读矩形。
-/// 最小化不写（Windows 最小化 Resized(0,0)+图标位会污染记忆）；
-/// 最大化只记标记、保留上次非最大化矩形（取消最大化回到原
-/// 位置尺寸）；现读失败/退化（live=None）保持现值；其余情况
-/// 现读矩形成为新的正常矩形。rc.5 真机缺陷：macOS 上 wry 建
-/// webview 时 setContentView 换掉 tao 的 ns_view，tao
-/// inner_size() 读已脱离窗口的旧 view 帧、恒为建窗尺寸，位置
-/// 走 outer_position 实时帧正常——尺寸永远存默认 1100×760。
-/// 现读改走 outer_size（NSWindow 帧实时值）减建窗时测得的
-/// 边框差，合并判定抽此纯函数单测。
-pub fn merge_window_geometry(
-    current: WindowGeometry,
-    live: Option<LiveWindowRect>,
-    maximized: bool,
-    minimized: bool,
-) -> WindowGeometry {
-    if minimized {
-        return current;
-    }
-    if maximized {
-        return WindowGeometry { maximized: true, ..current };
-    }
-    match live {
-        Some(r) if r.width > 0.0 && r.height > 0.0 => WindowGeometry {
-            x: r.x,
-            y: r.y,
-            width: r.width,
-            height: r.height,
-            maximized: false,
-        },
-        _ => current,
-    }
-}
-
-/// 标题栏图标策略（3.0.0-rc.9）：Default=系统默认（窗口类/
-/// exe 资源图标），HideIconStyle=给窗口加 WS_EX_DLGMODALFRAME
-/// 扩展样式隐藏标题栏图标（系统原生隐藏方式，不用假图标；
-/// rc.8 的 1×1 透明图标因 AND 掩码全 0 在真机渲染成黑块、
-/// 任务栏图标也被牵连全黑，作废）。样式法代价：标题栏系统
-/// 菜单（左上角点击/Alt+Space）随图标一并隐藏，属可接受
-/// 降级（页面内功能不受影响，日志注明）；最小化/最大化/
-/// 关闭按钮、拖拽、双击最大化由 WS_OVERLAPPEDWINDOW 样式
-/// 决定、不受影响。任务栏/Alt-Tab 图标由实现侧显式
-/// WM_SETICON ICON_BIG 设 exe 资源 FQ 图标保证，不依赖回退。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TitlebarIconStrategy {
-    Default,
-    HideIconStyle,
-}
-
-/// 应用窗口标题栏配置（纯函数，rc.8 建、rc.9 改图标策略、
-/// 3.0.25 恢复 Windows 标题文字）：Windows 标题恢复「HapFQ」
-/// ——空标题时任务栏按钮只有图标没文字、按钮还被拉得很长
-/// （2026-12-23 真机截图），标题栏左上角随之显示图标+「HapFQ」，
-/// 属 Windows 机制、用户已接受；macOS 标题栏居中显示标题且
-/// 无小图标概念，保持「HapFQ」不变。任务栏/Alt-Tab 图标由
-/// 实现侧显式 WM_SETICON ICON_BIG 设 exe 资源 FQ 图标保证。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowTitlebar {
-    pub title: &'static str,
-    pub icon_strategy: TitlebarIconStrategy,
-}
-
-pub fn window_titlebar_config(is_windows: bool) -> WindowTitlebar {
-    if is_windows {
-        WindowTitlebar { title: "HapFQ", icon_strategy: TitlebarIconStrategy::HideIconStyle }
-    } else {
-        WindowTitlebar { title: "HapFQ", icon_strategy: TitlebarIconStrategy::Default }
-    }
-}
-
-/// 窗口几何落盘节流窗（毫秒，rc.3）：leading+trailing——首个
-/// 几何事件立即写，后续事件合并，静默满窗后 tick 写最终值。
-/// 保证拖完 200ms 内最终几何已落盘，拉大后马上点托盘「重启
-/// 守护」（守护重启会杀旧托盘）也不丢尺寸（rc.1 真机缺陷：
-/// 500ms 防抖以「距上次落盘」计时且重启路径不强制保存，菜单
-/// tracking 期间 tick 尾随 flush 未赶上托盘被杀，window.json
-/// 停在默认几何）。
-pub const GEOMETRY_SAVE_THROTTLE_MS: u64 = 200;
-
-/// 几何落盘节流判定（纯函数状态机）：时间以单调毫秒传入，
-/// 不读时钟，事件序列可单测复现。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct GeometrySaveThrottle {
-    /// 上次实际写盘时刻（None=从未写过）
-    last_write_ms: Option<u64>,
-    /// 有未落盘的几何变更
-    pending: bool,
-    /// 最近一次几何事件时刻（trailing 静默窗从它起算）
-    last_event_ms: u64,
-}
-
-/// 几何事件后节流动作
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GeometrySaveAction {
-    /// 立即写盘（leading edge 或距上次写盘已满窗）
-    WriteNow,
-    /// 已合并，等 tick 在静默满窗后写最终值
-    WaitTrailing,
-}
-
-impl GeometrySaveThrottle {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 几何事件到达：距上次写盘满窗（含从未写过）立即写，
-    /// 否则标记 pending 等 trailing。now_ms 为单调毫秒。
-    pub fn on_event(&mut self, now_ms: u64) -> GeometrySaveAction {
-        self.last_event_ms = now_ms;
-        match self.last_write_ms {
-            None => GeometrySaveAction::WriteNow,
-            Some(w) if now_ms.saturating_sub(w) >= GEOMETRY_SAVE_THROTTLE_MS => GeometrySaveAction::WriteNow,
-            Some(_) => {
-                self.pending = true;
-                GeometrySaveAction::WaitTrailing
-            }
-        }
-    }
-
-    /// tick 检查：pending 且距最近事件静默满窗 → 应写最终值。
-    pub fn on_tick(&mut self, now_ms: u64) -> bool {
-        self.pending && now_ms.saturating_sub(self.last_event_ms) >= GEOMETRY_SAVE_THROTTLE_MS
-    }
-
-    /// 写盘成功后登记：清 pending、记写盘时刻。
-    pub fn mark_written(&mut self, now_ms: u64) {
-        self.last_write_ms = Some(now_ms);
-        self.pending = false;
-    }
-
-    /// 写盘失败后登记（3.0.5）：置 pending 使 on_tick 在静默
-    /// 满窗后重试写盘。leading 写失败时 pending 原本为
-    /// false，不置位则失败的几何永远等不到 trailing 重试、
-    /// 只能靠下一次几何事件或强制保存兜底。
-    pub fn mark_failed(&mut self) {
-        self.pending = true;
-    }
-
-    pub fn is_pending(&self) -> bool {
-        self.pending
-    }
+    pub switches: crate::switches::Switches,
+    /// 图标四态（switches::icon_state 派生，单一来源）
+    #[serde(default = "default_icon_state")]
+    pub icon: crate::switches::IconState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1246,8 +405,8 @@ pub fn sysproxy_mode_label(mode: &str) -> &'static str {
 }
 
 /// 菜单状态行文案（纯函数）：如「核心运行中 · TUN 运行中 · 香港-09 · 237ms」。
-/// 系统代理开时写明模式（2.6.4）：「系统代理（规则）」/「系统代理（全局）」；
-/// TUN 待启动/已停（救援后）时系统代理兜底开着则一并写出，不再只靠勾选判断。
+/// 系统代理开时写明模式：「系统代理（规则）」/「系统代理（全局）」；
+/// TUN 与系统代理双开时两样都写出（3.1.0 独立开关）。
 pub fn tray_status_line(st: &TrayStatus) -> String {
     if !st.core_running {
         return match &st.connected {
@@ -1256,19 +415,21 @@ pub fn tray_status_line(st: &TrayStatus) -> String {
         };
     }
     let sysproxy = format!("系统代理（{}）", sysproxy_mode_label(&st.sys_proxy_mode));
-    let tun = match st.tun_state {
-        TunState::Running => "TUN 运行中".to_string(),
-        TunState::Restoring => "TUN 恢复中".to_string(),
-        TunState::Recovering => "TUN 恢复重试中".to_string(),
-        TunState::PendingStart => {
-            if st.sys_proxy_on { format!("TUN 待启动 · {sysproxy}") } else { "TUN 待启动".to_string() }
-        }
-        TunState::Suppressed => {
-            if st.sys_proxy_on { format!("TUN 已停（救援后） · {sysproxy}") } else { "TUN 已停（救援后）".to_string() }
-        }
-        TunState::Off => {
-            if st.sys_proxy_on { sysproxy } else { "TUN 关".to_string() }
-        }
+    // 三开关独立（3.1.0）：TUN 与系统代理可双开，状态行两样都写明，
+    // 不再假设 TUN 开时系统代理必关
+    let tun_part = match st.tun_state {
+        TunState::Running => Some("TUN 运行中".to_string()),
+        TunState::Restoring => Some("TUN 恢复中".to_string()),
+        TunState::Recovering => Some("TUN 恢复重试中".to_string()),
+        TunState::PendingStart => Some("TUN 待启动".to_string()),
+        TunState::Suppressed => Some("TUN 已停（救援后）".to_string()),
+        TunState::Off => None,
+    };
+    let tun = match (tun_part, st.sys_proxy_on) {
+        (Some(t), true) => format!("{t} · {sysproxy}"),
+        (Some(t), false) => t,
+        (None, true) => sysproxy,
+        (None, false) => "TUN 关".to_string(),
     };
     match &st.exit {
         Some(e) => match e.delay_ms {
@@ -1290,18 +451,17 @@ pub struct MenuEnable {
     pub restart: bool,
 }
 
-/// 可用态判定（纯函数）：
-/// - busy/acting（启停进行中）全项禁用防连点（既有口径）；
-/// - 核心未开：TUN/系统代理/切换节点置灰（无核心无从切换）；
-/// - 核心开着：TUN 与系统代理是模式单选项，两项都可点——点另一项
-///   一键切换（2.6.5 真机反馈：2.6.4 把 TUN 开着时的系统代理置灰，
-///   挡住了最自然的切换动作）；点当前模式无动作（见 mode_switch_steps）。
+/// 可用态判定（纯函数，3.1.0 三开关独立）：
+/// - busy/acting（启停进行中）全项禁用防连点；
+/// - TUN/系统代理核心关着也可点：开它们会自动先开核心
+///   （switches::plan_turn_on），不再置灰挡住；
+/// - 切换节点仍需核心运行。
 pub fn menu_enable(st: &TrayStatus, acting: bool) -> MenuEnable {
     let base = !acting && !st.busy;
     MenuEnable {
         core: base,
-        tun: base && st.core_running,
-        sysproxy: base && st.core_running,
+        tun: base,
+        sysproxy: base,
         nodes: base && st.core_running,
         restart: base,
     }
@@ -1314,116 +474,6 @@ pub fn menu_enable(st: &TrayStatus, acting: bool) -> MenuEnable {
 /// 子项却永远灰着，直到结构重建。父子共用本函数保证一致性。
 pub fn node_child_enabled(en: &MenuEnable) -> bool {
     en.nodes
-}
-
-/// 流量模式（托盘单选）：TUN 全机捕获 / 系统代理 / 无（直连）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TrayMode {
-    Tun,
-    SysProxy,
-}
-
-impl TrayMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            TrayMode::Tun => "TUN",
-            TrayMode::SysProxy => "系统代理",
-        }
-    }
-}
-
-/// 当前生效模式（纯判定，托盘勾选/点击与守护切换共用）：
-/// - 核心未开：无模式（None）；
-/// - TUN 真运行/恢复中/恢复重试中：TUN（实际在捕获流量）；
-/// - 否则系统代理开着：系统代理（TUN 待启动时系统代理兜底开着，
-///   实际流量走系统代理，点 TUN 应切换过去）；
-/// - 否则 TUN 有效开关开（待启动）：TUN（意图已定、正在落定）；
-/// - 都没有：None（直连）。
-pub fn current_mode(st: &TrayStatus) -> Option<TrayMode> {
-    if !st.core_running {
-        return None;
-    }
-    if matches!(st.tun_state, TunState::Running | TunState::Restoring | TunState::Recovering) {
-        return Some(TrayMode::Tun);
-    }
-    if st.sys_proxy_on {
-        return Some(TrayMode::SysProxy);
-    }
-    if tun_effective_on(st.tun_enabled, st.tun_state) {
-        return Some(TrayMode::Tun);
-    }
-    None
-}
-
-/// 模式切换的单步动作（守护按序执行，失败走回滚步）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchStep {
-    StopTun,
-    StartTun,
-    StopSysProxy,
-    StartSysProxy,
-}
-
-/// 模式切换计划（纯函数）：当前模式 → 目标模式的执行步序。
-/// 点当前已生效的模式返回空步序（无动作，不重复触发）；
-/// 模式间切换先停旧模式再启新模式；从直连（None）切入只启目标。
-pub fn mode_switch_steps(current: Option<TrayMode>, target: TrayMode) -> Vec<SwitchStep> {
-    if current == Some(target) {
-        return Vec::new();
-    }
-    match (current, target) {
-        (Some(TrayMode::Tun), TrayMode::SysProxy) => vec![SwitchStep::StopTun, SwitchStep::StartSysProxy],
-        (Some(TrayMode::SysProxy), TrayMode::Tun) => vec![SwitchStep::StopSysProxy, SwitchStep::StartTun],
-        (None, TrayMode::Tun) => vec![SwitchStep::StartTun],
-        (None, TrayMode::SysProxy) => vec![SwitchStep::StartSysProxy],
-        _ => Vec::new(),
-    }
-}
-
-/// 切换失败时的回滚步序（纯函数）：新模式启动失败后恢复原模式。
-/// 从直连切入失败无回滚（仍是直连，即原状态，不冒充正常切换成功）；
-/// 原模式恢复也失败时守护必须明确报降级（核心直连），不许两边都关还显示正常。
-pub fn mode_switch_rollback_steps(current: Option<TrayMode>, target: TrayMode) -> Vec<SwitchStep> {
-    match (current, target) {
-        (Some(TrayMode::Tun), TrayMode::SysProxy) => vec![SwitchStep::StartTun],
-        (Some(TrayMode::SysProxy), TrayMode::Tun) => vec![SwitchStep::StartSysProxy],
-        _ => Vec::new(),
-    }
-}
-
-/// 开系统代理前等 TUN 真停的上限与轮询间隔（守护守卫用）。
-pub const SYSPROXY_TUN_STOP_TIMEOUT_MS: u64 = 10_000;
-pub const SYSPROXY_TUN_STOP_POLL_MS: u64 = 200;
-
-/// 开系统代理的 TUN 互斥守卫判定（纯函数）：
-/// - helper 未报 TUN 运行：放行（TUN 没在捕获流量）；
-/// - helper 报运行且 TUN 偏好开着：TUN 真在用，立即拒绝（页面语义不变）；
-/// - helper 报运行但偏好已关：TUN 正在停止（helper 侧进程退出是异步的，
-///   tun_set(false) 重启核心后即返回，进程可能还没退完），未超时先等；
-/// - 等满上限仍在运行：拒绝并报停止超时（托盘切换据此回滚恢复 TUN）。
-/// 2.6.8 真机缺陷：守卫不分偏好、见运行即拒，托盘 TUN→系统代理
-/// 一键切换在 TUN 退出途中被误拒、回滚回 TUN。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SysproxyTunGuard {
-    Proceed,
-    Wait,
-    RefuseActive,
-    RefuseTimeout,
-}
-
-pub fn sysproxy_tun_guard(tun_pref_on: bool, helper_running: bool, elapsed_ms: u64, timeout_ms: u64) -> SysproxyTunGuard {
-    if !helper_running {
-        return SysproxyTunGuard::Proceed;
-    }
-    if tun_pref_on {
-        return SysproxyTunGuard::RefuseActive;
-    }
-    if elapsed_ms < timeout_ms {
-        SysproxyTunGuard::Wait
-    } else {
-        SysproxyTunGuard::RefuseTimeout
-    }
 }
 
 /// 速率文案：B/s、KB/s、MB/s（菜单状态行与 tooltip 用）。
@@ -1704,11 +754,8 @@ mod tests {
             down_rate: 0,
             busy: false,
             restoring: false,
-            show_window: false,
-            open_mode: "window".into(),
-            hide_window: false,
-            open_browser: false,
-            restore_window: false,
+            switches: crate::switches::Switches::from_probed(core, tun, false),
+            icon: tray_icon_state(core, tun, false),
         }
     }
 
@@ -1724,52 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn webview_nav_allows_only_daemon_origin() {
-        assert_eq!(webview_nav_decision("http://127.0.0.1:1949/", "http://127.0.0.1:1949"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("http://localhost:1949/nodes", "http://127.0.0.1:1949"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("about:blank", "http://127.0.0.1:1949"), NavDecision::Allow);
-        assert_eq!(webview_nav_decision("https://github.com/dardiao/HapFQ", "http://127.0.0.1:1949"), NavDecision::External);
-        assert_eq!(webview_nav_decision("http://127.0.0.1:19490/", "http://127.0.0.1:1949"), NavDecision::External);
-        assert_eq!(webview_nav_decision("http://127.0.0.1:1949.evil.example/", "http://127.0.0.1:1949"), NavDecision::External);
-        assert_eq!(webview_nav_decision("mailto:a@b.example", "http://127.0.0.1:1949"), NavDecision::External);
-    }
-
-    #[test]
-    fn open_ack_waits_for_fresh_confirmation() {
-        // 本次请求的确认已到：显示成功与托盘已回退必须分开判定，
-        // 否则桌面入口会在托盘已开浏览器后再开第二个标签
-        assert_eq!(open_ack_decision(1000, true, 900, 100, 8000), OpenAckDecision::Shown);
-        assert_eq!(open_ack_decision(1000, false, 900, 100, 8000), OpenAckDecision::TrayFallback);
-        // 旧确认（早于本次请求）不算数，继续等
-        assert_eq!(open_ack_decision(500, true, 900, 100, 8000), OpenAckDecision::Wait);
-        // 从未确认（ack_at=0）继续等；超时才由桌面入口回退浏览器
-        assert_eq!(open_ack_decision(0, false, 900, 100, 8000), OpenAckDecision::Wait);
-        assert_eq!(open_ack_decision(0, false, 900, 8000, 8000), OpenAckDecision::Timeout);
-        assert_eq!(open_ack_decision(500, true, 900, 9000, 8000), OpenAckDecision::Timeout);
-    }
-
-    #[test]
-    fn show_window_pending_expires_after_ttl() {
-        assert!(show_window_fresh(10_000, 10_000));
-        assert!(show_window_fresh(10_000, 22_000));
-        assert!(!show_window_fresh(10_000, 22_001));
-        assert!(!show_window_fresh(0, 10_000));
-        // 时钟回拨/同毫秒边界不误杀
-        assert!(show_window_fresh(10_000, 9_999));
-    }
-
-    #[test]
-    fn webview_recovery_reloads_on_ready_rising_edge() {
-        assert_eq!(webview_recovery(false, true, false, false), WebviewRecovery::LoadReal);
-        assert_eq!(webview_recovery(false, true, true, false), WebviewRecovery::ReloadReal);
-        assert_eq!(webview_recovery(true, true, true, false), WebviewRecovery::None);
-        assert_eq!(webview_recovery(true, false, true, false), WebviewRecovery::None);
-        assert_eq!(webview_recovery(false, true, true, true), WebviewRecovery::ReloadReal);
-        assert_eq!(webview_recovery(false, true, false, true), WebviewRecovery::LoadReal);
-        assert_eq!(webview_recovery(true, false, true, true), WebviewRecovery::ShowLoading);
-    }
-
-    #[test]
     fn external_url_scheme_whitelist() {
         assert!(external_url_allowed("https://example.com/?a=1&b=2"));
         assert!(external_url_allowed("HTTP://example.com"));
@@ -1778,27 +779,6 @@ mod tests {
         assert!(!external_url_allowed("javascript:alert(1)"));
         assert!(!external_url_allowed("example.com/no-scheme"));
         assert!(!external_url_allowed(""));
-    }
-
-    #[test]
-    fn download_path_resolution_and_toast_script() {
-        let mut started = vec![
-            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/one.json"), 1_000),
-            ("blob:one".to_string(), std::path::PathBuf::from("/tmp/two.json"), 2_000),
-        ];
-        assert_eq!(
-            resolve_download_path(&mut started, "blob:one", None, 3_000),
-            Some(std::path::PathBuf::from("/tmp/one.json"))
-        );
-        assert_eq!(
-            resolve_download_path(&mut started, "blob:one", Some(std::path::PathBuf::from("/tmp/done.json")), 3_000),
-            Some(std::path::PathBuf::from("/tmp/done.json"))
-        );
-        assert!(started.is_empty());
-        let script = download_event_script("done", Some("/Users/x/Downloads/a\"b.json"));
-        assert!(script.contains("window.__hapfqDownloadEvent(\"done\", \"/Users/x/Downloads/a\\\"b.json\")"));
-        assert!(script.contains("typeof window.__hapfqDownloadEvent === 'function'"));
-        assert!(download_event_script("failed", None).contains("\"failed\", \"\""));
     }
 
     #[test]
@@ -1838,141 +818,6 @@ mod tests {
         assert_eq!(TAB_HEARTBEAT_STALE_MS, 15_000);
         // 接管后旧标签视角：持有者已变他人且新鲜 → 反显提示
         assert_eq!(tab_guard_action("other", "boot1", Some(("me", "boot1", 20_000)), 20_500), ShowDuplicate);
-    }
-
-    #[test]
-    fn download_toast_state_machine() {
-        use DownloadToastAction::*;
-        use DownloadToastEvent::*;
-        use DownloadToastState::*;
-        // 正常一轮：开始建提示 → 进度更新同一元素 → 完成收尾
-        let (s, a) = download_toast_transition(Idle, Started);
-        assert_eq!((s, a), (Active, Show));
-        let (s, a) = download_toast_transition(s, Progress);
-        assert_eq!((s, a), (Active, Update));
-        let (s, a) = download_toast_transition(s, Done);
-        assert_eq!((s, a), (Finished, FinishOk));
-        // 完成后再来迟到回调不复活；新一轮 Started 重新建
-        assert_eq!(download_toast_transition(s, Done), (Finished, Ignore));
-        assert_eq!(download_toast_transition(s, Started), (Active, Show));
-        // 失败收尾
-        assert_eq!(download_toast_transition(Active, Failed), (Finished, FinishErr));
-        // 60 秒无回调兜底转「下载状态未知」（FinishedStale 非终态）；
-        // 空闲时 Stale 无动作
-        let (s, a) = download_toast_transition(Active, Stale);
-        assert_eq!((s, a), (FinishedStale, FinishStale));
-        assert_eq!(download_toast_transition(Idle, Stale), (Idle, Ignore));
-        // stale 后迟到完成仍报真实结果（显示已下载路径），迟到失败报失败
-        assert_eq!(download_toast_transition(s, Done), (Finished, FinishOk));
-        assert_eq!(download_toast_transition(s, Failed), (Finished, FinishErr));
-        // stale 后再次 Stale 无动作；新一轮 Started 重新建提示
-        assert_eq!(download_toast_transition(s, Stale), (FinishedStale, Ignore));
-        assert_eq!(download_toast_transition(s, Started), (Active, Show));
-        // stale 提示被用户关掉后，迟到完成不再复活
-        let (s2, _) = download_toast_transition(s, ClosedByUser);
-        assert_eq!(download_toast_transition(s2, Done), (Dismissed, Ignore));
-        // 手动关后本轮回调全忽略，新一轮 Started 才重建
-        let (s, a) = download_toast_transition(Active, ClosedByUser);
-        assert_eq!((s, a), (Dismissed, Ignore));
-        assert_eq!(download_toast_transition(s, Progress), (Dismissed, Ignore));
-        assert_eq!(download_toast_transition(s, Done), (Dismissed, Ignore));
-        assert_eq!(download_toast_transition(s, Started), (Active, Show));
-        // 原生进度先到（页面 Started 丢失）也能建提示
-        assert_eq!(download_toast_transition(Idle, Progress), (Active, Show));
-        assert_eq!(DOWNLOAD_TOAST_STALE_MS, 60_000);
-        assert_eq!(DOWNLOAD_TOAST_DONE_MS, 3_000);
-        assert_eq!(DOWNLOAD_TOAST_FAIL_MS, 5_000);
-    }
-
-    #[test]
-    fn probe_debounce_requires_three_failures() {
-        let mut d = ProbeDebounce::new();
-        // 初始未就绪：失败不误报就绪
-        assert!(!d.observe(false));
-        assert!(!d.observe(false));
-        // 一次成功立即就绪
-        assert!(d.observe(true));
-        // 单次/两次失败不落 false（瞬时抖动不触发重载）
-        assert!(d.observe(false));
-        assert!(d.observe(false));
-        // 成功清零失败计数
-        assert!(d.observe(true));
-        assert!(d.observe(false));
-        assert!(d.observe(false));
-        // 连续第 3 次失败才落 false
-        assert!(!d.observe(false));
-        assert!(!d.observe(false));
-        // 恢复后一次成功即 true
-        assert!(d.observe(true));
-    }
-
-    #[test]
-    fn restore_redelivery_timing() {
-        // 未投递（0）/已确认/重投耗尽均不重投
-        assert!(!restore_redelivery_due(0, 100_000, false, 0));
-        assert!(!restore_redelivery_due(10_000, 100_000, true, 0));
-        assert!(!restore_redelivery_due(10_000, 100_000, false, 2));
-        assert!(!restore_redelivery_due(10_000, 100_000, false, 3));
-        // 10 秒未满不重投，满 10 秒重投（边界含 10 秒）
-        assert!(!restore_redelivery_due(10_000, 19_999, false, 0));
-        assert!(restore_redelivery_due(10_000, 20_000, false, 0));
-        assert!(restore_redelivery_due(10_000, 20_000, false, 1));
-        // 时钟回拨不误重投
-        assert!(!restore_redelivery_due(10_000, 9_000, false, 0));
-    }
-
-    #[test]
-    fn ack_decision_and_daemon_origin() {
-        // 守护页加载完成立即确认；未加载时可见满 8 秒兜底确认
-        assert!(ack_decision(true, 0));
-        assert!(!ack_decision(false, 0));
-        assert!(!ack_decision(false, 7_999));
-        assert!(ack_decision(false, 8_000));
-        assert_eq!(ACK_VISIBLE_FALLBACK_MS, 8_000);
-        // 守护源：host:port 完全一致才算
-        assert!(daemon_origin_matches("http://127.0.0.1:1949/", "http://127.0.0.1:1949"));
-        assert!(daemon_origin_matches("http://127.0.0.1:1949/nodes", "http://127.0.0.1:1949"));
-        assert!(!daemon_origin_matches("http://127.0.0.1:1950/", "http://127.0.0.1:1949"));
-        assert!(!daemon_origin_matches("http://localhost:1949/", "http://127.0.0.1:1949"));
-        assert!(!daemon_origin_matches("about:blank", "http://127.0.0.1:1949"));
-        assert!(!daemon_origin_matches("http://127.0.0.1/", "http://127.0.0.1:1949"));
-        // 改口候选：回环异端口是候选，同端口/非回环/无端口不是
-        assert!(loopback_daemon_move_candidate("http://127.0.0.1:1950/", "http://127.0.0.1:1949"));
-        assert!(loopback_daemon_move_candidate("http://localhost:1950/", "http://127.0.0.1:1949"));
-        assert!(!loopback_daemon_move_candidate("http://127.0.0.1:1949/", "http://127.0.0.1:1949"));
-        assert!(!loopback_daemon_move_candidate("http://192.168.1.5:1950/", "http://127.0.0.1:1949"));
-        assert!(!loopback_daemon_move_candidate("https://example.com:1950/", "http://127.0.0.1:1949"));
-        assert!(!loopback_daemon_move_candidate("http://127.0.0.1/", "http://127.0.0.1:1949"));
-    }
-
-    #[test]
-    fn download_started_prune_ttl_and_cap() {
-        let now = 1_000_000u64;
-        let mut started: Vec<(String, std::path::PathBuf, u64)> = vec![
-            ("old".into(), std::path::PathBuf::from("/tmp/old"), now - DOWNLOAD_STARTED_TTL_MS - 1),
-            ("edge".into(), std::path::PathBuf::from("/tmp/edge"), now - DOWNLOAD_STARTED_TTL_MS),
-            ("new".into(), std::path::PathBuf::from("/tmp/new"), now),
-        ];
-        prune_download_started(&mut started, now);
-        // 超过 10 分钟的丢弃，恰好 10 分钟的保留
-        assert_eq!(started.iter().map(|(u, _, _)| u.as_str()).collect::<Vec<_>>(), vec!["edge", "new"]);
-        // 总量封顶 16：超限丢最旧
-        let mut many: Vec<(String, std::path::PathBuf, u64)> = (0..20).map(|i| (format!("u{i}"), std::path::PathBuf::from(format!("/tmp/{i}")), now)).collect();
-        prune_download_started(&mut many, now);
-        assert_eq!(many.len(), DOWNLOAD_STARTED_MAX);
-        assert_eq!(many[0].0, "u4");
-        // 归并前先清理：过期条目不被错配
-        let mut stale = vec![("blob:x".to_string(), std::path::PathBuf::from("/tmp/stale"), now - DOWNLOAD_STARTED_TTL_MS - 1)];
-        assert_eq!(resolve_download_path(&mut stale, "blob:x", None, now), None);
-        assert!(stale.is_empty());
-    }
-
-    #[test]
-    fn paste_text_script_escapes_and_guards() {
-        let script = paste_text_script("a\"b\nc");
-        assert!(script.contains("window.__hapfqPaste(\"a\\\"b\\nc\")"));
-        assert!(script.contains("typeof window.__hapfqPaste === 'function'"));
-        assert!(paste_text_script("").contains("__hapfqPaste(\"\")"));
     }
 
     #[test]
@@ -2049,287 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn page_open_mode_normalization() {
-        assert_eq!(normalized_page_open_mode("browser"), "browser");
-        assert_eq!(normalized_page_open_mode(" browser "), "browser");
-        assert_eq!(normalized_page_open_mode("window"), "window");
-        assert_eq!(normalized_page_open_mode(""), "window");
-        assert_eq!(normalized_page_open_mode("garbage"), "window");
-        assert!(open_entry_uses_window("window"));
-        assert!(!open_entry_uses_window("browser"));
-        // TrayStatus 旧 JSON 无 openMode 时默认 window
-        let v = serde_json::to_value(status(true, TunState::Running)).unwrap();
-        assert_eq!(v["openMode"], "window");
-    }
-
-    #[test]
-    fn window_restore_pending_decision() {
-        // 更新前窗口可见 + 托盘开 + 窗口模式 + 无待办在途 → 置恢复待办
-        assert!(window_restore_should_pend(true, true, "window", false));
-        // 窗口原本没开：不恢复
-        assert!(!window_restore_should_pend(false, true, "window", false));
-        // 托盘关：托盘进程不在，置待办也无人消费
-        assert!(!window_restore_should_pend(true, false, "window", false));
-        // 浏览器模式：浏览器标签不归守护恢复
-        assert!(!window_restore_should_pend(true, true, "browser", false));
-        // 已有 show_window 待办：不重复置，防双弹窗
-        assert!(!window_restore_should_pend(true, true, "window", true));
-    }
-
-    #[test]
-    fn window_evidence_takes_newer() {
-        // meta 较新：安装窗口期内关掉窗口 → 不恢复
-        assert!(!window_evidence_newer(true, 100, false, 200));
-        // meta 较新：安装窗口期内打开窗口 → 恢复
-        assert!(window_evidence_newer(false, 100, true, 200));
-        // 意图较新或无 meta：用意图值
-        assert!(window_evidence_newer(true, 200, false, 100));
-        assert!(window_evidence_newer(true, 100, false, 0));
-        assert!(!window_evidence_newer(false, 100, true, 100));
-    }
-
-    #[test]
-    fn window_open_action_matrix() {
-        use WindowOpenAction::*;
-        use WindowPresence::*;
-        // 3.0.1 埋底带前：已可见（含被埋住/最小化）必须 Raise
-        // 强制带前，不得短路；隐藏走 Show；未创建走 Create
-        assert_eq!(window_open_action(Visible), Raise);
-        assert_eq!(window_open_action(Hidden), Show);
-        assert_eq!(window_open_action(NotCreated), Create);
-        // 带前日志来源标识三条打开路径齐全
-        assert_eq!(WindowRaiseSource::Tray.as_str(), "tray");
-        assert_eq!(WindowRaiseSource::App.as_str(), "app");
-        assert_eq!(WindowRaiseSource::Restore.as_str(), "restore");
-    }
-
-    #[test]
-    fn page_access_matrix() {
-        // 浏览器模式（3.0.4 对称互斥）：无标记（真浏览器）一律放行；
-        // 带标记（残留应用窗口）给反向提示页，回退标记不影响此判定
-        for fb in [true, false] {
-            assert_eq!(page_access("browser", false, fb), PageAccess::Allow);
-            assert_eq!(page_access("browser", true, fb), PageAccess::BrowserNotice);
-        }
-        // 应用窗口模式：有标记放行、无标记提示、回退期间无标记也放行
-        assert_eq!(page_access("window", true, false), PageAccess::Allow);
-        assert_eq!(page_access("window", true, true), PageAccess::Allow);
-        assert_eq!(page_access("window", false, true), PageAccess::Allow);
-        assert_eq!(page_access("window", false, false), PageAccess::Notice);
-        // 空/非法模式归一为应用窗口
-        assert_eq!(page_access("", false, false), PageAccess::Notice);
-        assert_eq!(page_access("bogus", true, false), PageAccess::Allow);
-        // 标记识别：UA 后缀或 Surface 头任一命中
-        assert!(has_app_marker(Some("Mozilla/5.0 HapFQAppWindow/1"), None));
-        assert!(has_app_marker(Some("Mozilla/5.0"), Some("window")));
-        assert!(!has_app_marker(Some("Mozilla/5.0"), None));
-        assert!(!has_app_marker(None, Some("browser")));
-        assert!(!has_app_marker(None, None));
-    }
-
-    #[test]
-    fn window_visibility_action_matrix() {
-        use WindowAction::*;
-        use WindowPresence::*;
-        use WindowTrigger::*;
-        // 托盘打开页面：窗口模式显示窗口；浏览器模式开浏览器且
-        // 窗口可见时先隐藏（rc.3 真机双开缺陷），未创建/已隐藏只开浏览器
-        assert_eq!(window_visibility_action("window", Visible, TrayOpenPage), Show);
-        assert_eq!(window_visibility_action("window", NotCreated, TrayOpenPage), Show);
-        assert_eq!(window_visibility_action("browser", Visible, TrayOpenPage), HideAndOpenBrowser);
-        assert_eq!(window_visibility_action("browser", Hidden, TrayOpenPage), OpenBrowser);
-        assert_eq!(window_visibility_action("browser", NotCreated, TrayOpenPage), OpenBrowser);
-        // show 待办与桌面入口同判定
-        assert_eq!(window_visibility_action("browser", Visible, ShowPending), HideAndOpenBrowser);
-        assert_eq!(window_visibility_action("window", Hidden, ShowPending), Show);
-        assert_eq!(window_visibility_action("browser", Visible, DesktopOpen), HideAndOpenBrowser);
-        assert_eq!(window_visibility_action("window", Visible, DesktopOpen), Show);
-        // 加载页浏览器按钮与打开方式无关：窗口内选浏览器即隐藏+开浏览器
-        assert_eq!(window_visibility_action("window", Visible, BrowserButton), HideAndOpenBrowser);
-        assert_eq!(window_visibility_action("browser", Visible, BrowserButton), HideAndOpenBrowser);
-        // 设置保存切浏览器：窗口内保存落到浏览器页面；浏览器内
-        // 保存只确保窗口隐藏；方式没变的窗口内无关保存不赶人
-        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: true }), HideAndOpenBrowser);
-        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: true }), HideOnly);
-        assert_eq!(window_visibility_action("browser", Hidden, SettingsSaved { from_window: false, mode_changed: true }), None);
-        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: false, mode_changed: false }), HideOnly);
-        assert_eq!(window_visibility_action("browser", Visible, SettingsSaved { from_window: true, mode_changed: false }), None);
-        // 设置保存切回窗口模式：显示窗口；窗口模式无关保存不弹窗
-        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: true }), Show);
-        assert_eq!(window_visibility_action("window", Visible, SettingsSaved { from_window: true, mode_changed: true }), Show);
-        assert_eq!(window_visibility_action("window", Hidden, SettingsSaved { from_window: false, mode_changed: false }), None);
-        // 接管恢复：窗口模式显示；浏览器模式只隐藏不弹窗
-        // （更新接管不得把应用窗口复活），切回窗口模式后照常显示
-        assert_eq!(window_visibility_action("window", Hidden, RestorePending), Show);
-        assert_eq!(window_visibility_action("browser", Visible, RestorePending), HideOnly);
-        assert_eq!(window_visibility_action("browser", Hidden, RestorePending), None);
-        assert_eq!(window_visibility_action("browser", NotCreated, RestorePending), None);
-        // 非法打开方式按窗口模式处理（与归一化同口径）
-        assert_eq!(window_visibility_action("garbage", Visible, TrayOpenPage), Show);
-    }
-
-    #[test]
-    fn snapshot_window_action_merges_pendings() {
-        use WindowAction::*;
-        use WindowPresence::*;
-        // 无待办无动作
-        assert_eq!(snapshot_window_action("window", Visible, false, false, false), None);
-        assert_eq!(snapshot_window_action("browser", Visible, false, false, false), None);
-        // open_browser 优先：只开一次浏览器，窗口可见先隐藏
-        assert_eq!(snapshot_window_action("browser", Visible, true, true, true), HideAndOpenBrowser);
-        assert_eq!(snapshot_window_action("browser", Hidden, false, false, true), OpenBrowser);
-        // show 次之：浏览器模式开浏览器（桌面入口凭确认收尾），
-        // 与 hide 同轮也不降级成只隐藏（浏览器还没人开）
-        assert_eq!(snapshot_window_action("browser", Visible, true, true, false), HideAndOpenBrowser);
-        assert_eq!(snapshot_window_action("browser", Hidden, true, false, false), OpenBrowser);
-        assert_eq!(snapshot_window_action("window", Hidden, true, false, false), Show);
-        // 只剩 hide：隐藏窗口（桌面入口超时已自开浏览器）
-        assert_eq!(snapshot_window_action("browser", Visible, false, true, false), HideOnly);
-        assert_eq!(snapshot_window_action("window", Visible, false, true, false), HideOnly);
-    }
-
-    #[test]
-    fn window_create_failure_notice_names_webview2_on_windows() {
-        assert!(window_create_failure_notice(true).contains("WebView2"));
-        assert!(window_create_failure_notice(true).contains("浏览器"));
-        assert!(!window_create_failure_notice(false).contains("WebView2"));
-        assert!(window_create_failure_notice(false).contains("浏览器"));
-    }
-
-    #[test]
-    fn window_geometry_clamp_keeps_window_visible() {
-        let monitors = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 1280.0, 800.0)];
-        // 无保存值：主屏居中默认尺寸
-        let g = clamp_window_geometry(None, &monitors);
-        assert_eq!((g.width, g.height), (WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
-        assert_eq!((g.x, g.y), ((1920.0 - WINDOW_DEFAULT_WIDTH) / 2.0, (1080.0 - WINDOW_DEFAULT_HEIGHT) / 2.0));
-        // 保存值在副屏内：原样保留（含最大化标记）
-        let saved = WindowGeometry { x: 2000.0, y: 100.0, width: 1000.0, height: 700.0, maximized: true };
-        assert_eq!(clamp_window_geometry(Some(saved), &monitors), saved);
-        // 副屏被拔掉（只剩主屏）：钳回主屏内
-        let g = clamp_window_geometry(Some(saved), &monitors[..1]);
-        assert!(g.x >= 0.0 && g.x + g.width <= 1920.0 && g.y >= 0.0 && g.y + g.height <= 1080.0);
-        // 尺寸超屏：钳到显示器尺寸；尺寸过小：钳到最小尺寸
-        let big = WindowGeometry { x: 0.0, y: 0.0, width: 4000.0, height: 3000.0, maximized: false };
-        let g = clamp_window_geometry(Some(big), &monitors);
-        assert_eq!((g.width, g.height), (1920.0, 1080.0));
-        let small = WindowGeometry { x: 10.0, y: 10.0, width: 300.0, height: 200.0, maximized: false };
-        let g = clamp_window_geometry(Some(small), &monitors);
-        assert_eq!((g.width, g.height), (WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT));
-        // 完全在屏外：回主屏居中
-        let off = WindowGeometry { x: -5000.0, y: -5000.0, width: 1000.0, height: 700.0, maximized: false };
-        let g = clamp_window_geometry(Some(off), &monitors);
-        assert!(g.x >= 0.0 && g.y >= 0.0);
-        // 无显示器信息：默认几何
-        assert_eq!(clamp_window_geometry(Some(saved), &[]), WindowGeometry::default());
-        // JSON 往返（camelCase）
-        let v = serde_json::to_value(saved).unwrap();
-        assert_eq!(v["maximized"], true);
-        assert_eq!(serde_json::from_value::<WindowGeometry>(v).unwrap(), saved);
-    }
-
-    #[test]
-    fn geometry_save_throttle_leading_trailing() {
-        // 模拟拖动事件序列：t=0 首事件立即写（leading），
-        // 50/120ms 合并，静默满 200ms 后 tick 写最终值；
-        // 全程写盘 2 次，最终值=最后事件几何
-        let mut th = GeometrySaveThrottle::new();
-        let mut writes: Vec<(u64, f64)> = Vec::new();
-        let mut width = 1100.0;
-        for (t, w) in [(0u64, 1150.0f64), (50, 1300.0), (120, 1450.0)] {
-            width = w;
-            if th.on_event(t) == GeometrySaveAction::WriteNow {
-                writes.push((t, width));
-                th.mark_written(t);
-            }
-        }
-        assert_eq!(writes, vec![(0, 1150.0)]);
-        assert!(th.is_pending());
-        assert!(!th.on_tick(300), "距最近事件 180ms 未满静默窗");
-        assert!(th.on_tick(320), "静默满 200ms 应写最终值");
-        writes.push((320, width));
-        th.mark_written(320);
-        assert_eq!(writes.len(), 2);
-        assert_eq!(writes[1].1, 1450.0, "trailing 写的是最终几何");
-        assert!(!th.is_pending());
-        assert!(!th.on_tick(1000), "无 pending 时 tick 不写");
-
-        // 拖完后间隔满窗的孤立事件：leading 立即写，不等 trailing
-        assert_eq!(th.on_event(600), GeometrySaveAction::WriteNow);
-        th.mark_written(600);
-        // 窗内连续事件只合并一次 trailing
-        assert_eq!(th.on_event(650), GeometrySaveAction::WaitTrailing);
-        assert_eq!(th.on_event(700), GeometrySaveAction::WaitTrailing);
-        assert!(!th.on_tick(850));
-        assert!(th.on_tick(900));
-    }
-
-    #[test]
-    fn geometry_save_throttle_mark_failed_retries() {
-        // leading 写失败：mark_failed 置 pending，静默满窗后
-        // tick 重试（不置位则失败几何永远等不到 trailing）
-        let mut th = GeometrySaveThrottle::new();
-        assert_eq!(th.on_event(0), GeometrySaveAction::WriteNow);
-        th.mark_failed();
-        assert!(th.is_pending());
-        assert!(!th.on_tick(100), "距最近事件未满静默窗不重试");
-        assert!(th.on_tick(200), "静默满窗应重试写盘");
-        // 重试又失败：pending 保持，下一 tick 继续重试
-        th.mark_failed();
-        assert!(th.on_tick(250));
-        th.mark_written(250);
-        assert!(!th.is_pending());
-        assert!(!th.on_tick(1000));
-    }
-
-    #[test]
-    fn merge_window_geometry_uses_live_rect() {
-        // 拉大序列：默认 1100×760 → 拖拽中 1300×900 → 拉大后
-        // 1600×1000，落盘值必须是拉大后尺寸（rc.5 真机缺陷：
-        // 尺寸取自 wry 换掉的旧 view 帧，恒为建窗值 1100×760）
-        let start = WindowGeometry { x: 110.0, y: 76.0, width: 1100.0, height: 760.0, maximized: false };
-        let mid = LiveWindowRect { x: 110.0, y: 76.0, width: 1300.0, height: 900.0 };
-        let g = merge_window_geometry(start, Some(mid), false, false);
-        assert_eq!((g.width, g.height), (1300.0, 900.0));
-        let big = LiveWindowRect { x: 146.0, y: 141.0, width: 1600.0, height: 1000.0 };
-        let g = merge_window_geometry(g, Some(big), false, false);
-        assert_eq!((g.x, g.y, g.width, g.height), (146.0, 141.0, 1600.0, 1000.0));
-        assert!(!g.maximized);
-
-        // 最大化：只记标记，现读的全屏矩形不覆盖正常矩形
-        let full = LiveWindowRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
-        let g = merge_window_geometry(g, Some(full), true, false);
-        assert!(g.maximized);
-        assert_eq!((g.x, g.y, g.width, g.height), (146.0, 141.0, 1600.0, 1000.0), "最大化保留正常矩形");
-        // 取消最大化：现读矩形重新成为正常矩形、标记清除
-        let g = merge_window_geometry(g, Some(big), false, false);
-        assert!(!g.maximized);
-        assert_eq!((g.width, g.height), (1600.0, 1000.0));
-
-        // 最小化：不写（图标位/零尺寸不污染记忆）
-        let icon = LiveWindowRect { x: -32000.0, y: -32000.0, width: 0.0, height: 0.0 };
-        assert_eq!(merge_window_geometry(g, Some(icon), false, true), g);
-        // 现读失败/退化：保持现值
-        assert_eq!(merge_window_geometry(g, None, false, false), g);
-        let zero = LiveWindowRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
-        assert_eq!(merge_window_geometry(g, Some(zero), false, false), g);
-    }
-
-    #[test]
-    fn window_titlebar_config_windows_title_for_taskbar() {
-        // Windows：标题 HapFQ（任务栏按钮显示图标+文字、不再
-        // 空标题长按钮；3.0.25）+ 样式法图标策略不变；任务栏
-        // 图标由实现侧 ICON_BIG 显式设 FQ
-        let win = window_titlebar_config(true);
-        assert_eq!(win.title, "HapFQ");
-        assert_eq!(win.icon_strategy, TitlebarIconStrategy::HideIconStyle);
-        // macOS：保持居中标题 HapFQ、图标默认（无此概念）
-        let mac = window_titlebar_config(false);
-        assert_eq!(mac.title, "HapFQ");
-        assert_eq!(mac.icon_strategy, TitlebarIconStrategy::Default);
-    }
-
-    #[test]
     fn core_dot_icon_colored_per_state() {
         let on = core_dot_icon_rgba(TrayIconState::Green);
         let off = core_dot_icon_rgba(TrayIconState::Gray);
@@ -2359,14 +923,17 @@ mod tests {
 
     #[test]
     fn icon_state_mapping() {
-        assert_eq!(tray_icon_state(false, TunState::Off), TrayIconState::Gray);
-        assert_eq!(tray_icon_state(false, TunState::Running), TrayIconState::Gray, "核心关一律灰");
-        assert_eq!(tray_icon_state(true, TunState::Off), TrayIconState::Blue);
-        assert_eq!(tray_icon_state(true, TunState::Restoring), TrayIconState::Yellow);
-        assert_eq!(tray_icon_state(true, TunState::Running), TrayIconState::Green);
-        assert_eq!(tray_icon_state(true, TunState::Suppressed), TrayIconState::Blue, "已停（救援后）不黄着假装恢复中");
-        assert_eq!(tray_icon_state(true, TunState::Recovering), TrayIconState::Yellow, "恢复重试中黄");
-        assert_eq!(tray_icon_state(true, TunState::PendingStart), TrayIconState::Blue, "待启动不黄着假装恢复中");
+        // 四态单一派生（switches::icon_state）：灰/蓝/绿/黄
+        assert_eq!(tray_icon_state(false, TunState::Off, false), TrayIconState::Gray);
+        assert_eq!(tray_icon_state(false, TunState::Running, true), TrayIconState::Gray, "核心关一律灰");
+        assert_eq!(tray_icon_state(true, TunState::Off, false), TrayIconState::Blue);
+        assert_eq!(tray_icon_state(true, TunState::Off, true), TrayIconState::Yellow, "核心+系统代理黄");
+        assert_eq!(tray_icon_state(true, TunState::Running, false), TrayIconState::Green);
+        assert_eq!(tray_icon_state(true, TunState::Running, true), TrayIconState::Green, "双开绿（TUN 捕获流量）");
+        assert_eq!(tray_icon_state(true, TunState::Restoring, false), TrayIconState::Yellow, "TUN 启动中黄");
+        assert_eq!(tray_icon_state(true, TunState::Recovering, false), TrayIconState::Yellow, "恢复重试中黄");
+        assert_eq!(tray_icon_state(true, TunState::PendingStart, false), TrayIconState::Yellow, "待启动=启动中黄");
+        assert_eq!(tray_icon_state(true, TunState::Suppressed, false), TrayIconState::Blue, "已停（救援后）不黄着假装恢复中");
         // 有效开关：抑制态点击走开启（清标记），其余按偏好
         assert!(tun_effective_on(true, TunState::Running));
         assert!(tun_effective_on(true, TunState::Restoring));
@@ -2374,7 +941,6 @@ mod tests {
         assert!(!tun_effective_on(true, TunState::Suppressed), "抑制态勾选显示未开、点击开启");
         assert!(!tun_effective_on(false, TunState::Off));
     }
-
     #[test]
     fn tun_state_classify_settles() {
         // classify(installed, running, enabled, restoring, recovering, suppressed)
@@ -2437,8 +1003,9 @@ mod tests {
         // TUN 待启动时系统代理兜底开着：状态行一并写出模式
         st.tun_state = TunState::PendingStart;
         assert!(tray_status_line(&st).contains("TUN 待启动 · 系统代理（规则）"));
-        // TUN 运行中状态行保持 TUN 口径（系统代理此时必关）
+        // 双开（3.1.0 独立开关）：状态行 TUN 与系统代理都写明
         st.tun_state = TunState::Running;
+        assert_eq!(tray_status_line(&st), "核心运行中 · TUN 运行中 · 系统代理（规则） · 美国-01");
         st.sys_proxy_on = false;
         assert_eq!(tray_status_line(&st), "核心运行中 · TUN 运行中 · 美国-01");
     }
@@ -2454,26 +1021,23 @@ mod tests {
 
     #[test]
     fn menu_enable_matrix() {
-        // 核心关：TUN/系统代理/切换节点置灰，核心与重启可用
+        // 核心关：TUN/系统代理仍可点（开它们自动先开核心，3.1.0 独立开关），
+        // 切换节点置灰，核心与重启可用
         let st = status(false, TunState::Off);
         let e = menu_enable(&st, false);
-        assert!(e.core && e.restart && !e.tun && !e.sysproxy && !e.nodes);
-        // 核心开 + TUN 关：全可用
+        assert!(e.core && e.restart && e.tun && e.sysproxy && !e.nodes);
+        // 核心开：全可用；TUN 与系统代理独立可点（双开允许）
         let st = status(true, TunState::Off);
         let e = menu_enable(&st, false);
         assert!(e.core && e.tun && e.sysproxy && e.nodes && e.restart);
-        // TUN 运行中/恢复中：系统代理仍可点（模式单选，一键切换过去，2.6.5）
         for ts in [TunState::Running, TunState::Restoring, TunState::Recovering] {
             let e = menu_enable(&status(true, ts), false);
-            assert!(e.sysproxy && e.tun && e.nodes, "{ts:?} 时系统代理应可点切换");
+            assert!(e.sysproxy && e.tun && e.nodes, "{ts:?} 时系统代理应可点");
         }
-        // 系统代理开着时 TUN 同样可点切换
         let mut st = status(true, TunState::Off);
         st.sys_proxy_on = true;
         let e = menu_enable(&st, false);
-        assert!(e.tun && e.sysproxy, "系统代理模式下 TUN 应可点切换");
-        // TUN 待启动：系统代理可开（兜底）
-        assert!(menu_enable(&status(true, TunState::PendingStart), false).sysproxy);
+        assert!(e.tun && e.sysproxy, "系统代理开着时 TUN 应可点");
         // busy/acting：全项禁用防连点
         let mut st = status(true, TunState::Off);
         st.busy = true;
@@ -2481,7 +1045,6 @@ mod tests {
         assert!(!e.core && !e.tun && !e.sysproxy && !e.nodes && !e.restart);
         assert!(!menu_enable(&status(true, TunState::Off), true).core);
     }
-
     #[test]
     fn node_child_enabled_follows_parent() {
         // 父子一致性：所有状态组合下子项可用态恒等于父项 en.nodes
@@ -2504,93 +1067,6 @@ mod tests {
         // 动作进行中禁用、动作结束恢复
         assert!(!node_child_enabled(&menu_enable(&status(true, TunState::Off), true)));
         assert!(node_child_enabled(&menu_enable(&status(true, TunState::Off), false)));
-    }
-
-    #[test]
-    fn mode_switch_plan_and_rollback() {
-        // TUN → 系统代理：先停 TUN 再开系统代理；失败回滚重开 TUN
-        assert_eq!(
-            mode_switch_steps(Some(TrayMode::Tun), TrayMode::SysProxy),
-            vec![SwitchStep::StopTun, SwitchStep::StartSysProxy]
-        );
-        assert_eq!(
-            mode_switch_rollback_steps(Some(TrayMode::Tun), TrayMode::SysProxy),
-            vec![SwitchStep::StartTun],
-            "开系统代理失败须恢复 TUN"
-        );
-        // 系统代理 → TUN：先关系统代理再开 TUN；失败回滚重开系统代理
-        assert_eq!(
-            mode_switch_steps(Some(TrayMode::SysProxy), TrayMode::Tun),
-            vec![SwitchStep::StopSysProxy, SwitchStep::StartTun]
-        );
-        assert_eq!(
-            mode_switch_rollback_steps(Some(TrayMode::SysProxy), TrayMode::Tun),
-            vec![SwitchStep::StartSysProxy],
-            "开 TUN 失败须恢复系统代理"
-        );
-        // 点当前已生效模式：空步序（无动作，不重复触发）
-        assert!(mode_switch_steps(Some(TrayMode::Tun), TrayMode::Tun).is_empty());
-        assert!(mode_switch_steps(Some(TrayMode::SysProxy), TrayMode::SysProxy).is_empty());
-        assert!(mode_switch_rollback_steps(Some(TrayMode::Tun), TrayMode::Tun).is_empty());
-        // 直连切入：只启目标；失败无回滚（仍是直连原状态）
-        assert_eq!(mode_switch_steps(None, TrayMode::Tun), vec![SwitchStep::StartTun]);
-        assert_eq!(mode_switch_steps(None, TrayMode::SysProxy), vec![SwitchStep::StartSysProxy]);
-        assert!(mode_switch_rollback_steps(None, TrayMode::Tun).is_empty());
-        assert!(mode_switch_rollback_steps(None, TrayMode::SysProxy).is_empty());
-    }
-
-    #[test]
-    fn sysproxy_tun_guard_matrix() {
-        use SysproxyTunGuard::*;
-        let t = SYSPROXY_TUN_STOP_TIMEOUT_MS;
-        // helper 未报运行：偏好开/关都放行（TUN 没在捕获）
-        assert_eq!(sysproxy_tun_guard(true, false, 0, t), Proceed);
-        assert_eq!(sysproxy_tun_guard(false, false, 0, t), Proceed);
-        assert_eq!(sysproxy_tun_guard(false, false, t + 1, t), Proceed);
-        // 偏好开且 TUN 运行：立即拒绝，不等（页面语义不变）
-        assert_eq!(sysproxy_tun_guard(true, true, 0, t), RefuseActive);
-        assert_eq!(sysproxy_tun_guard(true, true, t + 1, t), RefuseActive);
-        // 偏好已关、TUN 还在退出：未超时先等（2.6.8 回归：旧守卫此处误拒）
-        assert_eq!(sysproxy_tun_guard(false, true, 0, t), Wait);
-        assert_eq!(sysproxy_tun_guard(false, true, t - 1, t), Wait);
-        // 等满上限仍运行：报停止超时拒绝
-        assert_eq!(sysproxy_tun_guard(false, true, t, t), RefuseTimeout);
-        assert_eq!(sysproxy_tun_guard(false, true, t + 5_000, t), RefuseTimeout);
-        // 等待途中偏好被重新打开（用户又开了 TUN）：立即按真在用拒绝
-        assert_eq!(sysproxy_tun_guard(true, true, 500, t), RefuseActive);
-    }
-
-    #[test]
-    fn current_mode_matrix() {
-        // TUN 真运行/恢复中：TUN 模式
-        for ts in [TunState::Running, TunState::Restoring, TunState::Recovering] {
-            assert_eq!(current_mode(&status(true, ts)), Some(TrayMode::Tun), "{ts:?}");
-        }
-        // TUN 待启动但系统代理兜底开着：实际走系统代理，点 TUN 应切换
-        let mut st = status(true, TunState::PendingStart);
-        st.sys_proxy_on = true;
-        assert_eq!(current_mode(&st), Some(TrayMode::SysProxy));
-        // TUN 待启动且系统代理关：意图 TUN
-        assert_eq!(current_mode(&status(true, TunState::PendingStart)), Some(TrayMode::Tun));
-        // 已停（救援后）+ 系统代理开：系统代理模式
-        let mut st = status(true, TunState::Suppressed);
-        st.sys_proxy_on = true;
-        assert_eq!(current_mode(&st), Some(TrayMode::SysProxy));
-        // TUN 关 + 系统代理开 / 都关
-        let mut st = status(true, TunState::Off);
-        st.sys_proxy_on = true;
-        assert_eq!(current_mode(&st), Some(TrayMode::SysProxy));
-        assert_eq!(current_mode(&status(true, TunState::Off)), None, "直连无模式");
-        // 核心未开：无模式（菜单两项置灰，点击不触发切换）
-        let mut st = status(false, TunState::Running);
-        st.sys_proxy_on = true;
-        assert_eq!(current_mode(&st), None);
-        let e = menu_enable(&st, false);
-        assert!(!e.tun && !e.sysproxy, "核心关两项置灰");
-        // 模式 JSON 口径（托盘接口 mode 字段）
-        assert_eq!(serde_json::to_value(TrayMode::Tun).unwrap(), "tun");
-        assert_eq!(serde_json::to_value(TrayMode::SysProxy).unwrap(), "sysProxy");
-        assert_eq!(serde_json::from_value::<TrayMode>(serde_json::json!("sysProxy")).unwrap(), TrayMode::SysProxy);
     }
 
     #[test]
@@ -2811,12 +1287,12 @@ mod tests {
         // core_running 真/假两种菜单构建判定：圆点、状态行、TUN 文案同源；
         // 圆点经托盘图标状态判定（核心+TUN 开=绿、核心关=灰）。
         let on = status(true, TunState::Running);
-        assert_eq!(core_dot(tray_icon_state(on.core_running, on.tun_state)), CoreDot::Green);
+        assert_eq!(core_dot(tray_icon_state(on.core_running, on.tun_state, on.sys_proxy_on)), CoreDot::Green);
         assert!(tray_status_line(&on).starts_with("核心运行中"));
         assert_eq!(tun_menu_label(on.tun_state), "TUN");
         let mut off = status(false, TunState::Off);
         off.connected = Some(TrayConnected { locator: "auto:sub:1".into(), label: "自动·CFNext（10 个候选）".into() });
-        assert_eq!(core_dot(tray_icon_state(off.core_running, off.tun_state)), CoreDot::Gray);
+        assert_eq!(core_dot(tray_icon_state(off.core_running, off.tun_state, off.sys_proxy_on)), CoreDot::Gray);
         assert_eq!(tray_status_line(&off), "核心已停止 · 已选 自动·CFNext（10 个候选）");
         assert_eq!(tun_menu_label(TunState::Restoring), "TUN（恢复中）");
         assert_eq!(tun_menu_label(TunState::Recovering), "TUN（恢复重试中）");

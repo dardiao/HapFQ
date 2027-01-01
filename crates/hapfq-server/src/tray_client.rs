@@ -6,9 +6,13 @@
 //!
 //! 平台：macOS 菜单栏（accessory 激活策略，不占 Dock）、Windows 系统托盘；
 //! Linux 无托盘实现，子命令打印提示后退出（守护也不会拉起）。
+//! 3.1.0：页面只在系统浏览器打开，托盘只管菜单与图标——点击
+//! 图标弹菜单，「打开 HapFQ 页面」开系统浏览器；核心/TUN/系统
+//! 代理三开关独立勾选（双开两项同勾），图标四态与页面状态栏
+//! 圆点同源（switches::icon_state）。
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use hapfq_core::tray::{core_dot, current_mode, tray_icon_state, tray_status_line, CoreDot, MenuRefreshGate, TrayIconState, TrayMode, TrayNodeList, TrayStatus};
+use hapfq_core::tray::{core_dot, tray_icon_state, tray_status_line, tun_effective_on, CoreDot, MenuRefreshGate, TrayIconState, TrayNodeList, TrayStatus};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use hapfq_core::tray::{core_dot_icon_rgba, core_item_title, CORE_DOT_ICON_SIZE};
 #[cfg(target_os = "macos")]
@@ -139,19 +143,17 @@ mod imp {
         /// 核心开关切换（3.0.5）：方向由 worker 派发前拉新
         /// 快照计算，主线程不再按菜单打开时的旧快照取反
         CoreToggle,
-        /// 模式单选切换（2.6.5）：守护一键停旧模式、启新模式，失败回滚
-        Mode(TrayMode),
+        /// TUN 独立开关切换（3.1.0）：方向由 worker 派发前拉
+        /// 新快照计算（tun_effective_on 取反）；核心没开时守护
+        /// 自动先开核心，不动系统代理
+        TunToggle,
+        /// 系统代理独立开关切换（3.1.0）：同上按新快照
+        /// sys_proxy_on 取反；核心没开时守护自动先开核心，
+        /// 不动 TUN（双开允许）
+        SysProxyToggle,
         Connect(String),
         RestartDaemon,
         Quit,
-        /// 显示应用窗口（3.0.0-alpha）：置守护 show_window 待办，
-        /// 守护停着时先拉起守护再置（窗口本地已先显示加载页）
-        ShowWindow,
-        /// 窗口确认回执：已显示/创建失败（桌面入口凭此决定是否回退浏览器）；
-        /// 失败带原始原因，守护日志留痕并向页面明示（3.0.0-rc.1）
-        WindowAck(bool, String),
-        /// 窗口显隐上报（3.0.0-rc.1）：守护据此在更新/重启接管后恢复窗口
-        WindowVisibility(bool),
     }
 
     /// worker → 主线程的快照
@@ -189,7 +191,7 @@ mod imp {
             .unwrap_or(0);
         let now = epoch_ms_now();
         if hapfq_core::tray::open_page_debounced(last, now) {
-            log_window("open-page debounced");
+            log_tray("open-page debounced");
             return false;
         }
         let _ = std::fs::write(&path, format!("{{\"at\":{now}}}"));
@@ -208,7 +210,7 @@ mod imp {
         // 字符串不能借外链入口触发任意本地协议；守护同源页面
         // （open_page 的回环 http）同样在白名单内
         if !hapfq_core::tray::external_url_allowed(url) {
-            log_window("external-blocked scheme-not-allowed");
+            log_tray("external-blocked scheme-not-allowed");
             return;
         }
         #[cfg(target_os = "macos")]
@@ -413,7 +415,7 @@ mod imp {
             }
             push_snapshot(client, snap_tx, false, last_status);
         }
-        // 动作新鲜度（3.0.5）：Core/Mode/Connect 派发前同步
+        // 动作新鲜度：Core/TUN/系统代理/Connect 派发前同步
         // 拉最新状态（1.5 秒），用新快照算方向/守卫；拉取
         // 失败回退 last_status。菜单打开期间状态可能已变
         // （页面操作/恢复完成），按旧快照取反会把核心关反。
@@ -442,17 +444,29 @@ mod imp {
                     }
                     settle(&mut client, &snap_tx, &mut last_status);
                 }
-                Ok(Cmd::Mode(mode)) => {
-                    let effective = fresh_effective(&mut client, &snap_tx, &mut last_status);
-                    if effective.as_ref().map(|st| current_mode(st)) == Some(Some(mode)) {
-                        // 新快照显示已是目标模式：跳过派发，直接对齐菜单
-                        push_snapshot(&mut client, &snap_tx, false, &mut last_status);
-                    } else {
-                        if let Err(e) = client.post("/api/tray/mode", serde_json::json!({"mode": mode})) {
-                            log_action_error("mode", &e);
+                Ok(Cmd::TunToggle) => {
+                    match fresh_effective(&mut client, &snap_tx, &mut last_status) {
+                        Some(st) => {
+                            let on = !tun_effective_on(st.tun_enabled, st.tun_state);
+                            if let Err(e) = client.post("/api/tray/tun", serde_json::json!({"on": on})) {
+                                log_action_error("tun", &e);
+                            }
                         }
-                        settle(&mut client, &snap_tx, &mut last_status);
+                        None => log_action_error("tun", "守护状态拉取失败且无上一份状态，跳过 TUN 开关"),
                     }
+                    settle(&mut client, &snap_tx, &mut last_status);
+                }
+                Ok(Cmd::SysProxyToggle) => {
+                    match fresh_effective(&mut client, &snap_tx, &mut last_status) {
+                        Some(st) => {
+                            let body = serde_json::json!({"on": !st.sys_proxy_on, "mode": st.sys_proxy_mode});
+                            if let Err(e) = client.post("/api/tray/sysproxy", body) {
+                                log_action_error("sysproxy", &e);
+                            }
+                        }
+                        None => log_action_error("sysproxy", "守护状态拉取失败且无上一份状态，跳过系统代理开关"),
+                    }
+                    settle(&mut client, &snap_tx, &mut last_status);
                 }
                 Ok(Cmd::Connect(loc)) => {
                     let effective = fresh_effective(&mut client, &snap_tx, &mut last_status);
@@ -490,28 +504,6 @@ mod imp {
                     }
                     let _ = quit_tx.send(());
                     return;
-                }
-                Ok(Cmd::ShowWindow) => {
-                    if let Err(e) = client.post("/api/tray/show-window", serde_json::json!({})) {
-                        log_action_error("show-window", &e);
-                        // 守护停着：本地拉起后重试置待办（窗口已在本地显示加载页）
-                        start_daemon_local();
-                        std::thread::sleep(Duration::from_millis(800));
-                        if let Err(e2) = client.post("/api/tray/show-window", serde_json::json!({})) {
-                            log_action_error("show-window-retry", &e2);
-                        }
-                    }
-                    push_snapshot(&mut client, &snap_tx, false, &mut last_status);
-                }
-                Ok(Cmd::WindowAck(shown, reason)) => {
-                    if let Err(e) = client.post("/api/tray/window-ack", serde_json::json!({"shown": shown, "reason": reason})) {
-                        log_action_error("window-ack", &e);
-                    }
-                }
-                Ok(Cmd::WindowVisibility(visible)) => {
-                    if let Err(e) = client.post("/api/tray/window-visibility", serde_json::json!({"visible": visible})) {
-                        log_action_error("window-visibility", &e);
-                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => push_snapshot(&mut client, &snap_tx, false, &mut last_status),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -636,20 +628,19 @@ mod imp {
             let _ = menu.append(&MenuItem::with_id(&ids.quit, "退出托盘", true, None));
             return (menu, ids, None);
         };
-        // 可用态按状态置灰：核心未开时 TUN/系统代理/切换节点不可点；
-        // 核心开着时 TUN 与系统代理是模式单选、都可点一键切换（2.6.5）
+        // 可用态（3.1.0 三开关独立）：TUN/系统代理核心关着也可点
+        // （开它们守护自动先开核心），切换节点仍需核心运行
         let en = hapfq_core::tray::menu_enable(st, snap.acting);
         let enabled = en.nodes;
         let status_item = MenuItem::with_id("status", tray_status_line(st), false, None);
         let _ = menu.append(&status_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id(&ids.open, "打开 HapFQ 页面", true, None));
-        // 勾选按当前模式单选（2.6.5）：与守护切换判定同一 current_mode，
-        // TUN 待启动且系统代理兜底开着时只勾系统代理，不两项同勾
-        let mode = current_mode(st);
-        let tun_item = CheckMenuItem::with_id(&ids.tun, hapfq_core::tray::tun_menu_label(st.tun_state), en.tun, mode == Some(TrayMode::Tun), None);
+        // 勾选各自独立（3.1.0）：TUN 按有效开关（抑制态显示未开、
+        // 点击开启），系统代理按 OS 实读；双开两项同勾
+        let tun_item = CheckMenuItem::with_id(&ids.tun, hapfq_core::tray::tun_menu_label(st.tun_state), en.tun, tun_effective_on(st.tun_enabled, st.tun_state), None);
         let _ = menu.append(&tun_item);
-        let sysproxy_item = CheckMenuItem::with_id(&ids.sysproxy, "系统代理", en.sysproxy, mode == Some(TrayMode::SysProxy), None);
+        let sysproxy_item = CheckMenuItem::with_id(&ids.sysproxy, "系统代理", en.sysproxy, st.sys_proxy_on, None);
         let _ = menu.append(&sysproxy_item);
         // 切换节点子菜单：自动组在前、节点按延迟前 10、当前打勾。
         // 子项句柄全部留存（node_items），活更新时逐项 set_enabled
@@ -691,7 +682,7 @@ mod imp {
         // （灰/蓝/黄/绿）。macOS 状态列实验（alpha.4）：CheckMenuItem +
         // setState swizzle 状态图，圆点与 TUN 的 ✓ 同列、图片列空置；
         // 交换装不上或常量关闭时回图片列（swizzle 正道修复）。
-        let icon_state = tray_icon_state(st.core_running, st.tun_state);
+        let icon_state = tray_icon_state(st.core_running, st.tun_state, st.sys_proxy_on);
         let dot = core_dot(icon_state);
         #[cfg(target_os = "macos")]
         let core_item = if core_state_column_active() {
@@ -732,12 +723,11 @@ mod imp {
         let en = hapfq_core::tray::menu_enable(st, acting);
         handles.status.set_text(format!("{}{}", tray_status_line(st), status_suffix));
         handles.tun.set_text(hapfq_core::tray::tun_menu_label(st.tun_state));
-        let mode = current_mode(st);
-        handles.tun.set_checked(mode == Some(TrayMode::Tun));
+        handles.tun.set_checked(tun_effective_on(st.tun_enabled, st.tun_state));
         handles.tun.set_enabled(en.tun);
-        handles.sysproxy.set_checked(mode == Some(TrayMode::SysProxy));
+        handles.sysproxy.set_checked(st.sys_proxy_on);
         handles.sysproxy.set_enabled(en.sysproxy);
-        set_core_dot(&handles.core, st.core_running, tray_icon_state(st.core_running, st.tun_state));
+        set_core_dot(&handles.core, st.core_running, tray_icon_state(st.core_running, st.tun_state, st.sys_proxy_on));
         handles.core.set_enabled(en.core);
         handles.restart.set_enabled(en.restart);
         // 节点子菜单父子同判据逐项跟随（2.6.7）：只动父项会让子项
@@ -838,129 +828,12 @@ mod imp {
         *handles = new_handles;
     }
 
-    /// 窗口事件诊断日志（与菜单日志同文件）：创建成功/失败、回退浏览器
-    /// 都留痕，真机窗口打不开时先看这里。行尾带 pid：两个托盘进程
-    /// 并存时 window created 出现两次，pid 能区分是哪一个进程建的。
-    fn log_window(line: &str) {
+    /// 托盘诊断日志（与菜单日志同文件）：打开页面防抖/外链
+    /// 拦截等留痕。行尾带 pid，区分并存的托盘进程。
+    fn log_tray(line: &str) {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir().join("tray-menu.log")) {
-            let _ = writeln!(f, "window {line} pid={}", std::process::id());
-        }
-    }
-
-    /// macOS 激活策略（3.0.0-rc.6 定版）：全程 Accessory，
-    /// 永不切 Regular。托盘/窗口进程是裸二进制
-    /// /usr/local/hapfq/hapfq（无 bundle），Regular 形态下
-    /// Dock 显示通用黑色 exec 图标（rc.5 真机）；Accessory
-    /// 下窗口照常显示聚焦、菜单栏照常（app menu 在 alpha
-    /// 已建），Dock 不出图标。显示抢前台靠 app_window
-    /// show() 的 activateIgnoringOtherApps，不靠 Regular。
-    fn set_activation(target: &tao::event_loop::EventLoopWindowTarget<()>, regular: bool) {
-        #[cfg(target_os = "macos")]
-        {
-            use tao::platform::macos::{ActivationPolicy, EventLoopWindowTargetExtMacOS};
-            target.set_activation_policy_at_runtime(if regular { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (target, regular);
-        }
-    }
-
-    /// 显示应用窗口（3.0.0-alpha）：首次懒创建（失败回退浏览器并回报
-    /// 确认失败），之后显示并聚焦；成功回报确认，桌面入口凭确认
-    /// 决定是否自己回退浏览器。3.0.1：按窗口状态分派
-    /// Create/Show/Raise（判定见核心纯函数 window_open_action）——
-    /// 已可见（含被其他应用埋住、最小化）走 Raise 强制带前，
-    /// 不得短路；三条打开路径（托盘/桌面入口与 .app/接管恢复）
-    /// 统一强带前，日志 `window raised src=…` 留痕核对。
-    fn show_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, source: hapfq_core::tray::WindowRaiseSource) {
-        use hapfq_core::tray::WindowOpenAction;
-        let action = hapfq_core::tray::window_open_action(window_presence(win));
-        if action == WindowOpenAction::Create {
-            match crate::app_window::AppWindow::create(target, &daemon_base(), &data_dir()) {
-                Ok(w) => {
-                    log_window("created");
-                    *win = Some(w);
-                }
-                Err(e) => {
-                    log_window(&format!("create-failed {e} fallback=browser"));
-                    open_page();
-                    let _ = cmd_tx.send(Cmd::WindowAck(false, e));
-                    let _ = cmd_tx.send(Cmd::WindowVisibility(false));
-                    return;
-                }
-            }
-        }
-        // 保持 Accessory 显示（rc.6）：切 Regular 会让裸二进制
-        // 进程在 Dock 出通用 exec 图标；强带前由 show()/raise()
-        // 内 activateIgnoringOtherApps + NSWindow 置前完成
-        set_activation(target, false);
-        let ok = match win {
-            Some(w) => match action {
-                WindowOpenAction::Raise => w.raise(),
-                _ => w.show(),
-            },
-            None => false,
-        };
-        // 带前日志带 ok=（3.0.5）：Windows 前台锁定抢不过时
-        // ok=false（已闪任务栏），真机核对不再靠猜；保留
-        // "window raised" 前缀（B 段脚本 grep 它）
-        log_window(&format!("raised src={} action={action:?} ok={ok}", source.as_str()));
-        // ack(true) 不再显示当刻发（3.0.5 M22④）：窗口 tick
-        // 在守护页加载完成/可见满 8 秒时交付 AckShown，托盘
-        // 侧据此回确认；显隐证据仍当刻上报（接管恢复用）
-        let _ = cmd_tx.send(Cmd::WindowVisibility(true));
-    }
-
-    /// 关窗=隐藏（页面保持加载、登录态在），激活策略切回托盘形态；
-    /// 隐藏前落盘窗口几何（窗口记忆），并上报守护窗口已不可见。
-    fn hide_app_window(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>) {
-        if let Some(w) = win {
-            w.save_geometry_now("hide");
-            w.hide();
-        }
-        set_activation(target, false);
-        let _ = cmd_tx.send(Cmd::WindowVisibility(false));
-    }
-
-    /// 窗口存在状态（3.0.0-rc.4 显隐决策输入）：未创建/已隐藏/可见
-    fn window_presence(win: &Option<crate::app_window::AppWindow>) -> hapfq_core::tray::WindowPresence {
-        match win {
-            None => hapfq_core::tray::WindowPresence::NotCreated,
-            Some(w) if w.is_visible() => hapfq_core::tray::WindowPresence::Visible,
-            Some(_) => hapfq_core::tray::WindowPresence::Hidden,
-        }
-    }
-
-    /// 执行窗口显隐动作（3.0.0-rc.4，判定见
-    /// hapfq_core::tray::window_visibility_action）：浏览器模式
-    /// 下开浏览器前先隐藏应用窗口（隐藏前落盘几何、上报显隐
-    /// 证据），不与浏览器页面双开。ack_shown 为 Some 时动作后
-    /// 回窗口确认（show 待办在途时桌面入口凭确认收尾）；Show
-    /// 的确认由 show_app_window 内部回（创建失败回退浏览器）。
-    fn execute_window_action(target: &tao::event_loop::EventLoopWindowTarget<()>, win: &mut Option<crate::app_window::AppWindow>, cmd_tx: &Sender<Cmd>, action: hapfq_core::tray::WindowAction, ack_shown: Option<bool>, source: hapfq_core::tray::WindowRaiseSource) {
-        use hapfq_core::tray::WindowAction;
-        match action {
-            WindowAction::Show => {
-                show_app_window(target, win, cmd_tx, source);
-            }
-            WindowAction::HideAndOpenBrowser | WindowAction::OpenBrowser => {
-                log_window(&format!("hide-open-browser action={action:?}"));
-                hide_app_window(target, win, cmd_tx);
-                open_page();
-                if let Some(shown) = ack_shown {
-                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
-                }
-            }
-            WindowAction::HideOnly => {
-                log_window("hide-only");
-                hide_app_window(target, win, cmd_tx);
-                if let Some(shown) = ack_shown {
-                    let _ = cmd_tx.send(Cmd::WindowAck(shown, "open-mode=browser".into()));
-                }
-            }
-            WindowAction::None => {}
+            let _ = writeln!(f, "tray {line} pid={}", std::process::id());
         }
     }
 
@@ -1015,82 +888,12 @@ mod imp {
         let mut gate = MenuRefreshGate::new();
         let start = std::time::Instant::now();
         let _ = cmd_tx.send(Cmd::Refresh);
-        // 应用窗口（3.0.0-alpha）：首次打开时懒创建，关窗隐藏不销毁
-        let mut app_win: Option<crate::app_window::AppWindow> = None;
 
-        event_loop.run(move |event, target, control_flow| {
+        event_loop.run(move |_event, _target, control_flow| {
             *control_flow = ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(150));
             if quit_rx.try_recv().is_ok() {
-                // 退出托盘前落盘窗口几何（rc.2）：拖动后防抖窗口内
-                // 退出不再丢最后一段位置
-                if let Some(w) = &mut app_win {
-                    w.save_geometry_now("quit");
-                }
                 *control_flow = ControlFlow::Exit;
                 return;
-            }
-            // 0) 窗口事件：关窗=隐藏（不销毁、不退进程），页面与登录态保留
-            if let tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } = event {
-                if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
-                    hide_app_window(target, &mut app_win, &cmd_tx);
-                }
-            }
-            // 窗口移动/缩放：窗口记忆落盘（防抖在 AppWindow 内）
-            // 事件只作触发、几何现读（rc.7）：来源分 resize/move
-            // 写进落盘日志，真机拉大后看 src=resize 行 w/h 是否已变
-            let geometry_src = match &event {
-                tao::event::Event::WindowEvent { event: tao::event::WindowEvent::Resized(_), .. } => Some("resize"),
-                tao::event::Event::WindowEvent { event: tao::event::WindowEvent::Moved(_), .. } => Some("move"),
-                _ => None,
-            };
-            if let (Some(src), tao::event::Event::WindowEvent { window_id, .. }) = (geometry_src, &event) {
-                if let Some(w) = &mut app_win {
-                    if w.window_id() == *window_id {
-                        w.on_geometry_changed(src);
-                    }
-                }
-            }
-            // 窗口被销毁（异常路径）：清掉句柄并切回托盘形态，下次
-            // 打开重新懒创建，不拿已销毁窗口继续 show/tick
-            if let tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::Destroyed, .. } = event {
-                if app_win.as_ref().map(|w| w.window_id()) == Some(window_id) {
-                    app_win = None;
-                    set_activation(target, false);
-                    let _ = cmd_tx.send(Cmd::WindowVisibility(false));
-                    log_window("destroyed");
-                }
-            }
-            // 窗口 tick：守护探活通了跳真实页面；加载页浏览器按钮隐藏
-            // 窗口后开浏览器（rc.4：只开浏览器会与窗口双开，窗口稍后
-            // 加载真实页状态打架）；页面外链被拦截后交系统浏览器
-            let tick_presence = window_presence(&app_win);
-            let tick_action = match &mut app_win {
-                Some(w) => match w.tick() {
-                    crate::app_window::WindowTick::OpenBrowser => Some(hapfq_core::tray::window_visibility_action("browser", tick_presence, hapfq_core::tray::WindowTrigger::BrowserButton)),
-                    crate::app_window::WindowTick::OpenExternal(urls) => {
-                        // 外链逐个全部打开（3.0.5），不再只开最后一个
-                        for url in &urls {
-                            open_url(url);
-                        }
-                        None
-                    }
-                    crate::app_window::WindowTick::AckShown => {
-                        // 显示确认到期（3.0.5 M22④）：守护页已加载
-                        // 完成或可见满 8 秒兜底，回 ack(true)
-                        let _ = cmd_tx.send(Cmd::WindowAck(true, String::new()));
-                        None
-                    }
-                    crate::app_window::WindowTick::None => None,
-                },
-                None => None,
-            };
-            if let Some(action) = tick_action {
-                execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::App);
-                // 加载页「用浏览器打开」（3.0.5 M22④）：回
-                // ack(false, "loading-page-browser") 让桌面入口
-                // 立即收尾，不等 8 秒超时；reason 与创建失败
-                // 区分，守护不报创建失败通知
-                let _ = cmd_tx.send(Cmd::WindowAck(false, "loading-page-browser".into()));
             }
             let now = start.elapsed().as_secs();
             // 1) 托盘图标事件先处理：macOS 上 Click Down 在菜单 tracking 开始前
@@ -1120,56 +923,27 @@ mod imp {
                     }
                 }
                 let id = ev.id.as_ref();
-                // macOS 应用菜单「退出 HapFQ」（⌘Q）：按退出托盘语义走
-                // （关开关再退进程），不走 NSApp terminate 被看护误判拉起
-                if app_win.as_ref().map(|w| !w.quit_id.is_empty() && w.quit_id == id).unwrap_or(false) {
-                    let _ = cmd_tx.send(Cmd::Quit);
-                    continue;
-                }
                 let Some(ids) = &ids else { continue };
                 if id == ids.open {
-                    // 打开方式（3.0.0-rc.1）：窗口模式本地立即显示
-                    // （守护未起先出加载页），同时置守护待办统一
-                    // 三条入口并回报确认；浏览器模式开浏览器标签
-                    // 并隐藏应用窗口（rc.4：此前只开浏览器，原来
-                    // 开着的应用窗口还开着，双开状态打架）。窗口
-                    // 创建失败在 show_app_window 内回退浏览器。
-                    // 打开方式读磁盘 setting（rc.4）：设置保存同步
-                    // 落盘，磁盘比轮询快照新，模式刚切换时菜单
-                    // 不按旧快照误开窗口；守护未起时同理（rc.2）
-                    let open_mode = hapfq_core::state::read_page_open_mode();
-                    let action = hapfq_core::tray::window_visibility_action(&open_mode, window_presence(&app_win), hapfq_core::tray::WindowTrigger::TrayOpenPage);
-                    log_window(&format!("tray-open mode={} action={action:?}", hapfq_core::tray::normalized_page_open_mode(&open_mode)));
-                    execute_window_action(target, &mut app_win, &cmd_tx, action, None, hapfq_core::tray::WindowRaiseSource::Tray);
-                    if action == hapfq_core::tray::WindowAction::Show {
-                        let _ = cmd_tx.send(Cmd::ShowWindow);
-                    }
+                    // 打开页面一律开系统浏览器（3.1.0 浏览器版，
+                    // 带防抖防连点堆标签）；守护不可达时浏览器
+                    // 页面自愈探活，菜单里另有「启动守护」
+                    open_page();
                 } else if id == ids.core {
                     // 方向由 worker 派发前拉新快照计算（3.0.5
                     // 动作新鲜度），主线程不再按菜单打开时的
                     // 旧快照取反（打开期间状态已变会关反）
                     let _ = cmd_tx.send(Cmd::CoreToggle);
                 } else if id == ids.tun {
-                    // 模式单选（2.6.5）：点 TUN 切到 TUN（含抑制态开启、清抑制标记）；
-                    // 已是 TUN 模式由 worker 按新快照守卫跳过
-                    // （守护侧同样按步序空转兜底）
-                    let _ = cmd_tx.send(Cmd::Mode(TrayMode::Tun));
+                    // TUN 独立开关：方向由 worker 按新快照计算；
+                    // 核心没开时守护自动先开核心，不动系统代理
+                    let _ = cmd_tx.send(Cmd::TunToggle);
                 } else if id == ids.sysproxy {
-                    // 点系统代理一键切过去（TUN 开着时守护先停 TUN 再开系统代理）
-                    let _ = cmd_tx.send(Cmd::Mode(TrayMode::SysProxy));
+                    // 系统代理独立开关：同上，不动 TUN（双开允许）
+                    let _ = cmd_tx.send(Cmd::SysProxyToggle);
                 } else if id == ids.restart {
-                    // 重启守护前同步落盘窗口几何（rc.3）：守护重启
-                    // 会杀旧托盘进程，节流 trailing 未写完的拖动
-                    // 必须在重启请求发出前已落盘（rc.1 真机：拉大
-                    // 后马上点重启，窗口恢复成默认尺寸）
-                    if let Some(w) = &mut app_win {
-                        w.save_geometry_now("restart");
-                    }
                     let _ = cmd_tx.send(Cmd::RestartDaemon);
                 } else if id == ids.quit {
-                    if let Some(w) = &mut app_win {
-                        w.save_geometry_now("quit");
-                    }
                     let _ = cmd_tx.send(Cmd::Quit);
                 } else if let Some(loc) = ids.connect.get(id) {
                     let _ = cmd_tx.send(Cmd::Connect(loc.clone()));
@@ -1203,7 +977,7 @@ mod imp {
                         .status
                         .as_ref()
                         .or(last_good_status.as_ref())
-                        .map(|s| tray_icon_state(s.core_running, s.tun_state))
+                        .map(|s| tray_icon_state(s.core_running, s.tun_state, s.sys_proxy_on))
                         .unwrap_or(TrayIconState::Gray),
                 };
                 if last_icon != Some(icon_state) {
@@ -1236,28 +1010,6 @@ mod imp {
                         // 重建喂有效快照（3.0.5），与结构签名同口径
                         let eff = effective_snapshot(snap, last_good_status.as_ref(), view);
                         rebuild_menu(&tray, &eff, &mut ids, &mut handles);
-                    }
-                }
-                // 窗口待办（3.0.0-alpha/rc.4）：守护状态接口取走的
-                // show/hide/open_browser 待办随快照到达，合并成
-                // 单个动作执行（判定见 snapshot_window_action）：
-                // 窗口模式显示窗口；浏览器模式隐藏窗口并开浏览器
-                // （rc.4：此前在途 show 待办只开浏览器不隐藏，
-                // 与已开的应用窗口双开）；设置切换的 open_browser
-                // 待办让用户落到浏览器页面；hide 待办只隐藏。
-                // show 待办在途时回确认（桌面入口凭确认收尾，
-                // 浏览器模式回 ack(false) 不再等满约 8 秒超时，
-                // 守护对该 reason 不报创建失败通知）
-                if let Some(st) = last_snap.as_ref().and_then(|s| s.status.as_ref()) {
-                    let (show_p, hide_p, open_p) = (st.show_window, st.hide_window, st.open_browser);
-                    if show_p || hide_p || open_p {
-                        let action = hapfq_core::tray::snapshot_window_action(&st.open_mode, window_presence(&app_win), show_p, hide_p, open_p);
-                        log_window(&format!("snapshot-window-action action={action:?} show={show_p} hide={hide_p} open_browser={open_p} restore={} mode={}", st.restore_window, hapfq_core::tray::normalized_page_open_mode(&st.open_mode)));
-                        let ack = if show_p && action != hapfq_core::tray::WindowAction::Show { Some(false) } else { None };
-                        // 带前来源（3.0.1）：本轮显示来自接管恢复标
-                        // restore，桌面入口/.app 的 show 待办标 app
-                        let source = if st.restore_window { hapfq_core::tray::WindowRaiseSource::Restore } else { hapfq_core::tray::WindowRaiseSource::App };
-                        execute_window_action(target, &mut app_win, &cmd_tx, action, ack, source);
                     }
                 }
                 // 原地更新：Live 用新快照；Stale 用上一份好状态 + 同步中
