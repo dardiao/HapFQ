@@ -16077,7 +16077,48 @@ mod tests {
         assert!(super::UI.contains("uiPort"));
         // 状态栏：https 标签与速度/累计分开（用户 2026-12-31 红字）
         assert!(super::UI.contains("http/https:"), "状态栏端口须写 http/https");
-        assert!(super::UI.contains("sbSpeed") && super::UI.contains("sbTotal"), "速度与累计须分开");
+        assert!(super::UI.contains("trafficSpeed") && super::UI.contains("trafficTotal"), "速度与累计须分开（连接与流量页）");
+        // 3.1.1：顶部不重复核心状态/开关，只留底部一处；? 在顶栏右侧
+        assert!(!super::UI.contains("corePill") && !super::UI.contains("coreSwitch"), "顶部不得重复核心状态/开关");
+        assert!(!super::UI.contains("coreswitch") && !super::UI.contains("coreToggle"), "旧顶部开关代码须清干净");
+        let sb_at = super::UI.find("id=\"statusBar\"").expect("须有状态栏");
+        let help_at = super::UI.find("id=\"helpBtn\"").expect("须有帮助按钮");
+        assert!(help_at < sb_at, "? 帮助按钮须在顶栏右侧");
+        // 3.1.2：标签紧跟版本签移到前面，? 与账号留在右侧
+        let ver_at = super::UI.find("id=\"verPill\"").expect("须有版本签");
+        let nav_at = super::UI.find("id=\"tabNav\"").expect("须有标签导航");
+        let avatar_at = super::UI.find("class=\"avatarwrap\"").expect("须有账号头像");
+        assert!(ver_at < nav_at && nav_at < help_at && help_at < avatar_at, "顶栏顺序须为版本签→标签→?→账号");
+        assert!(super::UI.contains(".helpbtn{margin-left:auto;"), "? 须靠右");
+        assert!(!super::UI.contains("min-width:0;margin-left:auto}"), "标签不得再靠右");
+        // 3.1.3：头/内容/脚共用 --pagew 同宽居中，边缘对齐
+        assert!(super::UI.contains("--pagew:min(1408px,calc(100% - 32px))"), "须有统一页面宽度");
+        assert_eq!(super::UI.matches("width:var(--pagew)").count(), 3, "顶栏/内容/状态栏须同宽");
+        assert!(!super::UI.contains("#statusBar{position:fixed;left:0;right:0"), "状态栏不得满屏");
+        // 3.1.3 全站样式统一：卡片共用 --radius/--cardpad，无页面单独内边距
+        assert!(super::UI.contains("--radius:12px;--cardpad:16px"), "须有统一卡片变量");
+        assert_eq!(super::UI.matches("padding:var(--cardpad)").count(), 3, "卡片/导入/日志须同内边距");
+        assert!(!super::UI.contains("padding:16px 18px"), "不得有页面单独卡片内边距");
+        // 3.1.4：教程卡不得溢出视口（第三步长文按钮曾被推出屏外点不到）
+        assert!(super::UI.contains("max-height:calc(100dvh - 24px)"), "教程卡须限高在视口内");
+        assert!(super::UI.contains("#tourTip p{") && super::UI.contains("overflow-y:auto;min-height:0"), "教程正文须卡内滚动");
+        assert!(super::UI.contains("#tourTip .row{display:flex;gap:8px;align-items:center;flex:none}"), "教程按钮行须固定可见");
+        assert!(super::UI.contains("const tw=tip.offsetWidth,th=tip.offsetHeight"), "教程定位须按实测宽高");
+        assert!(!super::UI.contains("top+190"), "教程定位不得写死估高");
+        assert!(super::UI.contains("底部三开关") && super::UI.contains("浏览器页面与托盘"), "教程须按浏览器版三开关重做");
+        assert!(!super::UI.contains("顶部的核心开关"), "教程不得再指顶部开关");
+        // 状态栏只留端口+三开关+分流：无当前节点/出口、无速度/累计、无网关签
+        for gone in ["sbNode", "sbSpeed", "sbTotal", "sbGateway", "sbrow"] {
+            assert!(!super::UI.contains(gone), "状态栏不得再有 {gone}");
+        }
+        let footer = &super::UI[sb_at..];
+        for keep in ["sbPorts", "sbCoreBtn", "sbTunBtn", "sbSysMode", "sbRuleMode"] {
+            assert!(footer.contains(keep), "状态栏须保留 {keep}");
+        }
+        // 速度/累计在连接与流量页
+        let traffic_at = super::UI.find("id=\"page-traffic\"").unwrap();
+        assert!(super::UI.find("id=\"trafficSpeed\"").unwrap() > traffic_at, "速度须在连接与流量页");
+        assert!(super::UI.find("id=\"trafficTotal\"").unwrap() > traffic_at, "累计须在连接与流量页");
     }
     #[test]
     fn rules_card_has_reset_default() {
