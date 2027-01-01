@@ -172,7 +172,7 @@ body{padding-bottom:46px;overflow-x:hidden}
 .cselbtn{display:inline-flex;align-items:center;gap:7px;background:#fff;border:1px solid var(--border-strong);border-radius:8px;padding:0 10px;height:32px;font-size:13px;color:#0f172a;cursor:pointer;white-space:nowrap;transition:border-color .12s,box-shadow .12s}
 .cselbtn:hover{border-color:#94a3b8;background:#fff}
 .cselbtn:focus-visible{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
-.cselmenu,.opsmenu .menu{display:none;position:fixed;z-index:80;background:#fff;border:1px solid var(--border);border-radius:11px;box-shadow:0 12px 32px rgba(15,23,42,.16),0 2px 8px rgba(15,23,42,.08);min-width:160px;padding:5px;max-height:300px;overflow:auto;animation:min .12s ease-out}
+.cselmenu,.opsmenu .menu{display:none;position:fixed;z-index:200;background:#fff;border:1px solid var(--border);border-radius:11px;box-shadow:0 12px 32px rgba(15,23,42,.16),0 2px 8px rgba(15,23,42,.08);min-width:160px;padding:5px;max-height:300px;overflow:auto;animation:min .12s ease-out}
 @keyframes min{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
 .cselmenu.open,.opsmenu.open .menu{display:block}
 .cselmenu button,.opsmenu .menu button{display:flex;align-items:center;width:100%;text-align:left;background:none;border:none;padding:7px 10px;border-radius:7px;font-size:13px;color:#0f172a;cursor:pointer;white-space:nowrap;gap:7px;height:auto;justify-content:flex-start}
@@ -1146,13 +1146,13 @@ window.addEventListener('resize',closeAllMenus);
 
 function enhanceSelects(){document.querySelectorAll('select:not([data-csel])').forEach(sel=>{sel.dataset.csel='1';const wrap=document.createElement('span');wrap.className='cselwrap';sel.parentNode.insertBefore(wrap,sel);wrap.appendChild(sel);
  const btn=document.createElement('button');btn.type='button';btn.className='cselbtn';wrap.appendChild(btn);
- const menu=document.createElement('div');menu.className='cselmenu';wrap.appendChild(menu);
+ const menu=document.createElement('div');menu.className='cselmenu';document.body.appendChild(menu);/*菜单挂 body：状态栏有 transform，fixed 子元素会被它当包含块裁掉（底栏下拉点不出弹窗根源）*/
  const label=()=>{const o=sel.options[sel.selectedIndex];btn.innerHTML='<span>'+(o?o.textContent:'')+'</span>'+CARET_SVG;};sel._cselSync=label;
  const build=()=>{menu.innerHTML='';[...sel.options].forEach(o=>{const b=document.createElement('button');b.type='button';b.className=o.value===sel.value?'on':'';b.innerHTML='<span class="tick">'+(o.value===sel.value?'✓':'')+'</span><span>'+o.textContent+'</span>';b.onclick=e=>{e.stopPropagation();sel.value=o.value;sel.dispatchEvent(new Event('change',{bubbles:true}));label();menu.classList.remove('open');};menu.appendChild(b);});};
  label();
  sel.addEventListener('change',label);
- btn.onclick=e=>{e.stopPropagation();closeOpsMenus();document.querySelectorAll('.cselmenu.open').forEach(m=>{if(m!==menu)m.classList.remove('open')});build();const r=btn.getBoundingClientRect();menu.style.left=Math.max(8,Math.min(r.left,innerWidth-170))+'px';menu.classList.add('open');const mh=menu.offsetHeight||200;menu.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px';};});
- document.addEventListener('click',e=>{if(!e.target.closest('.cselwrap'))closeCselMenus()});}
+ btn.onclick=e=>{e.stopPropagation();closeOpsMenus();document.querySelectorAll('.cselmenu.open').forEach(m=>{if(m!==menu)m.classList.remove('open')});if(menu.classList.contains('open')){menu.classList.remove('open');return;}build();menu.classList.add('open');const r=btn.getBoundingClientRect();const mw=menu.offsetWidth||170,mh=menu.offsetHeight||200;menu.style.left=Math.max(8,Math.min(r.left,innerWidth-mw-8))+'px';/*下方放不下就向上展开（底栏下拉），上下都钳在视口内*/menu.style.top=(r.bottom+mh+8>innerHeight?Math.max(8,r.top-mh-4):r.bottom+4)+'px';};});
+ document.addEventListener('click',e=>{if(!e.target.closest('.cselwrap,.cselmenu'))closeCselMenus()});}
 
 function closeOpsMenus(){document.querySelectorAll('.opsmenu.open').forEach(m=>m.classList.remove('open'))}
 // 节点操作菜单懒建（3.0.5）：500 节点时逐行预建完整菜单 DOM 是渲染

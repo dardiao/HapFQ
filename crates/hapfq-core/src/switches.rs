@@ -226,6 +226,26 @@ pub fn plan_turn_off(id: SwitchId, sw: &Switches) -> Vec<Step> {
     }
 }
 
+/// 核心启动时旧 TUN 的处置（3.1.6）：旧 TUN 是接管层残留，不是核心的
+/// 前置条件。停得掉照常按偏好重开；停不掉只降级本轮 TUN（核心照常
+/// 启动、socks/系统代理可用），绝不因残留 TUN 把核心堵死。分流模式
+/// 是配置维度，不参与开关联动，任何模式下核心都可独立启停。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreStartTun {
+    /// 无旧 TUN 或已停稳：按偏好决定是否开 TUN
+    AsPreferred,
+    /// 旧 TUN 停不掉：本轮强制不开 TUN，核心降级启动
+    DegradeNoTun,
+}
+
+pub fn core_start_tun_decision(old_tun_running: bool, old_tun_stopped: bool) -> CoreStartTun {
+    if old_tun_running && !old_tun_stopped {
+        CoreStartTun::DegradeNoTun
+    } else {
+        CoreStartTun::AsPreferred
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +349,14 @@ mod tests {
         let s = Switches::from_probed(true, TunState::Suppressed, false);
         assert_eq!(s.tun, SwitchState::Off);
         assert_eq!(icon_state(&s), IconState::Blue);
+    }
+
+    #[test]
+    fn stale_tun_never_blocks_core_start() {
+        assert_eq!(core_start_tun_decision(false, false), CoreStartTun::AsPreferred);
+        assert_eq!(core_start_tun_decision(true, true), CoreStartTun::AsPreferred);
+        // 旧 TUN 停不掉：降级本轮 TUN，核心照常启动，不堵死
+        assert_eq!(core_start_tun_decision(true, false), CoreStartTun::DegradeNoTun);
     }
 
     #[test]

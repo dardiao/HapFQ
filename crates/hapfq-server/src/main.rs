@@ -5688,18 +5688,29 @@ async fn start_core_tun_locked(app: &Shared, allow_tun: bool) -> Result<(), Stri
 }
 
 async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
-    // 旧 TUN 先停：路由恢复后再重配，避免新旧两套路由叠加。
-    // 3.0.32：stop 失败/未确认停稳就中止启动，不带残留 TUN 双重接管
+    // 联动算法（3.1.6 重写）：核心是地基，TUN/系统代理是核心之上的
+    // 接管层，分流模式只是配置维度。旧 TUN 先停再重配（防双重接管），
+    // 但停不掉只降级本轮 TUN、核心照常启动——残留 TUN 绝不堵死核心
+    // （旧算法 stop 失败即中止启动，孤儿 TUN 让核心永远起不来）。
+    let mut tun_blocked = false;
     if helper_call(helper::status).await.flatten().unwrap_or(false) {
-        if let Some(Err(e)) = helper_call(helper::stop).await {
-            return Err(format!("旧 TUN 停止失败，启动中止（防双重接管）：{e}"));
-        }
+        let stop_result = helper_call(helper::stop).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while helper_call(helper::status).await.flatten().unwrap_or(false) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if helper_call(helper::status).await.flatten().unwrap_or(false) {
-            return Err("旧 TUN 停止未确认（辅助服务仍报告运行中），启动中止（防双重接管）；请稍后重试".into());
+        let still_running = helper_call(helper::status).await.flatten().unwrap_or(false);
+        let stopped = !still_running && !matches!(stop_result, Some(Err(_)));
+        if hapfq_core::switches::core_start_tun_decision(true, stopped)
+            == hapfq_core::switches::CoreStartTun::DegradeNoTun
+        {
+            tun_blocked = true;
+            let reason = match &stop_result {
+                Some(Err(e)) => e.clone(),
+                _ => "辅助服务仍报告 TUN 运行中".to_string(),
+            };
+            log(app, format!("warning: 旧 TUN 未能停止（{reason}），本轮降级为不开 TUN、核心照常启动；残留 TUN 清理后可再开 TUN")).await;
+            set_core_notice(app, "旧 TUN 未能停止，本轮已降级不开 TUN、核心照常启动", "error").await;
         }
     }
     *app.tun_native.lock().await = false;
@@ -5718,6 +5729,7 @@ async fn start_core_inner(app: &Shared, allow_tun: bool) -> Result<(), String> {
             (vec![(locator.clone(), node.clone())], node, locator, st.setting.clone(), st.ports.clone(), st.rules_text.clone(), st.custom_rules_text.clone(), st.process_rules.clone().unwrap_or_default(), st.tun_enabled && allow_tun)
         }
     };
+    let tun_enabled = tun_enabled && !tun_blocked;
     let rules = parse_rules(&rules_text)?;
     let ext_outbounds = ext_outbounds_merged(&rules_text, &custom_text)?;
     let auto = locator.starts_with("auto:");
@@ -11571,9 +11583,15 @@ async fn core_watchdog_loop(app: Shared) {
                 }
             }
             if !native && !core_present && *app.starting.lock().await == 0 {
-                log(&app, "检测到残留 TUN（核心未运行）：自动停止".into()).await;
-                let _ = helper_call(helper::stop).await;
-                helper_running = false;
+                log(&app, "检测到残留 TUN（核心未运行）：自动清理".into()).await;
+                match helper_call(helper::stop).await {
+                    Some(Ok(())) | None => helper_running = false,
+                    Some(Err(e)) => {
+                        // 不假报已停：保留 running 真相，下一轮看门狗继续清理；
+                        // 核心启动不受此阻断（降级路径），用户也可手动开核心
+                        log(&app, format!("warning: 残留 TUN 清理未确认停稳：{e}")).await;
+                    }
+                }
             }
         } else if *app.tun_native.lock().await {
             *app.tun_native.lock().await = false;

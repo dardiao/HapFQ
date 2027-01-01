@@ -1389,6 +1389,119 @@ fn win_stop_flag() -> PathBuf {
     helper_dir().join("tun-stop")
 }
 
+/// 清理请求标志（3.1.6）：守护写此标志再 /Run 计划任务，新起的 tun-run
+/// 以 SYSTEM 身份只做一件事——终止自家孤儿 TUN sing-box 后退出。
+/// 解决 tun-run 已死、sing-box 成 SYSTEM 孤儿时普通用户守护杀不掉、
+/// 只能让用户开管理员终端 rescue 的死锁。
+#[cfg(target_os = "windows")]
+fn win_cleanup_flag() -> PathBuf {
+    helper_dir().join("tun-cleanup")
+}
+
+/// 解析 tasklist CSV 输出取 PID 列（第二列）。纯函数供单测。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_tasklist_pids(out: &str) -> Vec<u32> {
+    out.lines()
+        .filter_map(|line| {
+            let mut cols = line.split("\",\"");
+            let _name = cols.next()?;
+            cols.next()?.trim().trim_matches('"').parse::<u32>().ok()
+        })
+        .collect()
+}
+
+/// 自家 TUN sing-box 的候选镜像路径（安装目录 / helper 目录）。
+#[cfg(target_os = "windows")]
+fn win_own_singbox_paths() -> Vec<String> {
+    let mut v = vec![singbox_path().display().to_string(), helper_dir().join("hapfq-sing-box.exe").display().to_string()];
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        v.push(format!("{pf}\\HapFQ\\hapfq-sing-box.exe"));
+    }
+    v
+}
+
+/// 枚举自家 TUN sing-box 进程（镜像名 + 完整路径双核对，只认自家，
+/// 不碰用户其他 sing-box）。SYSTEM 的 tun-run 与普通用户守护都能枚举；
+/// 终止权限只有 SYSTEM/管理员有，守护侧只作最后尝试。
+#[cfg(target_os = "windows")]
+fn win_own_tun_pids() -> Vec<u32> {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq hapfq-sing-box.exe", "/FO", "CSV", "/NH"]);
+    hapfq_core::no_window(&mut cmd);
+    let Ok(out) = cmd.output() else { return Vec::new() };
+    let paths = win_own_singbox_paths();
+    parse_tasklist_pids(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .filter(|pid| match win_process_image_path(*pid) {
+            Some(image) => paths.iter().any(|p| image_path_matches(&image, p)),
+            // 镜像取不到（SYSTEM 进程对普通用户）：名字已由 tasklist 过滤
+            // 为 hapfq-sing-box.exe（自家专有命名），按自家处理
+            None => true,
+        })
+        .collect()
+}
+
+/// 停 TUN 的统一算法（3.1.6 重写，start 停旧 / stop 共用）：
+/// 1) 写停止标志等 tun-run 自行收尾（最长 8 秒——tun-run 内
+///    terminate_pid 本身就要等 3 秒才强杀，旧版只等 2 秒就 /End
+///    硬杀 tun-run，sing-box 成 SYSTEM 孤儿占路由，正是死锁根源）；
+/// 2) 还没停：/End 掉 tun-run 后写清理标志再 /Run，新 tun-run 以
+///    SYSTEM 终止自家孤儿 sing-box 后退出（无需管理员终端）；
+/// 3) 仍没停：守护直杀状态 PID（镜像核对）作最后尝试；
+/// 4) 自家 sing-box 已无进程时清状态文件按已停处理（PID 复用/
+///    状态残留不冒充运行中）。
+/// 返回是否确认停稳。
+#[cfg(target_os = "windows")]
+fn win_stop_tun() -> bool {
+    if !win_running() && win_own_tun_pids().is_empty() {
+        let _ = std::fs::remove_file(win_state_path());
+        return true;
+    }
+    let _ = std::fs::write(win_stop_flag(), "stop");
+    for _ in 0..80 {
+        if !win_running() {
+            let _ = std::fs::remove_file(win_state_path());
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // tun-run 没响应停止标志（已死或卡住）：结束任务后走清理通道
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/End", "/TN", TUN_TASK]);
+    hapfq_core::no_window(&mut cmd);
+    let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
+    let _ = std::fs::write(win_cleanup_flag(), "cleanup");
+    for attempt in 0..3 {
+        let mut cmd = Command::new("schtasks");
+        cmd.args(["/Run", "/TN", TUN_TASK]);
+        hapfq_core::no_window(&mut cmd);
+        let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
+        for _ in 0..40 {
+            if !win_running() && win_own_tun_pids().is_empty() {
+                let _ = std::fs::remove_file(win_state_path());
+                let _ = std::fs::remove_file(win_cleanup_flag());
+                let _ = std::fs::remove_file(win_stop_flag());
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if attempt == 2 {
+            break;
+        }
+    }
+    if let Some(pid) = win_read_state_pid() {
+        terminate_tun_pid(pid);
+    }
+    for _ in 0..20 {
+        if !win_running() || win_own_tun_pids().is_empty() {
+            let _ = std::fs::remove_file(win_state_path());
+            return win_own_tun_pids().is_empty();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 #[cfg(target_os = "windows")]
 fn win_read_state_pid() -> Option<u32> {
     let text = std::fs::read_to_string(win_state_path()).ok()?;
@@ -1561,37 +1674,12 @@ fn win_call(req: Value) -> Result<Value, String> {
             // 停旧实例先写停止标志等 tun-run 自行收尾 sing-box（干净恢复路由），
             // 不能标志与 /End 同时发：/End 硬杀 tun-run 会让 sing-box 成孤儿占着路由；
             // 等不到干净退出才 /End + 终止兜底，等满仍活着就报错而不是带病 /Run
-            if win_running() {
-                let _ = std::fs::write(win_stop_flag(), "stop");
-                let mut stopped = false;
-                for _ in 0..20 {
-                    if !win_running() {
-                        stopped = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+            if win_running() || !win_own_tun_pids().is_empty() {
+                if !win_stop_tun() {
+                    return Err("旧 TUN 未能停止：已自动尝试清理自家 TUN 进程仍未停稳，请稍后重试或运行 hapfq rescue".into());
                 }
-                if !stopped {
-                    let mut cmd = Command::new("schtasks");
-                    cmd.args(["/End", "/TN", TUN_TASK]);
-                    hapfq_core::no_window(&mut cmd);
-                    let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
-                    if let Some(pid) = win_read_state_pid() {
-                        terminate_tun_pid(pid);
-                    }
-                    for _ in 0..10 {
-                        if !win_running() {
-                            stopped = true;
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-                if !stopped {
-                    return Err("旧 TUN 未能停止：请先在页面关 TUN，或运行 hapfq rescue 后重试".into());
-                }
-                let _ = std::fs::remove_file(win_state_path());
             }
+            let _ = std::fs::remove_file(win_cleanup_flag());
             let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("tun.json"), text).map_err(|e| format!("写 TUN 配置失败: {e}"))?;
             let _ = std::fs::remove_file(win_stop_flag());
@@ -1626,36 +1714,10 @@ fn win_call(req: Value) -> Result<Value, String> {
             let _ = atomic_write_json(&win_gateway_desired_path(), &json!({"on": false, "lanIp": "", "dnsUpstream": ""}));
             // 先写停止标志等 tun-run 自行终止 sing-box 并删状态文件（路由干净恢复），
             // /End 只作等不到干净退出时的兜底：/End 硬杀 tun-run 会让 sing-box 成孤儿占路由
-            let _ = std::fs::write(win_stop_flag(), "stop");
-            let mut stopped = !win_running();
-            for _ in 0..20 {
-                if stopped {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                stopped = !win_running();
-            }
-            if !stopped {
-                let mut cmd = Command::new("schtasks");
-                cmd.args(["/End", "/TN", TUN_TASK]);
-                hapfq_core::no_window(&mut cmd);
-                let _ = run_cmd_timeout_sync(&mut cmd, Duration::from_secs(15));
-                if let Some(pid) = win_read_state_pid() {
-                    terminate_tun_pid(pid);
-                }
-                for _ in 0..10 {
-                    if !win_running() {
-                        stopped = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            if !stopped {
+            if !win_stop_tun() {
                 // 状态文件保留：守护须如实显示 TUN 仍在运行，不能删了状态假装已停
-                return Err("TUN 未能停止：sing-box 仍在运行，请运行 hapfq rescue（可能需管理员终端）".into());
+                return Err("TUN 未能停止：已自动尝试清理自家 TUN 进程仍未停稳，请稍后重试或运行 hapfq rescue".into());
             }
-            let _ = std::fs::remove_file(win_state_path());
             Ok(json!({"ok": true, "running": false}))
         }
         _ => Err("未知命令".into()),
@@ -1668,6 +1730,18 @@ fn win_call(req: Value) -> Result<Value, String> {
 pub fn run_tun_run() -> anyhow::Result<()> {
     let dir = helper_dir();
     std::fs::create_dir_all(&dir)?;
+    // 清理模式（3.1.6）：清理标志在，或启动时停止标志已存在（用户已
+    // 要求停 TUN），本实例只终止自家孤儿 TUN sing-box 后退出，不拉起
+    // 新 TUN。SYSTEM 身份保证能杀掉孤儿，无需管理员终端 rescue。
+    if win_cleanup_flag().exists() || win_stop_flag().exists() {
+        for pid in win_own_tun_pids() {
+            terminate_pid(pid);
+        }
+        let _ = std::fs::remove_file(win_state_path());
+        let _ = std::fs::remove_file(win_cleanup_flag());
+        let _ = std::fs::remove_file(win_stop_flag());
+        return Ok(());
+    }
     let cfg_path = dir.join("tun.json");
     let err_path = dir.join("tun-error.txt");
     let fail = |msg: String| -> anyhow::Result<()> {
@@ -2579,6 +2653,14 @@ mod tests {
 
     /// 白名单正例：生成器真实产出的 TUN 配置（链式/原生/端口共享/自定义 DNS）
     /// 必须全部通过校验——白名单漏项会让真机 TUN 起不来，此测试是防线。
+    #[test]
+    fn parse_tasklist_pids_csv() {
+        let out = "\"hapfq-sing-box.exe\",\"1234\",\"Services\",\"0\",\"50,000 K\"\r\n\"hapfq-sing-box.exe\",\"5678\",\"Services\",\"0\",\"10,000 K\"\r\n";
+        assert_eq!(parse_tasklist_pids(out), vec![1234, 5678]);
+        assert!(parse_tasklist_pids("INFO: No tasks are running").is_empty());
+        assert!(parse_tasklist_pids("").is_empty());
+    }
+
     #[test]
     fn validate_config_accepts_generator_output() {
         use hapfq_core::rules::Rules;
