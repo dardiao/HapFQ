@@ -4498,6 +4498,9 @@ async fn install_singbox_from_tar(app: &Shared, tar_path: &std::path::Path, ver:
         Ok(_) => return Err(format!("sing-box 新二进制校验失败（version 输出无法解析），已放弃安装。{manual}")),
         Err(e) => return Err(format!("sing-box 新二进制校验失败（version 跑不起来）: {e}。{manual}")),
     }
+    // 配置校验门：新版与当前 singbox.json 不兼容时替换前拦下
+    validate_new_core("sing-box", &extracted).await
+        .map_err(|e| format!("{e}。{manual}"))?;
     // staged 替换：copy 到同目录临时名 -> chmod -> 备份旧版 -> rename（旧版留 .bak 供回滚）
     let staged = staged_path(target);
     std::fs::copy(&extracted, &staged).map_err(|e| format!("sing-box 安装失败: {e}。{manual}"))?;
@@ -4506,9 +4509,10 @@ async fn install_singbox_from_tar(app: &Shared, tar_path: &std::path::Path, ver:
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
-    if target.exists() && backup_file(target).is_none() {
+    // 第一次更新数据目录无旧文件时备安装包自带版（backup_current_core）
+    if let Err(e) = backup_current_core("sing-box", target, app).await {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("sing-box 安装失败: 旧版备份失败。{manual}"));
+        return Err(format!("sing-box 安装失败: {e}。{manual}"));
     }
     std::fs::rename(&staged, target).map_err(|e| {
         let _ = std::fs::remove_file(&staged);
@@ -10832,6 +10836,9 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
         Ok(_) => return Err("Xray 新二进制校验失败（version 输出无法解析），已放弃安装".into()),
         Err(e) => return Err(format!("Xray 新二进制校验失败（version 跑不起来）: {e}")),
     }
+    // 配置校验门：新版与当前 core.json 不兼容（如新版删了旧字段）时
+    // 在替换前拦下，不能等换完启动失败才回滚
+    validate_new_core("xray", &bin).await?;
     let target = data_dir().join(core_bin_name("xray"));
     let staged = data_dir().join(".xray-new");
     std::fs::copy(&bin, &staged).map_err(|e| format!("Xray 安装失败: {e}"))?;
@@ -10840,10 +10847,11 @@ async fn update_xray_binary(app: &Shared) -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
     }
-    // 旧版留 .bak：新版若启动失败，post_core_update 据此回滚
-    if target.exists() && backup_file(&target).is_none() {
+    // 旧版留 .bak：新版若启动失败，post_core_update 据此回滚。
+    // 第一次更新数据目录无旧文件时，备的是安装包自带版（backup_current_core）
+    if let Err(e) = backup_current_core("xray", &target, app).await {
         let _ = std::fs::remove_file(&staged);
-        return Err("Xray 安装失败: 旧版备份失败".into());
+        return Err(format!("Xray 安装失败: {e}"));
     }
     std::fs::rename(&staged, &target).map_err(|e| {
         let _ = std::fs::remove_file(&staged);
@@ -10913,19 +10921,90 @@ async fn update_singbox_binary(app: &Shared) -> Result<String, String> {
     Ok(ver.to_string())
 }
 
-/// 把核心二进制回滚到更新前备份（xray.bak / sing-box.bak，更新时由 backup_file 留下）。
-/// 备份不存在返回 false（调用方如实提示无可回滚）。
-fn restore_core_backup(core: &str) -> bool {
+/// 替换前备份当前实际在用的核心到 target.bak：数据目录已有旧文件就备它；
+/// 数据目录没有（第一次更新、在用的是安装包自带版）就把 find_* 解析到的
+/// 自带版复制留底。当前无任何核心（首次安装）返回 Ok(false) 无需备份；
+/// 有核心但备份失败返回 Err，调用方放弃替换（不能无退路换核）。
+async fn backup_current_core(core: &str, target: &std::path::Path, app: &Shared) -> Result<bool, String> {
+    if target.exists() {
+        return backup_file(target).map(|_| true)
+            .ok_or_else(|| "旧版备份失败".to_string());
+    }
+    let current = match core {
+        "xray" => {
+            let setting = app.state.lock().await.setting.clone();
+            find_xray(&setting)
+        }
+        "sing-box" => find_singbox(),
+        _ => None,
+    };
+    let Some(current) = current.filter(|p| p != target && p.is_file()) else {
+        return Ok(false);
+    };
+    let bak = backup_path(target);
+    let tmp = staged_path(&bak);
+    std::fs::copy(&current, &tmp).map_err(|e| format!("自带版备份失败: {e}"))?;
+    std::fs::rename(&tmp, &bak).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("自带版备份失败: {e}")
+    })?;
+    Ok(true)
+}
+
+/// 更新前校验门：新二进制替换前先对当前生效配置做真校验
+/// （xray run -test / sing-box check），校验不过不替换，旧核心照常。
+/// 无现成配置（核心从未启动）时用最小配置验二进制可执行。
+async fn validate_new_core(core: &str, bin: &std::path::Path) -> Result<(), String> {
+    let bin_s = bin.to_string_lossy().to_string();
+    let (cfg_name, minimal) = match core {
+        "xray" => ("core.json", json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        })),
+        "sing-box" => ("singbox.json", json!({
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        })),
+        _ => return Err(format!("未知核心 {core}")),
+    };
+    let cfg_path = data_dir().join(cfg_name);
+    let (cfg_s, tmp_cfg) = if cfg_path.is_file() {
+        (cfg_path.to_string_lossy().to_string(), None)
+    } else {
+        let tmp = data_dir().join(format!(".{core}-gate.json"));
+        std::fs::write(&tmp, minimal.to_string())
+            .map_err(|e| format!("写 {core} 校验配置失败: {e}"))?;
+        (tmp.to_string_lossy().to_string(), Some(tmp))
+    };
+    let result = if core == "xray" {
+        // core.json 里的 geosite:/geoip: 规则要到数据目录找 geo 数据
+        let asset = data_dir().to_string_lossy().to_string();
+        run_tool_env(&[&bin_s, "run", "-test", "-c", &cfg_s],
+            &[("XRAY_LOCATION_ASSET", &asset)], Duration::from_secs(30)).await
+    } else {
+        run_tool(&[&bin_s, "check", "-c", &cfg_s], Duration::from_secs(30)).await
+    };
+    if let Some(tmp) = tmp_cfg {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result.map(|_| ()).map_err(|e| format!(
+        "{core} 新版未通过当前配置校验，已放弃替换（旧核心不受影响）: {e}"))
+}
+
+/// 把核心二进制回滚到更新前状态：有 .bak 恢复备份；无 .bak（第一次更新、
+/// 更新前数据目录没有核心文件）则删除数据目录里的新核心，find_* 自然
+/// 回退到安装包自带版。返回回退说明，失败返回 None。
+fn restore_core_backup(core: &str) -> Option<&'static str> {
     let target = match core {
         "xray" => data_dir().join(core_bin_name("xray")),
         "sing-box" => data_dir().join(core_bin_name("sing-box")),
-        _ => return false,
+        _ => return None,
     };
     let bak = backup_path(&target);
-    if !bak.exists() {
-        return false;
+    if bak.exists() {
+        restore_backup(&target, Some(&bak)).then_some("已回滚旧版备份")
+    } else {
+        restore_backup(&target, None).then_some("已删除新版、回退安装包自带版")
     }
-    restore_backup(&target, Some(&bak))
 }
 
 #[derive(Deserialize)]
@@ -10969,16 +11048,16 @@ async fn post_core_update(AxState(app): AxState<Shared>, Json(b): Json<CoreUpdat
             if was_running {
                 if let Err(e) = start_core(&app).await {
                     // 新版启动失败：回滚旧版二进制再启动，不能把用户留在核心起不来的状态
-                    if restore_core_backup(&b.core) {
+                    if let Some(how) = restore_core_backup(&b.core) {
                         return match start_core(&app).await {
                             Ok(()) => {
-                                log(&app, format!("{} 新版 {version} 启动失败，已回滚旧版: {e}", b.core)).await;
-                                fail(format!("{} 已更新到 {version}，但新版启动失败，已回滚旧版并恢复运行: {e}", b.core))
+                                log(&app, format!("{} 新版 {version} 启动失败，{how}: {e}", b.core)).await;
+                                fail(format!("{} 已更新到 {version}，但新版启动失败，{how}并恢复运行: {e}", b.core))
                             }
-                            Err(e2) => fail(format!("{} 已更新到 {version}，新版启动失败且回滚旧版后仍无法启动: {e}; 回滚后: {e2}", b.core)),
+                            Err(e2) => fail(format!("{} 已更新到 {version}，新版启动失败且{how}后仍无法启动: {e}; 回退后: {e2}", b.core)),
                         };
                     }
-                    return fail(format!("{} 已更新到 {version}，但核心重启失败（无旧版备份可回滚）: {e}", b.core));
+                    return fail(format!("{} 已更新到 {version}，但核心重启失败且回退失败: {e}", b.core));
                 }
             }
             let mut data = json!({"core": b.core, "version": version, "restarted": was_running});

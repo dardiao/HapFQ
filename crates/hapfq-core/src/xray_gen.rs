@@ -66,9 +66,10 @@ fn stream_settings(node: &Node) -> Value {
     }
     match network {
         "ws" => {
+            // Xray 26.12 起 headers 里的 host 已弃用，迁独立 "host" 字段（旧版 26.11.9 同样接受）
             let mut ws = json!({"path": if node.path.is_empty() { "/" } else { &node.path }});
             if !node.host.is_empty() {
-                ws["headers"] = json!({"Host": node.host});
+                ws["host"] = json!(node.host);
             }
             ss["wsSettings"] = ws;
         }
@@ -95,19 +96,21 @@ fn stream_settings(node: &Node) -> Value {
 
 pub fn outbound_json(node: &Node, tag: &str) -> Result<Value> {
     let (proto, settings) = match node.protocol {
-        Protocol::Vmess => ("vmess", json!({"vnext":[{"address":node.address,"port":node.port,"users":[{"id":node.credential,"alterId":node.alter_id,"security": if matches!(node.method.as_str(), "auto"|"aes-128-gcm"|"chacha20-poly1305"|"none") { node.method.as_str() } else { "auto" }}]}]})),
-        Protocol::Vless => ("vless", json!({"vnext":[{"address":node.address,"port":node.port,"users":[{"id":node.credential,"encryption":"none","flow": if matches!(normalize_network(&node.network).as_str(), "" | "tcp") { node.flow.as_str() } else { "" }}]}]})),
-        Protocol::Trojan => ("trojan", json!({"servers":[{"address":node.address,"port":node.port,"password":node.credential}]})),
-        Protocol::Shadowsocks => ("shadowsocks", json!({"servers":[{"address":node.address,"port":node.port,"method":node.method,"password":node.credential}]})),
+        // Xray 26.12.22 起移除嵌套 outbound（vnext/servers），全部 flat settings；
+        // flat 格式旧版 26.11.9 同样接受，可先迁配置再升核心
+        Protocol::Vmess => ("vmess", json!({"address":node.address,"port":node.port,"id":node.credential,"alterId":node.alter_id,"security": if matches!(node.method.as_str(), "auto"|"aes-128-gcm"|"chacha20-poly1305"|"none") { node.method.as_str() } else { "auto" }})),
+        Protocol::Vless => ("vless", json!({"address":node.address,"port":node.port,"id":node.credential,"encryption":"none","flow": if matches!(normalize_network(&node.network).as_str(), "" | "tcp") { node.flow.as_str() } else { "" }})),
+        Protocol::Trojan => ("trojan", json!({"address":node.address,"port":node.port,"password":node.credential})),
+        Protocol::Shadowsocks => ("shadowsocks", json!({"address":node.address,"port":node.port,"method":node.method,"password":node.credential})),
         Protocol::Socks => ("socks", {
             let mut srv = json!({"address":node.address,"port":node.port});
-            if !node.username.is_empty() { srv["users"] = json!([{"user": node.username, "pass": node.credential}]); }
-            json!({"servers":[srv]})
+            if !node.username.is_empty() { srv["user"] = json!(node.username); srv["pass"] = json!(node.credential); }
+            srv
         }),
         Protocol::Http => ("http", {
             let mut srv = json!({"address":node.address,"port":node.port});
-            if !node.username.is_empty() { srv["users"] = json!([{"user": node.username, "pass": node.credential}]); }
-            json!({"servers":[srv]})
+            if !node.username.is_empty() { srv["user"] = json!(node.username); srv["pass"] = json!(node.credential); }
+            srv
         }),
         Protocol::Wireguard => ("wireguard", {
             // Xray 26.11.9 实测支持 settings.reserved（[u8;3] 数组，WARP 场景用），非空才写
@@ -161,7 +164,7 @@ pub(crate) fn listen_addr(setting: &Setting) -> &'static str {
 
 /// outbound 是否带 xtls-rprx-vision flow（mux 与 vision 不兼容，Xray 会拒收/失效）。
 fn has_vision_flow(ob: &Value) -> bool {
-    ob.pointer("/settings/vnext/0/users/0/flow")
+    ob.pointer("/settings/flow")
         .and_then(|v| v.as_str())
         .map(|f| f.contains("vision"))
         .unwrap_or(false)
@@ -244,7 +247,7 @@ impl<'a> XrayBuild<'a> {
             return Ok(t.clone());
         }
         if let Some(port) = self.ctx.provider_port(key, Family::Xray) {
-            self.outbounds.push(json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": port}]}}));
+            self.outbounds.push(json!({"tag": tag, "protocol": "socks", "settings": {"address": "127.0.0.1", "port": port}}));
             self.memo.insert(key.to_string(), tag.to_string());
             return Ok(tag.to_string());
         }
@@ -434,9 +437,10 @@ fn generate_xray_inner(nodes: &[Node], is_auto: bool, setting: &Setting, ports: 
     for ext in ext_outbounds {
         let mut server = json!({"address": ext.address, "port": ext.port});
         if !ext.user.is_empty() {
-            server["users"] = json!([{"user": ext.user, "pass": ext.pass}]);
+            server["user"] = json!(ext.user);
+            server["pass"] = json!(ext.pass);
         }
-        outbounds.push(json!({"tag": ext.name, "protocol": ext.protocol, "settings": {"servers":[server]}}));
+        outbounds.push(json!({"tag": ext.name, "protocol": ext.protocol, "settings": server}));
     }
 
     // 全局口（socks/http）直达 proxy；规则口走生效规则（自定义/GFWList 文本或预设）
@@ -591,6 +595,30 @@ mod tests {
     }
 
     #[test]
+    fn flat_outbound_settings_shape() {
+        // Xray 26.12.22 移除嵌套 vnext/servers；flat 旧版 26.11.9 同样接受
+        for link in [
+            "vmess://eyJ2IjoiMiIsInBzIjoiYSIsImFkZCI6ImEuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJhaWQiOiIwIiwic2N5IjoiYXV0byIsIm5ldCI6InRjcCJ9",
+            "vless://u1@a.example.com:443?security=tls&type=tcp#A",
+            "trojan://pw@a.example.com:443#A",
+            "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@a.example.com:8388#A",
+            "socks://user:pass@a.example.com:1080#A",
+            "http://user:pass@a.example.com:8080#A",
+        ] {
+            let node = crate::parse_link(link).unwrap();
+            let ob = outbound_json(&node, "proxy").unwrap();
+            let st = &ob["settings"];
+            assert_eq!(st["address"], "a.example.com", "{link}");
+            assert!(st.get("vnext").is_none() && st.get("servers").is_none(), "{link} 残留嵌套: {st}");
+        }
+        let tj = outbound_json(&crate::parse_link("trojan://pw@a.example.com:443#A").unwrap(), "proxy").unwrap();
+        assert_eq!(tj["settings"]["password"], "pw");
+        let sk = outbound_json(&crate::parse_link("socks://user:pass@a.example.com:1080#A").unwrap(), "proxy").unwrap();
+        assert_eq!(sk["settings"]["user"], "user");
+        assert_eq!(sk["settings"]["pass"], "pass");
+    }
+
+    #[test]
     fn wireguard_outbound_shape() {
         let ob = outbound_json(&wg_node(), "proxy").unwrap();
         assert_eq!(ob["protocol"], "wireguard");
@@ -668,7 +696,8 @@ mod tests {
         let v = generate_xray(&nodes[0], &Setting::default(), &Ports::default(), &parse_rules(crate::rules::DEFAULT_RULES).unwrap(), &[]).unwrap();
         let ws = &v["outbounds"][0]["streamSettings"]["wsSettings"];
         assert_eq!(ws["path"], "/ws-path");
-        assert_eq!(ws["headers"]["Host"], "cdn.example.com");
+        assert_eq!(ws["host"], "cdn.example.com");
+        assert!(ws.get("headers").is_none(), "host 迁独立字段，不再写 headers");
         assert_eq!(v["outbounds"][0]["streamSettings"]["security"], "tls");
     }
 
@@ -677,7 +706,7 @@ mod tests {
         let node = crate::parse_link("vless://u1@1.2.3.4:443?flow=xtls-rprx-vision&security=tls&type=ws&path=/ws#W").unwrap();
         let v = generate_xray(&node, &Setting::default(), &Ports::default(), &parse_rules(crate::rules::DEFAULT_RULES).unwrap(), &[]).unwrap();
         assert_eq!(v["routing"]["domainStrategy"], "AsIs");
-        assert_eq!(v["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"], "", "ws 传输不能带 vision flow");
+        assert_eq!(v["outbounds"][0]["settings"]["flow"], "", "ws 传输不能带 vision flow");
         let rules = v["routing"]["rules"].as_array().unwrap();
         // 默认 whitelist 预设与 DEFAULT_RULES 同语义：国内直连、其余默认走 proxy（首个 outbound）
         assert!(rules.iter().any(|r| r["outboundTag"] == "direct" && r["domain"][0] == "geosite:cn"));
@@ -788,7 +817,7 @@ mod tests {
         assert_eq!(ss["security"], "reality");
         assert_eq!(ss["realitySettings"]["publicKey"], "PK");
         assert_eq!(ss["realitySettings"]["shortId"], "01");
-        assert_eq!(v["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision");
+        assert_eq!(v["outbounds"][0]["settings"]["flow"], "xtls-rprx-vision");
     }
 
     #[test]
@@ -1095,7 +1124,8 @@ mod tests {
         assert_eq!(obs[0]["streamSettings"]["sockopt"]["dialerProxy"], "chain1");
         assert_eq!(obs[1]["tag"], "chain1");
         assert_eq!(obs[1]["protocol"], "socks");
-        assert_eq!(obs[1]["settings"]["servers"][0]["port"], 21000);
+        assert_eq!(obs[1]["settings"]["address"], "127.0.0.1");
+        assert_eq!(obs[1]["settings"]["port"], 21000);
         // provider 配置本身：socks 入站 21000 → hy2 出口（sing-box provider 另测）
         let pv = crate::singbox_gen::build_singbox_provider(&ctx, &crate::chain::node_entity_key(&b), 21000, &Setting::default()).unwrap();
         assert_eq!(pv["inbounds"][0]["listen_port"], 21000);
